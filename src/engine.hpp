@@ -13,6 +13,7 @@
 #include "vision_tower.hpp"
 #include "image_loader.hpp"
 #include "tool_exec.hpp"
+#include "agentic.hpp"
 #include "thread_pool.h"
 #include "platform/platform_io.hpp"
 
@@ -659,9 +660,28 @@ public:
     int32_t* h_target_batch_pos_ = nullptr;
     uint64_t* h_tree_ancestor_mask_ = nullptr;
     int32_t* h_tree_parent_ = nullptr;
+    static constexpr size_t H_SINGLE_RING_CAP = 64;
+    size_t h_single_ring_cursor_ = 0;
     int32_t* h_single_tok_ = nullptr;
     int32_t* h_single_pos_ = nullptr;
     int32_t* h_single_flag_ = nullptr;
+    int32_t* h_zero_flag_pin_ = nullptr;
+
+    void ensure_single_step_host_ring() {
+        if (!h_single_tok_) {
+            CUDA_CHECK(cudaMallocHost(&h_single_tok_, H_SINGLE_RING_CAP * sizeof(int32_t)));
+        }
+        if (!h_single_pos_) {
+            CUDA_CHECK(cudaMallocHost(&h_single_pos_, H_SINGLE_RING_CAP * sizeof(int32_t)));
+        }
+        if (!h_single_flag_) {
+            CUDA_CHECK(cudaMallocHost(&h_single_flag_, H_SINGLE_RING_CAP * sizeof(int32_t)));
+        }
+        if (!h_zero_flag_pin_) {
+            CUDA_CHECK(cudaMallocHost(&h_zero_flag_pin_, sizeof(int32_t)));
+            *h_zero_flag_pin_ = 0;
+        }
+    }
     int32_t* h_prefill_tok_ = nullptr;
     int32_t* h_prefill_pos_ = nullptr;
     int32_t* h_topk_batch_ = nullptr;
@@ -1430,6 +1450,10 @@ public:
             cudaFreeHost(h_single_flag_);
             h_single_flag_ = nullptr;
         }
+        if (h_zero_flag_pin_) {
+            cudaFreeHost(h_zero_flag_pin_);
+            h_zero_flag_pin_ = nullptr;
+        }
         if (topk_ids_host_) {
             cudaFreeHost(topk_ids_host_);
             topk_ids_host_ = nullptr;
@@ -1811,10 +1835,17 @@ public:
                  is_blackwell_fp8_active_ ? "ENABLED (cuBLASLt FP8_E4M3 Tensor Core Pipeline)" : "DISABLED (BF16 Fallback)");
 
         if (max_seq_len_override == 0 && gpu_caps_.total_vram_bytes > 0 &&
-            gpu_caps_.total_vram_bytes <= 17ULL * 1024 * 1024 * 1024 && cfg_.max_seq_len > 8192) {
-            LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to 8192 to prevent Windows shared DRAM paging (use --ctx <n> to override).",
-                     gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len);
-            cfg_.max_seq_len = 8192;
+            gpu_caps_.total_vram_bytes <= 17ULL * 1024 * 1024 * 1024) {
+            // Hybrid Linear-Attention / Sparse-KV models (Qwen DeltaNet+FP8 GQA = 32 KB/tok, Nemotron Mamba+GQA, Qwen4-Exp)
+            // use only ~512 MB for 16K context on a 16GB GPU, whereas full-GQA BF16 models require 8192 to avoid paging.
+            const bool is_sparse_kv_hybrid = (cfg_.is_qwen() || cfg_.is_qwen4_exp() || cfg_.is_nemotron());
+            const int target_16gb_ctx = is_sparse_kv_hybrid ? 16384 : 8192;
+            if (cfg_.max_seq_len > target_16gb_ctx) {
+                LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to %d (%s KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
+                         gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len, target_16gb_ctx,
+                         is_sparse_kv_hybrid ? "Hybrid Sparse/FP8" : "Standard");
+                cfg_.max_seq_len = target_16gb_ctx;
+            }
         }
 
         if (model_requires_fp4 && !gpu_caps_.supports_fp4) {
@@ -2686,19 +2717,16 @@ public:
             forward_token_qwen4_exp(token_id, position, true);
             return;
         }
-        if (!h_single_tok_) {
-            CUDA_CHECK(cudaMallocHost(&h_single_tok_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_pos_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-        }
-        int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
-        *h_single_flag_ = track_flag;
-        *h_single_tok_ = token_id;
-        *h_single_pos_ = position;
         if (graph_captured_) {
-            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            ensure_single_step_host_ring();
+            const size_t ring_slot = (h_single_ring_cursor_++) & (H_SINGLE_RING_CAP - 1);
+            int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
+            h_single_flag_[ring_slot] = track_flag;
+            h_single_tok_[ring_slot] = token_id;
+            h_single_pos_[ring_slot] = position;
+            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
         } else {
             forward_token_eager(token_id, position);
@@ -2719,18 +2747,15 @@ public:
             forward_token_qwen4_exp(token_id, position, do_compute_logits);
             return;
         }
-        if (!h_single_tok_) {
-            CUDA_CHECK(cudaMallocHost(&h_single_tok_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_pos_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-        }
+        ensure_single_step_host_ring();
+        const size_t ring_slot = (h_single_ring_cursor_++) & (H_SINGLE_RING_CAP - 1);
         int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
-        *h_single_flag_ = track_flag;
-        *h_single_tok_ = token_id;
-        *h_single_pos_ = position;
-        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-        CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-        CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        h_single_flag_[ring_slot] = track_flag;
+        h_single_tok_[ring_slot] = token_id;
+        h_single_pos_[ring_slot] = position;
+        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         forward_token_device_body(token_id, position, do_compute_logits);
 #if defined(__APPLE__)
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -3280,10 +3305,7 @@ public:
             h_prefill_tok_[i] = prefix_tokens[i];
             h_prefill_pos_[i] = (int32_t)i;
         }
-        if (!h_single_flag_) {
-            CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-        }
-        *h_single_flag_ = 0;
+        ensure_single_step_host_ring();
 
         auto prefill_start_time = std::chrono::steady_clock::now();
 
@@ -3327,7 +3349,7 @@ public:
             } else {
                 for (size_t i = 0; i < prefix_tokens.size(); i++) {
                     if (graph_captured_) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -3480,10 +3502,7 @@ public:
                 h_prefill_pos_[i] = (int32_t)i;
             }
 
-            if (!h_single_flag_) {
-                CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-            }
-            *h_single_flag_ = 0;
+            ensure_single_step_host_ring();
 
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
@@ -3509,7 +3528,7 @@ public:
 
                 if (curr < prompt.size()) {
                     if (graph_captured_) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -3554,7 +3573,7 @@ public:
                 } else {
                     for (size_t i = prefix_len; i < prompt.size(); i++) {
                         if (graph_captured_) {
-                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -3829,10 +3848,7 @@ public:
                 h_prefill_pos_[i] = (int32_t)i;
             }
 
-            if (!h_single_flag_) {
-                CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-            }
-            *h_single_flag_ = 0;
+            ensure_single_step_host_ring();
 
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
@@ -3860,7 +3876,7 @@ public:
                 // Forward the very last token individually so buf_logits_ and buf_hidden2_ (for MTP) are populated
                 if (curr < prompt.size()) {
                     if (graph_captured_) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -3911,7 +3927,7 @@ public:
                 } else {
                     for (size_t i = prefix_len; i < prompt.size(); i++) {
                         if (graph_captured_) {
-                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -3975,6 +3991,23 @@ public:
         int asst_id = tokenizer_.get_token_id("<｜Assistant｜>");
         if (asst_id < 0) asst_id = 128804;
 
+        int tool_call_start_id = tokenizer_.get_token_id("<tool_call>");
+        int tool_call_end_id = tokenizer_.get_token_id("</tool_call>");
+        int dsml_begin_id = tokenizer_.get_token_id("<｜tool call begin｜>");
+
+        if (enable_thinking && !had_multimodal) {
+            int remaining_ctx = (int)cfg_.max_seq_len - (int)prompt.size() - 32;
+            if (remaining_ctx < 128) remaining_ctx = 128;
+            // Allow up to 65% of remaining KV headroom for <think> so reasoning completes naturally before </think>,
+            // while still guaranteeing >= 35% headroom for tool calls / visible response (plus seamless Context Auto-Continuation).
+            int max_safe_think = (std::max)(128, (remaining_ctx * 65) / 100);
+            if (max_thinking_tokens <= 0 || max_thinking_tokens > max_safe_think) {
+                LOG_INFO("[Engine] Clamping thinking budget from %d to %d tokens (remaining KV headroom: %d) to guarantee space for visible response.",
+                         max_thinking_tokens, max_safe_think, remaining_ctx);
+                max_thinking_tokens = max_safe_think;
+            }
+        }
+
         LOG_WARN("Think tokens: start=%d end=%d, EOS=%d eos2=%d user=%d asst=%d, think_budget=%d",
                  think_start_id, think_end_id, cfg_.eos_token_id, eos2_id, user_id, asst_id, max_thinking_tokens);
 
@@ -4015,6 +4048,7 @@ public:
         int draft_streak = 0;
 
         std::string last_think_token_str;
+        bool has_non_ws_content = false;
 
         auto gen_start_time = std::chrono::steady_clock::now();
         int spec_cycles = 0;
@@ -4099,6 +4133,13 @@ public:
             }
             if (in_think_block) {
                 last_think_token_str = token_text;
+            } else if (!has_non_ws_content) {
+                for (unsigned char uc : token_text) {
+                    if (uc > 0x20) {
+                        has_non_ws_content = true;
+                        break;
+                    }
+                }
             }
 
             token_buffer += token_text;
@@ -4191,6 +4232,11 @@ public:
         };
 
         int next_token = -1;
+        static float* h_neg_inf_pin = nullptr;
+        if (!h_neg_inf_pin) {
+            CUDA_CHECK(cudaMallocHost((void**)&h_neg_inf_pin, sizeof(float)));
+            *h_neg_inf_pin = -1e9f;
+        }
 
         auto transition_out_of_think = [&](const char* reason) {
             LOG_WARN("[ThinkTransition] %s (%d thinking tokens). Closing </think> and starting content.",
@@ -4201,6 +4247,19 @@ public:
                 content_start_history_idx = (int)history.size();
             }
             track_current_token_ = false;
+            // Close any mid-sentence clause inside <think> cleanly before </think> so unfinished reasoning monologue does not spill into content
+            if (think_end_id >= 0 && position + 6 < cfg_.max_seq_len) {
+                std::vector<int> close_clause = tokenizer_.encode(".\n");
+                for (int cid : close_clause) {
+                    forward_token(cid, position);
+                    if (qwen_draft_.loaded_) {
+                        qwen_draft_.forward_token_async(cid, position, main_stream_);
+                    }
+                    position++;
+                    output_ids.push_back(cid);
+                    history.push_back(cid);
+                }
+            }
             if (think_end_id >= 0) {
                 forward_token(think_end_id, position);
                 if (qwen_draft_.loaded_) {
@@ -4232,13 +4291,13 @@ public:
                     }
                 }
             }
-            float neg_inf = -1e9f;
             if (think_start_id >= 0) {
-                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
             }
             if (think_end_id >= 0) {
-                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
             }
+            CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             argmax_cache_valid_ = false;
             next_token = -1;
         };
@@ -4256,6 +4315,18 @@ public:
                          position + 1, cfg_.max_seq_len,
                          content_tokens_generated, max_tokens,
                          thinking_tokens_generated, max_thinking_tokens);
+                if (!in_think_block && !generated_text.empty()) {
+                    size_t code_blocks = 0;
+                    size_t pos = 0;
+                    while ((pos = generated_text.find("```", pos)) != std::string::npos) {
+                        code_blocks++;
+                        pos += 3;
+                    }
+                    if (code_blocks % 2 != 0) {
+                        if (on_token) on_token("\n```\n", false);
+                        generated_text += "\n```\n";
+                    }
+                }
                 finish_reason = "length";
                 break;
             }
@@ -4402,21 +4473,20 @@ public:
 
             // Sample from logits if next_token is not pre-set
             if (next_token < 0) {
-                if (cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->argmax_ready &&
-                    !in_think_block && !(content_tokens_generated == 0 && (had_multimodal || (think_block_ended && enable_thinking)))) {
+                const bool mask_initial_eos = (!in_think_block && !has_non_ws_content && content_tokens_generated < 6);
+                if (cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->argmax_ready && !disallow_tool_calls_ &&
+                    !in_think_block && !mask_initial_eos) {
                     next_token = qwen4_state_->consume_argmax();
                 } else {
-                static float* h_neg_inf_pin = nullptr;
-                if (!h_neg_inf_pin) {
-                    CUDA_CHECK(cudaMallocHost((void**)&h_neg_inf_pin, sizeof(float)));
-                    *h_neg_inf_pin = -1e9f;
-                }
-                if (content_tokens_generated == 0 && had_multimodal) {
-                    if (cfg_.eos_token_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                if (disallow_tool_calls_) {
+                    if (tool_call_start_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + tool_call_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
-                    if (eos2_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + eos2_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    if (tool_call_end_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + tool_call_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    }
+                    if (dsml_begin_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + dsml_begin_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     argmax_cache_valid_ = false;
                 }
@@ -4446,8 +4516,8 @@ public:
                     }
                     argmax_cache_valid_ = false;
                 }
-                // Prevent empty content right after </think> (only at token 0 of content)
-                if (content_tokens_generated == 0 && think_block_ended && enable_thinking) {
+                // Prevent 0-token / whitespace-only empty content replies across both thinking and non-thinking modes
+                if (mask_initial_eos) {
                     if (cfg_.eos_token_id >= 0) {
                         CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
@@ -4505,8 +4575,7 @@ public:
                     finish_reason = "stop";
                     break;
                 }
-                float neg_inf = -1e9f;
-                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + next_token, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + next_token, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                 argmax_cache_valid_ = false;
                 next_token = -1;
                 continue;
@@ -4634,12 +4703,11 @@ public:
                                                    cfg_.vocab_size * sizeof(float),
                                                    cudaMemcpyDeviceToDevice, main_stream_));
                         if (!in_think_block || think_block_ended) {
-                            float neg_inf = -1e9f;
                             if (think_start_id >= 0) {
-                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                             }
                             if (think_end_id >= 0) {
-                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                             }
                         }
                         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -5008,6 +5076,7 @@ public:
     double last_decode_tps_ = 0.0;
     std::string last_reasoning_text_;
     std::string last_content_text_;
+    bool disallow_tool_calls_ = false;
 
     // ── Vision Perception Delegate Execution ─────────────────────────────────
     std::string describe_image(const std::string& image_b64, const std::string& user_query = "") {

@@ -4,9 +4,17 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Moecher Chat</title>
+    <script>
+        (function() {
+            try {
+                var savedTheme = localStorage.getItem('moecher_ui_theme');
+                document.documentElement.setAttribute('data-theme', savedTheme === 'light' ? 'light' : 'dark');
+            } catch (_) {}
+        })();
+    </script>
     <link rel="stylesheet" href="style.css">
-    <!-- Google Fonts for Gemini-like typography -->
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <!-- Google Fonts: Inter (UI & Reading Sans) + JetBrains Mono (Code & Telemetry) -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:ital,wght@0,400;0,500;1,400&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
@@ -15,18 +23,18 @@
         <!-- Sidebar -->
         <aside class="sidebar">
             <div class="sidebar-header">
-                <span class="material-symbols-outlined menu-btn">menu</span>
-                <h2>Moecher Chat</h2>
+                <span class="material-symbols-outlined menu-btn" title="Toggle Sidebar">menu</span>
+                <span class="sidebar-brand-title">Minnie</span>
             </div>
             
             <div class="sidebar-actions">
-                <button type="button" class="action-btn new-chat-btn" onclick="clearChat()" title="Start a fresh chat">
+                <button type="button" class="action-btn new-chat-btn" onclick="startNewChatSession()" title="Start a fresh chat session">
                     <span class="material-symbols-outlined">add</span>
                     <span>New Chat</span>
                 </button>
-                <button type="button" class="action-btn clear-history-btn" onclick="clearChat()" title="Clear conversation history">
+                <button type="button" class="action-btn clear-history-btn" onclick="clearChat()" title="Clear active conversation">
                     <span class="material-symbols-outlined">delete_sweep</span>
-                    <span>Clear History</span>
+                    <span>Clear Chat</span>
                 </button>
                 <button type="button" class="action-btn settings-nav-btn" onclick="openSettingsPanel()" title="Open Settings & Configuration">
                     <span class="material-symbols-outlined">tune</span>
@@ -34,241 +42,274 @@
                 </button>
             </div>
 
-            <details class="stats-section" open>
-                <summary>Performance Stats</summary>
-
-                <div class="stats-group">
-                    <div class="stats-group-title" style="display: flex; justify-content: space-between; align-items: center;">
-                        <div style="display: flex; align-items: center; gap: 6px;">
-                            <span class="material-symbols-outlined stat-icon">bolt</span>
-                            <span>Last Message</span>
-                        </div>
-                        <span id="speculative-mode-badge" onclick="openSettingsPanel('settings-tab-general')" style="cursor: pointer; font-size: 10px; padding: 2px 7px; border-radius: 4px; background: rgba(167, 139, 250, 0.15); color: #a78bfa; border: 1px solid rgba(167, 139, 250, 0.35); font-weight: 500;" title="Click to adjust MTP & Tree Speculative parameters in Settings">
-                            MTP (Auto)
-                        </span>
-                    </div>
-                    <div class="stats-grid">
-                        <div class="stat-card">
-                            <span class="stat-label">TTFT</span>
-                            <span class="stat-value" id="stat-last-ttft">-</span>
-                        </div>
-                        <div class="stat-card" id="card-last-prefill" title="Actual evaluated token throughput">
-                            <span class="stat-label">Prefill Speed</span>
-                            <span class="stat-value" id="stat-last-prefill">-</span>
-                            <span class="stat-sub" id="stat-last-prefill-sub"></span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Decode Speed</span>
-                            <span class="stat-value" id="stat-last-decode">-</span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Tokens</span>
-                            <span class="stat-value" id="stat-last-tokens">-</span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Tool Time</span>
-                            <span class="stat-value" id="stat-last-tool-time">-</span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Tool Calls</span>
-                            <span class="stat-value" id="stat-last-tool-calls">-</span>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="stats-group">
-                    <div class="stats-group-title">
-                        <span class="material-symbols-outlined stat-icon">query_stats</span>
-                        <span>Session Average</span>
-                    </div>
-                    <div class="stats-grid">
-                        <div class="stat-card">
-                            <span class="stat-label">Avg TTFT</span>
-                            <span class="stat-value" id="stat-avg-ttft">-</span>
-                        </div>
-                        <div class="stat-card" id="card-avg-prefill" title="Session average hardware prefill speed">
-                            <span class="stat-label">Avg Prefill</span>
-                            <span class="stat-value" id="stat-avg-prefill">-</span>
-                            <span class="stat-sub" id="stat-avg-prefill-sub"></span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Avg Decode</span>
-                            <span class="stat-value" id="stat-avg-decode">-</span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Total Generated</span>
-                            <span class="stat-value" id="stat-total-tokens">-</span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Total Tool Time</span>
-                            <span class="stat-value" id="stat-avg-tool-time">-</span>
-                        </div>
-                        <div class="stat-card">
-                            <span class="stat-label">Total Tool Calls</span>
-                            <span class="stat-value" id="stat-total-tool-calls">-</span>
-                        </div>
-                    </div>
-                </div>
-            </details>
-
-            <details class="stats-section kv-cache-section" id="kv-cache-details" open>
-                <summary>
+            <div class="stats-section sessions-section" id="sessions-details">
+                <div class="sessions-section-header">
                     <div class="summary-title-row">
                         <span style="display: inline-flex; align-items: center; gap: 6px;">
-                            <span>KV Cache &amp; Context</span>
-                            <span class="kv-live-dot" id="kv-live-dot" title="Real-time telemetry active (updates every 2s)"></span>
+                            <span>Saved Sessions</span>
                         </span>
-                        <div style="display: flex; align-items: center; gap: 6px;">
-                            <span id="kv-arch-badge" class="kv-arch-badge" title="KV Cache Architecture">MLA + Top-512</span>
-                            <span class="refresh-badge-btn" onclick="fetchKvCacheStatus(event)" title="Refresh KV Cache Telemetry">
-                                <span class="material-symbols-outlined refresh-icon">refresh</span>
-                            </span>
-                        </div>
-                    </div>
-                </summary>
-
-                <div class="stats-group kv-context-card">
-                    <div class="stats-group-title" style="display: flex; justify-content: space-between; align-items: center;">
-                        <div style="display: flex; align-items: center; gap: 6px;">
-                            <span class="material-symbols-outlined stat-icon">memory</span>
-                            <span>Context Window</span>
-                        </div>
-                        <span id="kv-usage-pct-badge" class="kv-usage-pct-badge" title="Percentage of maximum context capacity currently occupied">0.00%</span>
-                    </div>
-
-                    <div class="kv-progress-track" id="kv-progress-track" title="Context window utilization breakdown">
-                        <div class="kv-progress-seg seg-system" id="kv-bar-system" style="width: 0%;"></div>
-                        <div class="kv-progress-seg seg-cached" id="kv-bar-cached" style="width: 0%;"></div>
-                        <div class="kv-progress-seg seg-new" id="kv-bar-new" style="width: 0%;"></div>
-                    </div>
-
-                    <div class="kv-tokens-summary-row">
-                        <span class="kv-tokens-active"><b id="kv-active-tokens-val">0</b> tok used</span>
-                        <span class="kv-tokens-max">Max: <b id="kv-max-tokens-val">1,048,576</b></span>
-                    </div>
-
-                    <div class="kv-legend-row">
-                        <span class="kv-legend-chip" id="kv-chip-system" title="Pinned System Prompt + Tools KV Snapshot (0ms prefill)">
-                            <span class="kv-dot dot-system"></span>
-                            <span id="kv-leg-system">Sys: 0</span>
-                        </span>
-                        <span class="kv-legend-chip" id="kv-chip-cached" title="Reused Conversation Prefix Tokens">
-                            <span class="kv-dot dot-cached"></span>
-                            <span id="kv-leg-cached">Cached: 0</span>
-                        </span>
-                        <span class="kv-legend-chip" id="kv-chip-new" title="Newly Prefilled + Generated Tokens in Last Turn">
-                            <span class="kv-dot dot-new"></span>
-                            <span id="kv-leg-new">Delta: 0</span>
-                        </span>
-                    </div>
-
-                    <div class="stats-grid" style="margin-top: 10px;">
-                        <div class="stat-card" id="card-kv-allocated" title="Total VRAM pre-allocated for KV Cache and RoPE tables">
-                            <span class="stat-label">KV VRAM Size</span>
-                            <span class="stat-value" id="stat-kv-allocated">-</span>
-                            <span class="stat-sub" id="stat-kv-allocated-sub"></span>
-                        </div>
-                        <div class="stat-card" id="card-kv-active-bytes" title="VRAM bytes actively populated by current context tokens">
-                            <span class="stat-label">Active KV Data</span>
-                            <span class="stat-value" id="stat-kv-active-bytes">-</span>
-                            <span class="stat-sub" id="stat-kv-active-bytes-sub"></span>
-                        </div>
-                        <div class="stat-card" id="card-kv-hit-rate" title="Prompt prefix cache hit rate on the latest turn">
-                            <span class="stat-label">Prefix Hit Rate</span>
-                            <span class="stat-value" id="stat-kv-hit-rate">-</span>
-                            <span class="stat-sub" id="stat-kv-hit-rate-sub"></span>
-                        </div>
-                        <div class="stat-card" id="card-kv-attn-window" title="Local sliding window + sparse top-K compressed attention per decode step">
-                            <span class="stat-label">Attn Window</span>
-                            <span class="stat-value" id="stat-kv-attn-window">-</span>
-                            <span class="stat-sub" id="stat-kv-attn-window-sub"></span>
-                        </div>
-                        <div class="stat-card" id="card-kv-comp-entries" title="Active vs maximum compressed KV cache entries">
-                            <span class="stat-label">Compressed KV</span>
-                            <span class="stat-value" id="stat-kv-comp-entries">-</span>
-                            <span class="stat-sub" id="stat-kv-comp-entries-sub"></span>
-                        </div>
-                        <div class="stat-card" id="card-kv-snapshots" title="Pinned System and Rolling Turn KV Cache Snapshots">
-                            <span class="stat-label">KV Snapshots</span>
-                            <span class="stat-value" id="stat-kv-snapshots">-</span>
-                            <span class="stat-sub" id="stat-kv-snapshots-sub"></span>
-                        </div>
-                    </div>
-
-                    <div class="kv-actions-row">
-                        <button type="button" class="action-btn kv-reset-btn" onclick="resetKvCacheFromBox(event)" title="Flush conversation KV cache and restore pinned System Prefix">
-                            <span class="material-symbols-outlined" style="font-size: 16px;">restart_alt</span>
-                            <span>Flush / Reset KV Cache</span>
-                        </button>
-                    </div>
-                </div>
-            </details>
-
-            <details class="stats-section expert-profile-section" id="expert-profile-details" open>
-                <summary>
-                    <div class="summary-title-row">
-                        <span>Expert Specialization</span>
-                        <span class="refresh-badge-btn" onclick="fetchExpertProfile(event)" title="Refresh Expert Stats">
+                        <span class="refresh-badge-btn" onclick="fetchSessionsList(event)" title="Refresh Saved Sessions">
                             <span class="material-symbols-outlined refresh-icon">refresh</span>
                         </span>
                     </div>
-                </summary>
+                </div>
+                <div class="sessions-list-container" id="sessions-list-container">
+                    <div class="sessions-empty-hint">No saved sessions yet.</div>
+                </div>
+            </div>
 
-                <div class="expert-stats-header">
-                    <div class="expert-meta-chip" id="expert-tracked-tokens-chip" title="Total tokens profiled during inference">
-                        <span class="material-symbols-outlined chip-icon">analytics</span>
-                        <span id="expert-tracked-tokens-val">0 tokens</span>
+            <!-- Bottom-Pinned Telemetry Dock (Collapsed by Default) -->
+            <div class="sidebar-telemetry-dock" id="sidebar-telemetry-dock">
+                <!-- 1. KV Cache & Context (First on Top) -->
+                <details class="stats-section kv-cache-section" id="kv-cache-details">
+                    <summary>
+                        <div class="summary-title-row">
+                            <span class="dock-summary-left">
+                                <span class="material-symbols-outlined dock-chevron">chevron_right</span>
+                                <span>KV Cache &amp; Context</span>
+                                <span class="kv-live-dot" id="kv-live-dot" title="Real-time telemetry active (updates every 2s)"></span>
+                            </span>
+                            <div class="dock-summary-right">
+                                <span id="kv-arch-badge" class="kv-arch-badge" title="KV Cache Architecture">MLA + Top-512</span>
+                                <span class="refresh-badge-btn" onclick="fetchKvCacheStatus(event)" title="Refresh KV Cache Telemetry">
+                                    <span class="material-symbols-outlined refresh-icon">refresh</span>
+                                </span>
+                            </div>
+                        </div>
+                    </summary>
+
+                    <div class="stats-group kv-context-card">
+                        <div class="stats-group-title" style="display: flex; justify-content: space-between; align-items: center;">
+                            <div style="display: flex; align-items: center; gap: 6px;">
+                                <span class="material-symbols-outlined stat-icon">memory</span>
+                                <span>Context Window</span>
+                            </div>
+                            <span id="kv-usage-pct-badge" class="kv-usage-pct-badge" title="Percentage of maximum context capacity currently occupied">0.00%</span>
+                        </div>
+
+                        <div class="kv-progress-track" id="kv-progress-track" title="Context window utilization breakdown">
+                            <div class="kv-progress-seg seg-system" id="kv-bar-system" style="width: 0%;"></div>
+                            <div class="kv-progress-seg seg-cached" id="kv-bar-cached" style="width: 0%;"></div>
+                            <div class="kv-progress-seg seg-new" id="kv-bar-new" style="width: 0%;"></div>
+                        </div>
+
+                        <div class="kv-tokens-summary-row">
+                            <span class="kv-tokens-active"><b id="kv-active-tokens-val">0</b> tok used</span>
+                            <span class="kv-tokens-max">Max: <b id="kv-max-tokens-val">1,048,576</b></span>
+                        </div>
+
+                        <div class="kv-legend-row">
+                            <span class="kv-legend-chip" id="kv-chip-system" title="Pinned System Prompt + Tools KV Snapshot (0ms prefill)">
+                                <span class="kv-dot dot-system"></span>
+                                <span id="kv-leg-system">Sys: 0</span>
+                            </span>
+                            <span class="kv-legend-chip" id="kv-chip-cached" title="Reused Conversation Prefix Tokens">
+                                <span class="kv-dot dot-cached"></span>
+                                <span id="kv-leg-cached">Cached: 0</span>
+                            </span>
+                            <span class="kv-legend-chip" id="kv-chip-new" title="Newly Prefilled + Generated Tokens in Last Turn">
+                                <span class="kv-dot dot-new"></span>
+                                <span id="kv-leg-new">Delta: 0</span>
+                            </span>
+                        </div>
+
+                        <div class="stats-grid" style="margin-top: 10px;">
+                            <div class="stat-card" id="card-kv-allocated" title="Total VRAM pre-allocated for KV Cache and RoPE tables">
+                                <span class="stat-label">KV VRAM Size</span>
+                                <span class="stat-value" id="stat-kv-allocated">-</span>
+                                <span class="stat-sub" id="stat-kv-allocated-sub"></span>
+                            </div>
+                            <div class="stat-card" id="card-kv-active-bytes" title="VRAM bytes actively populated by current context tokens">
+                                <span class="stat-label">Active KV Data</span>
+                                <span class="stat-value" id="stat-kv-active-bytes">-</span>
+                                <span class="stat-sub" id="stat-kv-active-bytes-sub"></span>
+                            </div>
+                            <div class="stat-card" id="card-kv-hit-rate" title="Prompt prefix cache hit rate on the latest turn">
+                                <span class="stat-label">Prefix Hit Rate</span>
+                                <span class="stat-value" id="stat-kv-hit-rate">-</span>
+                                <span class="stat-sub" id="stat-kv-hit-rate-sub"></span>
+                            </div>
+                            <div class="stat-card" id="card-kv-attn-window" title="Local sliding window + sparse top-K compressed attention per decode step">
+                                <span class="stat-label">Attn Window</span>
+                                <span class="stat-value" id="stat-kv-attn-window">-</span>
+                                <span class="stat-sub" id="stat-kv-attn-window-sub"></span>
+                            </div>
+                            <div class="stat-card" id="card-kv-comp-entries" title="Active vs maximum compressed KV cache entries">
+                                <span class="stat-label">Compressed KV</span>
+                                <span class="stat-value" id="stat-kv-comp-entries">-</span>
+                                <span class="stat-sub" id="stat-kv-comp-entries-sub"></span>
+                            </div>
+                            <div class="stat-card" id="card-kv-snapshots" title="Pinned System and Rolling Turn KV Cache Snapshots">
+                                <span class="stat-label">KV Snapshots</span>
+                                <span class="stat-value" id="stat-kv-snapshots">-</span>
+                                <span class="stat-sub" id="stat-kv-snapshots-sub"></span>
+                            </div>
+                        </div>
+
+                        <div class="kv-actions-row">
+                            <button type="button" class="action-btn kv-reset-btn" onclick="resetKvCacheFromBox(event)" title="Flush conversation KV cache and restore pinned System Prefix">
+                                <span class="material-symbols-outlined" style="font-size: 16px;">restart_alt</span>
+                                <span>Flush / Reset KV Cache</span>
+                            </button>
+                        </div>
                     </div>
-                    <div class="expert-meta-chip" id="expert-active-count-chip" title="Number of uniquely activated routed experts">
-                        <span class="material-symbols-outlined chip-icon">psychology</span>
-                        <span id="expert-active-count-val">0 active</span>
+                </details>
+
+                <!-- 2. Performance Stats (Second) -->
+                <details class="stats-section" id="perf-stats-details">
+                    <summary>
+                        <div class="summary-title-row">
+                            <span class="dock-summary-left">
+                                <span class="material-symbols-outlined dock-chevron">chevron_right</span>
+                                <span>Performance Stats</span>
+                            </span>
+                        </div>
+                    </summary>
+
+                    <div class="stats-group">
+                        <div class="stats-group-title" style="display: flex; justify-content: space-between; align-items: center;">
+                            <div style="display: flex; align-items: center; gap: 6px;">
+                                <span class="material-symbols-outlined stat-icon">bolt</span>
+                                <span>Last Message</span>
+                            </div>
+                            <span id="speculative-mode-badge" onclick="openSettingsPanel('settings-tab-general')" style="cursor: pointer; font-size: 10px; padding: 2px 7px; border-radius: 4px; background: rgba(167, 139, 250, 0.15); color: #a78bfa; border: 1px solid rgba(167, 139, 250, 0.35); font-weight: 500;" title="Click to adjust MTP & Tree Speculative parameters in Settings">
+                                MTP (Auto)
+                            </span>
+                        </div>
+                        <div class="stats-grid">
+                            <div class="stat-card">
+                                <span class="stat-label">TTFT</span>
+                                <span class="stat-value" id="stat-last-ttft">-</span>
+                            </div>
+                            <div class="stat-card" id="card-last-prefill" title="Actual evaluated token throughput">
+                                <span class="stat-label">Prefill Speed</span>
+                                <span class="stat-value" id="stat-last-prefill">-</span>
+                                <span class="stat-sub" id="stat-last-prefill-sub"></span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Decode Speed</span>
+                                <span class="stat-value" id="stat-last-decode">-</span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Tokens</span>
+                                <span class="stat-value" id="stat-last-tokens">-</span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Tool Time</span>
+                                <span class="stat-value" id="stat-last-tool-time">-</span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Tool Calls</span>
+                                <span class="stat-value" id="stat-last-tool-calls">-</span>
+                            </div>
+                        </div>
                     </div>
-                </div>
 
-                <!-- Cache Residency Distribution -->
-                <div class="cache-residency-bar" id="cache-residency-bar" title="Expert Cache Residency across VRAM (L1), DRAM (L2), and Disk (SSD)">
-                    <span class="residency-chip chip-l1" title="L1 VRAM Resident Experts">
-                        <span class="residency-dot dot-l1"></span>
-                        <span id="res-l1-label">L1: 11,008</span>
-                    </span>
-                    <span class="residency-chip chip-l2" title="L2 DRAM Resident Experts">
-                        <span class="residency-dot dot-l2"></span>
-                        <span id="res-l2-label">L2: 0</span>
-                    </span>
-                    <span class="residency-chip chip-ssd" title="SSD Cold Experts">
-                        <span class="residency-dot dot-ssd"></span>
-                        <span id="res-ssd-label">SSD: 0</span>
-                    </span>
-                </div>
-
-                <!-- Category & Tier Filters -->
-                <div class="expert-category-filters" id="expert-category-filters">
-                    <button type="button" class="cat-filter-btn active" data-filter-type="cat" data-filter="all">All</button>
-                    <button type="button" class="cat-filter-btn tier-l1-btn" data-filter-type="tier" data-filter="l1" title="Show only L1 VRAM experts">L1 VRAM</button>
-                    <button type="button" class="cat-filter-btn tier-l2-btn" data-filter-type="tier" data-filter="l2" title="Show only L2 DRAM experts">L2 DRAM</button>
-                    <button type="button" class="cat-filter-btn code-filter" data-filter-type="cat" data-filter="Coding / Syntax">Code</button>
-                    <button type="button" class="cat-filter-btn math-filter" data-filter-type="cat" data-filter="Math / Logic">Math</button>
-                    <button type="button" class="cat-filter-btn reasoning-filter" data-filter-type="cat" data-filter="Reasoning">Reasoning</button>
-                    <button type="button" class="cat-filter-btn prose-filter" data-filter-type="cat" data-filter="General Prose">Prose</button>
-                    <button type="button" class="cat-filter-btn format-filter" data-filter-type="cat" data-filter="Format / Syntax">Format</button>
-                </div>
-
-                <!-- Expert List / Mini Chart -->
-                <div class="expert-list-container" id="expert-list-container">
-                    <div class="expert-empty-hint" id="expert-empty-hint">
-                        <span class="material-symbols-outlined">info</span>
-                        <span>Expert specialization profile loaded.</span>
+                    <div class="stats-group">
+                        <div class="stats-group-title">
+                            <span class="material-symbols-outlined stat-icon">query_stats</span>
+                            <span>Session Average</span>
+                        </div>
+                        <div class="stats-grid">
+                            <div class="stat-card">
+                                <span class="stat-label">Avg TTFT</span>
+                                <span class="stat-value" id="stat-avg-ttft">-</span>
+                            </div>
+                            <div class="stat-card" id="card-avg-prefill" title="Session average hardware prefill speed">
+                                <span class="stat-label">Avg Prefill</span>
+                                <span class="stat-value" id="stat-avg-prefill">-</span>
+                                <span class="stat-sub" id="stat-avg-prefill-sub"></span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Avg Decode</span>
+                                <span class="stat-value" id="stat-avg-decode">-</span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Total Generated</span>
+                                <span class="stat-value" id="stat-total-tokens">-</span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Total Tool Time</span>
+                                <span class="stat-value" id="stat-avg-tool-time">-</span>
+                            </div>
+                            <div class="stat-card">
+                                <span class="stat-label">Total Tool Calls</span>
+                                <span class="stat-value" id="stat-total-tool-calls">-</span>
+                            </div>
+                        </div>
                     </div>
-                </div>
+                </details>
 
-                <!-- Export Action -->
-                <div class="expert-actions-row">
-                    <button type="button" class="action-btn download-profile-btn" onclick="downloadExpertProfileJson()" title="Download complete expert profile JSON">
-                        <span class="material-symbols-outlined">download</span>
-                        <span>Export Profile JSON</span>
-                    </button>
-                </div>
-            </details>
+                <!-- 3. Expert Specialization (Third — Visible Only for Active MoE Models) -->
+                <details class="stats-section expert-profile-section" id="expert-profile-details" style="display: none;">
+                    <summary>
+                        <div class="summary-title-row">
+                            <span class="dock-summary-left">
+                                <span class="material-symbols-outlined dock-chevron">chevron_right</span>
+                                <span>Expert Specialization</span>
+                            </span>
+                            <span class="refresh-badge-btn" onclick="fetchExpertProfile(event)" title="Refresh Expert Stats">
+                                <span class="material-symbols-outlined refresh-icon">refresh</span>
+                            </span>
+                        </div>
+                    </summary>
+
+                    <div class="expert-stats-header">
+                        <div class="expert-meta-chip" id="expert-tracked-tokens-chip" title="Total tokens profiled during inference">
+                            <span class="material-symbols-outlined chip-icon">analytics</span>
+                            <span id="expert-tracked-tokens-val">0 tokens</span>
+                        </div>
+                        <div class="expert-meta-chip" id="expert-active-count-chip" title="Number of uniquely activated routed experts">
+                            <span class="material-symbols-outlined chip-icon">psychology</span>
+                            <span id="expert-active-count-val">0 active</span>
+                        </div>
+                    </div>
+
+                    <!-- Cache Residency Distribution -->
+                    <div class="cache-residency-bar" id="cache-residency-bar" title="Expert Cache Residency across VRAM (L1), DRAM (L2), and Disk (SSD)">
+                        <span class="residency-chip chip-l1" title="L1 VRAM Resident Experts">
+                            <span class="residency-dot dot-l1"></span>
+                            <span id="res-l1-label">L1: 11,008</span>
+                        </span>
+                        <span class="residency-chip chip-l2" title="L2 DRAM Resident Experts">
+                            <span class="residency-dot dot-l2"></span>
+                            <span id="res-l2-label">L2: 0</span>
+                        </span>
+                        <span class="residency-chip chip-ssd" title="SSD Cold Experts">
+                            <span class="residency-dot dot-ssd"></span>
+                            <span id="res-ssd-label">SSD: 0</span>
+                        </span>
+                    </div>
+
+                    <!-- Category & Tier Filters -->
+                    <div class="expert-category-filters" id="expert-category-filters">
+                        <button type="button" class="cat-filter-btn active" data-filter-type="cat" data-filter="all">All</button>
+                        <button type="button" class="cat-filter-btn tier-l1-btn" data-filter-type="tier" data-filter="l1" title="Show only L1 VRAM experts">L1 VRAM</button>
+                        <button type="button" class="cat-filter-btn tier-l2-btn" data-filter-type="tier" data-filter="l2" title="Show only L2 DRAM experts">L2 DRAM</button>
+                        <button type="button" class="cat-filter-btn code-filter" data-filter-type="cat" data-filter="Coding / Syntax">Code</button>
+                        <button type="button" class="cat-filter-btn math-filter" data-filter-type="cat" data-filter="Math / Logic">Math</button>
+                        <button type="button" class="cat-filter-btn reasoning-filter" data-filter-type="cat" data-filter="Reasoning">Reasoning</button>
+                        <button type="button" class="cat-filter-btn prose-filter" data-filter-type="cat" data-filter="General Prose">Prose</button>
+                        <button type="button" class="cat-filter-btn format-filter" data-filter-type="cat" data-filter="Format / Syntax">Format</button>
+                    </div>
+
+                    <!-- Expert List / Mini Chart -->
+                    <div class="expert-list-container" id="expert-list-container">
+                        <div class="expert-empty-hint" id="expert-empty-hint">
+                            <span class="material-symbols-outlined">info</span>
+                            <span>Expert specialization profile loaded.</span>
+                        </div>
+                    </div>
+
+                    <!-- Export Action -->
+                    <div class="expert-actions-row">
+                        <button type="button" class="action-btn download-profile-btn" onclick="downloadExpertProfileJson()" title="Download complete expert profile JSON">
+                            <span class="material-symbols-outlined">download</span>
+                            <span>Export Profile JSON</span>
+                        </button>
+                    </div>
+                </details>
+            </div>
         </aside>
 
         <!-- Main Chat Area -->
@@ -379,27 +420,41 @@
                         </div>
                     </div>
                 </div>
-                <!-- Operational Mode Switch (Chat vs Agentic) -->
-                <div class="mode-toggle-group" id="mode-toggle-group" title="Operational Mode: Chat (Outputs code to chat markdown) vs Agentic (Autonomous workspace tools)">
-                    <button type="button" class="mode-toggle-btn active" id="mode-btn-chat" onclick="setOperationalMode('chat')" title="Chat Mode: Code, models, and results output directly in chat markdown unless file creation is explicitly requested">
-                        <span class="material-symbols-outlined mode-toggle-icon">chat</span>
-                        <span>Chat</span>
-                    </button>
-                    <button type="button" class="mode-toggle-btn" id="mode-btn-agentic" onclick="setOperationalMode('agentic')" title="Agentic Mode: Unrestricted autonomous workspace tool and file execution">
-                        <span class="material-symbols-outlined mode-toggle-icon">smart_toy</span>
-                        <span>Agentic</span>
-                    </button>
+
+                <!-- Centered Live Minnie Avatar (Pinned Above Conversation) -->
+                <div class="topbar-center">
+                    <div class="minnie-topbar-brand" id="minnie-sidebar-brand" title="Minnie — Live AI Agent">
+                        <svg id="minnie-header-svg" viewBox="76 190 896 650" aria-label="Minnie"></svg>
+                    </div>
                 </div>
-                <div class="topbar-actions">
-                    <button type="button" class="topbar-icon-btn settings-toggle-btn" id="settings-toggle-btn" onclick="toggleSettingsPanel()" title="Toggle Settings Panel">
-                        <span class="material-symbols-outlined">tune</span>
-                    </button>
-                    <button type="button" class="topbar-icon-btn preview-toggle-btn" id="preview-toggle-btn" onclick="togglePreviewPanel()" title="Toggle HTML Preview Panel">
-                        <span class="material-symbols-outlined">preview</span>
-                    </button>
-                    <button type="button" class="topbar-icon-btn" onclick="clearChat()" title="Clear Chat History">
-                        <span class="material-symbols-outlined">delete_sweep</span>
-                    </button>
+
+                <!-- Right Controls: Mode Switch + Actions -->
+                <div class="topbar-right">
+                    <!-- Operational Mode Switch (Chat vs Agentic) -->
+                    <div class="mode-toggle-group" id="mode-toggle-group" title="Operational Mode: Chat (Outputs code to chat markdown) vs Agentic (Autonomous workspace tools)">
+                        <button type="button" class="mode-toggle-btn active" id="mode-btn-chat" onclick="setOperationalMode('chat')" title="Chat Mode: Code, models, and results output directly in chat markdown unless file creation is explicitly requested">
+                            <span class="material-symbols-outlined mode-toggle-icon">chat</span>
+                            <span>Chat</span>
+                        </button>
+                        <button type="button" class="mode-toggle-btn" id="mode-btn-agentic" onclick="setOperationalMode('agentic')" title="Agentic Mode: Unrestricted autonomous workspace tool and file execution">
+                            <span class="material-symbols-outlined mode-toggle-icon">smart_toy</span>
+                            <span>Agentic</span>
+                        </button>
+                    </div>
+                    <div class="topbar-actions">
+                        <button type="button" class="topbar-icon-btn theme-toggle-btn" id="theme-toggle-btn" onclick="toggleUiTheme()" title="Switch between Dark and Light theme">
+                            <span class="material-symbols-outlined" id="theme-toggle-icon">light_mode</span>
+                        </button>
+                        <button type="button" class="topbar-icon-btn settings-toggle-btn" id="settings-toggle-btn" onclick="toggleSettingsPanel()" title="Toggle Settings Panel">
+                            <span class="material-symbols-outlined">tune</span>
+                        </button>
+                        <button type="button" class="topbar-icon-btn preview-toggle-btn" id="preview-toggle-btn" onclick="togglePreviewPanel()" title="Toggle Workspace & Studio Panel">
+                            <span class="material-symbols-outlined">preview</span>
+                        </button>
+                        <button type="button" class="topbar-icon-btn" onclick="clearChat()" title="Clear Chat History">
+                            <span class="material-symbols-outlined">delete_sweep</span>
+                        </button>
+                    </div>
                 </div>
             </header>
             
@@ -419,8 +474,8 @@
                 <!-- Image Attachment Preview Chip -->
                 <div id="image-attachment-preview" class="image-attachment-preview hidden">
                     <div class="attachment-thumb-card">
-                        <img id="attachment-thumb-img" src="" alt="Attached image preview" />
-                        <div class="attachment-meta">
+                        <img id="attachment-thumb-img" src="" alt="Attached image preview" title="Click to view full size" />
+                        <div class="attachment-meta" title="Click to view full size">
                             <span id="attachment-filename">image.png</span>
                             <span id="attachment-filesize">768x768</span>
                         </div>
@@ -502,21 +557,15 @@
             <div class="resizer-knob"></div>
         </div>
 
-        <!-- HTML Preview & Test Panel -->
+        <!-- Workspace & Studio Panel -->
         <aside class="preview-panel" id="preview-panel">
             <div class="preview-header">
-                <div class="preview-title-area">
-                    <span class="material-symbols-outlined preview-logo-icon">html</span>
-                    <span class="preview-title">HTML Preview</span>
-                    <span class="doc-badge" id="doc-status-badge">Ready</span>
-                </div>
-
                 <div class="preview-tabs">
-                    <button type="button" class="preview-tab active" data-tab="tab-preview" title="Rendered View">
+                    <button type="button" class="preview-tab active" data-tab="tab-preview" title="Live HTML & Web Preview">
                         <span class="material-symbols-outlined">visibility</span>
                         <span>Preview</span>
                     </button>
-                    <button type="button" class="preview-tab" data-tab="tab-code" title="View/Edit Source Code">
+                    <button type="button" class="preview-tab" data-tab="tab-code" title="View & Edit Source Code">
                         <span class="material-symbols-outlined">code</span>
                         <span>Code</span>
                     </button>
@@ -526,7 +575,7 @@
                     </button>
                     <button type="button" class="preview-tab" data-tab="tab-retrieved" title="Retrieved Web Documents & Sources">
                         <span class="material-symbols-outlined">travel_explore</span>
-                        <span>Retrieved Documents</span>
+                        <span>Sources</span>
                         <span class="console-count-badge" id="retrieved-docs-badge" style="display:none;">0</span>
                     </button>
                     <button type="button" class="preview-tab" data-tab="tab-console" title="Console Logs & Errors">
@@ -536,37 +585,11 @@
                     </button>
                 </div>
 
-                <div class="preview-actions">
-                    <div class="viewport-controls" id="viewport-controls">
-                        <button type="button" class="preview-tool-btn active" data-viewport="100%" title="Desktop View (100%)">
-                            <span class="material-symbols-outlined">desktop_windows</span>
-                        </button>
-                        <button type="button" class="preview-tool-btn" data-viewport="768px" title="Tablet View (768px)">
-                            <span class="material-symbols-outlined">tablet_mac</span>
-                        </button>
-                        <button type="button" class="preview-tool-btn" data-viewport="375px" title="Mobile View (375px)">
-                            <span class="material-symbols-outlined">smartphone</span>
-                        </button>
-                    </div>
-
-                    <div class="action-divider"></div>
-
-                    <button type="button" class="preview-tool-btn" id="preview-theme-btn" onclick="togglePreviewBg()" title="Toggle Canvas Background (Dark/Light/Checker)">
-                        <span class="material-symbols-outlined">contrast</span>
-                    </button>
-                    <button type="button" class="preview-tool-btn" onclick="reloadPreview()" title="Reload HTML Preview">
-                        <span class="material-symbols-outlined">refresh</span>
-                    </button>
-                    <button type="button" class="preview-tool-btn" onclick="openPreviewInNewTab()" title="Open Preview in New Window/Tab">
-                        <span class="material-symbols-outlined">open_in_new</span>
-                    </button>
-                    <button type="button" class="preview-tool-btn" onclick="downloadPreviewHtml()" title="Download as .html File">
-                        <span class="material-symbols-outlined">download</span>
-                    </button>
+                <div class="preview-window-actions">
                     <button type="button" class="preview-tool-btn" id="preview-maximize-btn" onclick="toggleMaximizePreview()" title="Maximize / Restore Panel">
                         <span class="material-symbols-outlined">fullscreen</span>
                     </button>
-                    <button type="button" class="preview-tool-btn close-btn" onclick="closePreviewPanel()" title="Close Preview Panel">
+                    <button type="button" class="preview-tool-btn close-btn" onclick="closePreviewPanel()" title="Close Panel">
                         <span class="material-symbols-outlined">close</span>
                     </button>
                 </div>
@@ -576,6 +599,43 @@
             <div class="preview-content">
                 <!-- Preview Tab Pane -->
                 <div class="tab-pane active" id="tab-preview">
+                    <div class="preview-subtoolbar">
+                        <div class="preview-title-area">
+                            <span class="material-symbols-outlined preview-logo-icon">web_asset</span>
+                            <span class="preview-title">Live Preview</span>
+                            <span class="doc-badge" id="doc-status-badge">Ready</span>
+                        </div>
+
+                        <div class="preview-actions">
+                            <div class="viewport-controls" id="viewport-controls">
+                                <button type="button" class="preview-tool-btn active" data-viewport="100%" title="Desktop View (100%)">
+                                    <span class="material-symbols-outlined">desktop_windows</span>
+                                </button>
+                                <button type="button" class="preview-tool-btn" data-viewport="768px" title="Tablet View (768px)">
+                                    <span class="material-symbols-outlined">tablet_mac</span>
+                                </button>
+                                <button type="button" class="preview-tool-btn" data-viewport="375px" title="Mobile View (375px)">
+                                    <span class="material-symbols-outlined">smartphone</span>
+                                </button>
+                            </div>
+
+                            <div class="action-divider"></div>
+
+                            <button type="button" class="preview-tool-btn" id="preview-theme-btn" onclick="togglePreviewBg()" title="Toggle Canvas Background (Dark/Light/Grid)">
+                                <span class="material-symbols-outlined">contrast</span>
+                            </button>
+                            <button type="button" class="preview-tool-btn" onclick="reloadPreview()" title="Reload Preview">
+                                <span class="material-symbols-outlined">refresh</span>
+                            </button>
+                            <button type="button" class="preview-tool-btn" onclick="openPreviewInNewTab()" title="Open in New Window/Tab">
+                                <span class="material-symbols-outlined">open_in_new</span>
+                            </button>
+                            <button type="button" class="preview-tool-btn" onclick="downloadPreviewHtml()" title="Download as .html File">
+                                <span class="material-symbols-outlined">download</span>
+                            </button>
+                        </div>
+                    </div>
+
                     <div class="preview-canvas dark-bg" id="preview-canvas">
                         <div class="viewport-frame" id="viewport-frame">
                             <iframe id="preview-iframe" 
@@ -583,12 +643,14 @@
                                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                                     title="HTML Document Preview"></iframe>
                             <div class="preview-empty-state" id="preview-empty-state">
-                                <span class="material-symbols-outlined empty-icon">web_asset</span>
-                                <h3>No HTML Document Loaded</h3>
-                                <p>Ask Moecher to generate an HTML document or web app, or paste your HTML into the <b>Code</b> tab.</p>
-                                <button type="button" class="action-btn" onclick="loadSampleHtml()" style="margin-top: 14px;">
-                                    <span class="material-symbols-outlined">play_circle</span>
-                                    <span>Load Interactive Demo</span>
+                                <div class="empty-icon-tile">
+                                    <span class="material-symbols-outlined empty-icon">web_asset</span>
+                                </div>
+                                <h3>No Document Loaded</h3>
+                                <p>Ask Minnie to build an interactive page or app, or paste markup directly in the <b>Code</b> tab.</p>
+                                <button type="button" class="action-btn" onclick="loadSampleHtml()">
+                                    <span class="material-symbols-outlined">play_arrow</span>
+                                    <span>Load Sample Document</span>
                                 </button>
                             </div>
                         </div>
@@ -597,14 +659,14 @@
 
                 <!-- 3D Studio Tab Pane -->
                 <div class="tab-pane" id="tab-3d">
-                    <div class="three-studio-container" id="three-studio-container">
-                        <!-- 3D Floating Action Toolbar -->
-                        <div class="three-toolbar glass-toolbar">
-                            <div class="toolbar-group">
-                                <button type="button" class="three-tool-btn active" id="btn-tool-select" onclick="ThreeStudio.setTransformMode('select')" title="Select Tool (Click to select mesh)">
+                    <!-- Contextual 3D Studio Sub-Toolbar (Docked, Zero Collision) -->
+                    <div class="three-toolbar">
+                        <div class="three-toolbar-left">
+                            <div class="toolbar-seg-group">
+                                <button type="button" class="three-tool-btn active" id="btn-tool-select" onclick="ThreeStudio.setTransformMode('select')" title="Select Tool (Click mesh)">
                                     <span class="material-symbols-outlined">near_me</span>
                                 </button>
-                                <button type="button" class="three-tool-btn" id="btn-tool-translate" onclick="ThreeStudio.setTransformMode('translate')" title="Translate / Move Object (W or G)">
+                                <button type="button" class="three-tool-btn" id="btn-tool-translate" onclick="ThreeStudio.setTransformMode('translate')" title="Translate / Move (W or G)">
                                     <span class="material-symbols-outlined">open_with</span>
                                 </button>
                                 <button type="button" class="three-tool-btn" id="btn-tool-rotate" onclick="ThreeStudio.setTransformMode('rotate')" title="Rotate Object (E or R)">
@@ -633,23 +695,24 @@
                                     <span class="material-symbols-outlined">center_focus_strong</span>
                                 </button>
                             </div>
-                            <div class="toolbar-separator"></div>
-                            <div class="toolbar-group">
-                                <button type="button" class="three-tool-btn" id="btn-tool-edit-code" onclick="ThreeStudio.openCodeEditor()" title="View & Edit 3D Source Code">
-                                    <span class="material-symbols-outlined">code</span>
-                                    <span class="btn-label">Code</span>
-                                </button>
-                                <button type="button" class="three-tool-btn export-btn" id="btn-export-glb" onclick="ThreeStudio.exportGLTF()" title="Export Scene to GLB">
-                                    <span class="material-symbols-outlined">download</span>
-                                    <span class="btn-label">GLB</span>
-                                </button>
-                                <button type="button" class="three-tool-btn export-btn" id="btn-export-obj" onclick="ThreeStudio.exportOBJ()" title="Export Scene to OBJ">
-                                    <span class="material-symbols-outlined">download</span>
-                                    <span class="btn-label">OBJ</span>
-                                </button>
-                            </div>
                         </div>
+                        <div class="three-toolbar-right">
+                            <button type="button" class="three-tool-btn studio-chip-btn" id="btn-tool-edit-code" onclick="ThreeStudio.openCodeEditor()" title="View & Edit 3D Source Code">
+                                <span class="material-symbols-outlined">code</span>
+                                <span class="btn-label">Source</span>
+                            </button>
+                            <button type="button" class="three-tool-btn export-btn" id="btn-export-glb" onclick="ThreeStudio.exportGLTF()" title="Export Scene to GLB">
+                                <span class="material-symbols-outlined">download</span>
+                                <span class="btn-label">GLB</span>
+                            </button>
+                            <button type="button" class="three-tool-btn export-btn" id="btn-export-obj" onclick="ThreeStudio.exportOBJ()" title="Export Scene to OBJ">
+                                <span class="material-symbols-outlined">download</span>
+                                <span class="btn-label">OBJ</span>
+                            </button>
+                        </div>
+                    </div>
 
+                    <div class="three-studio-container" id="three-studio-container">
                         <!-- WebGL Canvas Viewport -->
                         <div class="three-canvas-wrapper" id="three-canvas-wrapper">
                             <canvas id="three-viewport-canvas"></canvas>
@@ -661,24 +724,26 @@
                             </div>
                             
                             <div class="three-empty-state" id="three-empty-state">
-                                <span class="material-symbols-outlined empty-icon">view_in_ar</span>
+                                <div class="empty-icon-tile">
+                                    <span class="material-symbols-outlined empty-icon">view_in_ar</span>
+                                </div>
                                 <h3>3D Studio Viewport</h3>
-                                <p>Ask Moecher to model an object in 3D, or drop an image and ask for a 3D model.</p>
-                                <button type="button" class="action-btn" onclick="ThreeStudio.loadDemoModel()" style="margin-top: 14px;">
-                                    <span class="material-symbols-outlined">play_circle</span>
-                                    <span>Load Interactive 3D Demo</span>
+                                <p>Ask Minnie to model an object in 3D, or attach a reference photo to reconstruct a watertight scene.</p>
+                                <button type="button" class="action-btn" onclick="ThreeStudio.loadDemoModel()">
+                                    <span class="material-symbols-outlined">play_arrow</span>
+                                    <span>Load 3D Demo Scene</span>
                                 </button>
                             </div>
                         </div>
 
-                        <!-- Floating Inspector & Outliner Drawer -->
+                        <!-- Docked Inspector & Outliner Drawer -->
                         <aside class="three-inspector-drawer" id="three-inspector-drawer">
                             <div class="inspector-header">
                                 <div class="inspector-title">
                                     <span class="material-symbols-outlined">tune</span>
-                                    <span>3D Inspector</span>
+                                    <span>Inspector</span>
                                 </div>
-                                <button type="button" class="inspector-toggle-btn" id="inspector-toggle-btn" onclick="ThreeStudio.toggleInspector()" title="Toggle Inspector">
+                                <button type="button" class="inspector-toggle-btn" id="inspector-toggle-btn" onclick="ThreeStudio.toggleInspector()" title="Collapse / Expand Inspector">
                                     <span class="material-symbols-outlined">chevron_right</span>
                                 </button>
                             </div>
@@ -693,7 +758,10 @@
 
                                 <!-- Selected Object Info -->
                                 <div class="inspector-section" id="inspector-selection-section">
-                                    <div class="section-title">Selected Mesh: <span id="selected-mesh-name">None</span></div>
+                                    <div class="section-title-row">
+                                        <span class="section-title">Selection</span>
+                                        <span class="selected-mesh-pill" id="selected-mesh-name">None</span>
+                                    </div>
                                     
                                     <!-- Transform Controls -->
                                     <div class="prop-group">
@@ -706,9 +774,9 @@
                                     </div>
 
                                     <!-- Material Controls -->
-                                    <div class="prop-group">
-                                        <label class="prop-label">Material Shading</label>
-                                        <select id="mesh-material-type" class="inspector-select" onchange="ThreeStudio.changeSelectedMaterialType(this.value)" disabled>
+                                    <div class="prop-row-inline">
+                                        <label class="prop-label" for="mesh-material-type">Shading</label>
+                                        <select id="mesh-material-type" class="inspector-select compact-inspector-select" onchange="ThreeStudio.changeSelectedMaterialType(this.value)" disabled>
                                             <option value="MeshStandardMaterial">Standard PBR</option>
                                             <option value="MeshPhysicalMaterial">Physical (Clearcoat)</option>
                                             <option value="MeshPhongMaterial">Phong (Glossy)</option>
@@ -716,82 +784,78 @@
                                         </select>
                                     </div>
 
-                                    <div class="prop-group">
-                                        <label class="prop-label">Diffuse Color</label>
+                                    <div class="prop-row-inline">
+                                        <label class="prop-label" for="mesh-color-picker">Diffuse</label>
                                         <div class="color-picker-row">
                                             <input type="color" id="mesh-color-picker" value="#3b82f6" onchange="ThreeStudio.updateSelectedMaterial()" disabled>
-                                            <span id="mesh-color-hex">#3b82f6</span>
+                                            <span class="color-hex-code" id="mesh-color-hex">#3b82f6</span>
                                         </div>
                                     </div>
 
-                                    <div class="prop-group">
-                                        <label class="prop-label">Emissive Glow</label>
+                                    <div class="prop-row-inline">
+                                        <label class="prop-label" for="mesh-emissive-picker">Emissive</label>
                                         <div class="color-picker-row">
                                             <input type="color" id="mesh-emissive-picker" value="#000000" onchange="ThreeStudio.updateSelectedMaterial()" disabled>
-                                            <span id="mesh-emissive-hex">#000000</span>
+                                            <span class="color-hex-code" id="mesh-emissive-hex">#000000</span>
                                         </div>
                                     </div>
 
-                                    <div class="prop-group">
-                                        <div class="slider-header">
-                                            <label class="prop-label">Roughness</label>
-                                            <span id="mesh-roughness-val">0.5</span>
+                                    <div class="prop-row-inline">
+                                        <label class="prop-label" for="mesh-roughness-slider">Roughness</label>
+                                        <div class="inspector-inline-slider">
+                                            <input type="range" min="0" max="1" step="0.05" id="mesh-roughness-slider" value="0.5" oninput="ThreeStudio.updateSelectedMaterial()" disabled>
+                                            <span class="inspector-slider-val" id="mesh-roughness-val">0.5</span>
                                         </div>
-                                        <input type="range" min="0" max="1" step="0.05" id="mesh-roughness-slider" value="0.5" oninput="ThreeStudio.updateSelectedMaterial()" disabled>
                                     </div>
 
-                                    <div class="prop-group">
-                                        <div class="slider-header">
-                                            <label class="prop-label">Metalness</label>
-                                            <span id="mesh-metalness-val">0.2</span>
+                                    <div class="prop-row-inline">
+                                        <label class="prop-label" for="mesh-metalness-slider">Metalness</label>
+                                        <div class="inspector-inline-slider">
+                                            <input type="range" min="0" max="1" step="0.05" id="mesh-metalness-slider" value="0.2" oninput="ThreeStudio.updateSelectedMaterial()" disabled>
+                                            <span class="inspector-slider-val" id="mesh-metalness-val">0.2</span>
                                         </div>
-                                        <input type="range" min="0" max="1" step="0.05" id="mesh-metalness-slider" value="0.2" oninput="ThreeStudio.updateSelectedMaterial()" disabled>
                                     </div>
 
-                                    <div class="prop-group">
-                                        <div class="slider-header">
-                                            <label class="prop-label">Opacity</label>
-                                            <span id="mesh-opacity-val">1.0</span>
+                                    <div class="prop-row-inline">
+                                        <label class="prop-label" for="mesh-opacity-slider">Opacity</label>
+                                        <div class="inspector-inline-slider">
+                                            <input type="range" min="0" max="1" step="0.05" id="mesh-opacity-slider" value="1.0" oninput="ThreeStudio.updateSelectedMaterial()" disabled>
+                                            <span class="inspector-slider-val" id="mesh-opacity-val">1.0</span>
                                         </div>
-                                        <input type="range" min="0" max="1" step="0.05" id="mesh-opacity-slider" value="1.0" oninput="ThreeStudio.updateSelectedMaterial()" disabled>
                                     </div>
 
-                                    <div class="prop-group">
-                                        <label class="checkbox-label" style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text-secondary); cursor:pointer;">
-                                            <input type="checkbox" id="mesh-wireframe-toggle" onchange="ThreeStudio.updateSelectedMaterial()" disabled>
-                                            <span>Wireframe Mode</span>
-                                        </label>
-                                    </div>
+                                    <label class="inspector-switch-row">
+                                        <span class="prop-label">Wireframe Mode</span>
+                                        <input type="checkbox" class="inspector-pill-switch" id="mesh-wireframe-toggle" onchange="ThreeStudio.updateSelectedMaterial()" disabled>
+                                    </label>
 
                                     <!-- Texture & Surface Mapping -->
                                     <div class="section-divider"></div>
-                                    <div class="section-title">Texture Map</div>
+                                    <div class="section-title-row">
+                                        <span class="section-title">Texture Map</span>
+                                        <span id="texture-meta-dim" class="texture-badge">Solid Material</span>
+                                    </div>
 
-                                    <div class="texture-slot-box">
-                                        <div class="texture-preview-box" id="texture-preview-box">
-                                            <div class="no-texture-msg" id="no-texture-placeholder">
-                                                <span class="material-symbols-outlined">texture</span>
-                                                <span>No Texture Applied</span>
-                                            </div>
-                                            <img id="texture-preview-img" style="display:none;" alt="Applied Texture">
+                                    <div class="texture-preview-box" id="texture-preview-box">
+                                        <div class="no-texture-msg" id="no-texture-placeholder">
+                                            <span class="material-symbols-outlined">texture</span>
+                                            <span>No Texture Applied</span>
                                         </div>
-                                        <div class="texture-meta-row">
-                                            <span id="texture-meta-dim" class="texture-badge">Solid Material</span>
-                                        </div>
+                                        <img id="texture-preview-img" style="display:none;" alt="Applied Texture">
                                     </div>
 
                                     <div class="texture-btn-grid">
                                         <button type="button" class="btn-texture-action primary" id="btn-crop-chat-photo" onclick="ThreeStudio.openPhotoCropper()" title="Crop texture patch from uploaded photo" disabled>
                                             <span class="material-symbols-outlined">crop</span>
-                                            <span>Crop from Photo</span>
+                                            <span>Crop Photo</span>
                                         </button>
                                         <button type="button" class="btn-texture-action" id="btn-apply-full-photo" onclick="ThreeStudio.applyChatPhotoToSelected()" title="Apply whole uploaded photo" disabled>
                                             <span class="material-symbols-outlined">image</span>
-                                            <span>Apply Full Photo</span>
+                                            <span>Full Photo</span>
                                         </button>
                                         <button type="button" class="btn-texture-action" id="btn-upload-custom-tex" onclick="document.getElementById('custom-texture-file-input').click()" title="Load custom texture file" disabled>
                                             <span class="material-symbols-outlined">upload_file</span>
-                                            <span>Custom Texture</span>
+                                            <span>Custom</span>
                                         </button>
                                         <button type="button" class="btn-texture-action danger" id="btn-remove-tex" onclick="ThreeStudio.removeTextureFromSelected()" title="Remove texture map" disabled>
                                             <span class="material-symbols-outlined">delete</span>
@@ -802,12 +866,18 @@
 
                                     <!-- UV Mapping Controls -->
                                     <div class="section-divider"></div>
-                                    <div class="section-title">UV Mapping & Tiling</div>
+                                    <div class="section-title-row">
+                                        <span class="section-title">UV Mapping</span>
+                                        <button type="button" class="btn-uv-reset" id="btn-reset-uv" onclick="ThreeStudio.resetUVMapping()" disabled>
+                                            <span class="material-symbols-outlined">restart_alt</span>
+                                            <span>Reset</span>
+                                        </button>
+                                    </div>
 
                                     <div class="uv-controls-container" id="uv-controls-container">
                                         <div class="prop-group">
                                             <div class="slider-header">
-                                                <label class="prop-label">UV Tiling (Repeat)</label>
+                                                <label class="prop-label">Tiling (Repeat)</label>
                                                 <div class="uv-presets">
                                                     <button type="button" class="uv-chip" onclick="ThreeStudio.setUVRepeatPreset(1, 1)">1x</button>
                                                     <button type="button" class="uv-chip" onclick="ThreeStudio.setUVRepeatPreset(2, 2)">2x</button>
@@ -821,35 +891,28 @@
                                         </div>
 
                                         <div class="prop-group">
-                                            <label class="prop-label">UV Offset (Shift)</label>
+                                            <label class="prop-label">Offset (Shift)</label>
                                             <div class="coord-inputs">
                                                 <span>U <input type="number" step="0.05" min="-10" max="10" id="uv-offset-u" value="0.0" oninput="ThreeStudio.updateUVMapping()" disabled></span>
                                                 <span>V <input type="number" step="0.05" min="-10" max="10" id="uv-offset-v" value="0.0" oninput="ThreeStudio.updateUVMapping()" disabled></span>
                                             </div>
                                         </div>
 
-                                        <div class="prop-group">
-                                            <div class="slider-header">
-                                                <label class="prop-label">UV Rotation</label>
-                                                <span id="uv-rotation-val">0°</span>
+                                        <div class="prop-row-inline">
+                                            <label class="prop-label" for="uv-rotation-slider">Rotation</label>
+                                            <div class="inspector-inline-slider">
+                                                <input type="range" min="0" max="360" step="1" id="uv-rotation-slider" value="0" oninput="ThreeStudio.updateUVMapping()" disabled>
+                                                <span class="inspector-slider-val" id="uv-rotation-val">0°</span>
                                             </div>
-                                            <input type="range" min="0" max="360" step="1" id="uv-rotation-slider" value="0" oninput="ThreeStudio.updateUVMapping()" disabled>
                                         </div>
 
-                                        <div class="prop-group">
-                                            <label class="prop-label">Wrap Mode</label>
-                                            <select id="uv-wrap-mode" class="inspector-select" onchange="ThreeStudio.updateUVMapping()" disabled>
-                                                <option value="RepeatWrapping">Repeat Wrapping</option>
+                                        <div class="prop-row-inline">
+                                            <label class="prop-label" for="uv-wrap-mode">Wrap</label>
+                                            <select id="uv-wrap-mode" class="inspector-select compact-inspector-select" onchange="ThreeStudio.updateUVMapping()" disabled>
+                                                <option value="RepeatWrapping">Repeat</option>
                                                 <option value="ClampToEdgeWrapping">Clamp to Edge</option>
-                                                <option value="MirroredRepeatWrapping">Mirrored Repeat</option>
+                                                <option value="MirroredRepeatWrapping">Mirrored</option>
                                             </select>
-                                        </div>
-
-                                        <div style="display:flex; justify-content:flex-end; margin-top:4px;">
-                                            <button type="button" class="btn-uv-reset" id="btn-reset-uv" onclick="ThreeStudio.resetUVMapping()" disabled>
-                                                <span class="material-symbols-outlined">restart_alt</span>
-                                                <span>Reset UVs</span>
-                                            </button>
                                         </div>
                                     </div>
                                 </div>
@@ -863,10 +926,10 @@
                     <div class="retrieved-toolbar">
                         <div class="retrieved-info">
                             <span class="material-symbols-outlined">travel_explore</span>
-                            <span id="retrieved-doc-count-label">0 Documents Retrieved</span>
+                            <span id="retrieved-doc-count-label">0 Sources Retrieved</span>
                         </div>
                         <div class="retrieved-actions">
-                            <button type="button" class="editor-btn" onclick="clearRetrievedDocs()" title="Clear Retrieved Documents">
+                            <button type="button" class="editor-btn" onclick="clearRetrievedDocs()" title="Clear Retrieved Sources">
                                 <span class="material-symbols-outlined">clear_all</span>
                                 <span>Clear</span>
                             </button>
@@ -874,9 +937,11 @@
                     </div>
                     <div class="retrieved-docs-container" id="retrieved-docs-container">
                         <div class="retrieved-empty-state" id="retrieved-empty-state">
-                            <span class="material-symbols-outlined empty-icon">travel_explore</span>
-                            <h3>No Documents Retrieved</h3>
-                            <p>Web pages and search results retrieved during chat turns will appear here as live interactive thumbnails.</p>
+                            <div class="empty-icon-tile">
+                                <span class="material-symbols-outlined empty-icon">travel_explore</span>
+                            </div>
+                            <h3>No Sources Retrieved</h3>
+                            <p>Web pages and search documents fetched during chat turns appear here as live previews.</p>
                         </div>
                     </div>
                 </div>
@@ -886,12 +951,13 @@
                     <div class="code-editor-bar">
                         <div class="editor-info">
                             <span class="material-symbols-outlined">data_object</span>
+                            <span id="editor-file-badge" class="editor-file-badge hidden"></span>
                             <span id="editor-doc-size">0 lines</span>
                         </div>
                         <div class="editor-actions">
                             <button type="button" class="editor-btn run-btn" onclick="runCodeFromEditor()" title="Re-render HTML in Preview">
                                 <span class="material-symbols-outlined">play_arrow</span>
-                                <span>Run Code</span>
+                                <span>Run</span>
                             </button>
                             <button type="button" class="editor-btn run-3d-btn" id="btn-editor-3d" onclick="run3DFromEditor()" title="Update and View in 3D Studio">
                                 <span class="material-symbols-outlined">view_in_ar</span>
@@ -913,7 +979,10 @@
                     </div>
                     <div class="code-editor-container">
                         <div class="editor-line-numbers" id="editor-line-numbers">1</div>
-                        <textarea id="preview-code-editor" class="preview-code-editor" spellcheck="false" placeholder="<!-- Paste or edit your HTML, CSS, and JS here... -->"></textarea>
+                        <div class="editor-stage">
+                            <pre class="editor-highlight-layer" id="editor-highlight-layer" aria-hidden="true"><span id="editor-active-line-band" class="editor-active-line-band hidden"></span><code id="editor-highlight-code"></code></pre>
+                            <textarea id="preview-code-editor" class="preview-code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="<!-- Paste or edit HTML, CSS, or Three.js source code... -->"></textarea>
+                        </div>
                     </div>
                 </div>
 
@@ -927,12 +996,12 @@
                             <button type="button" class="console-filter-btn" data-filter="log">Logs <span class="badge" id="badge-log-count">0</span></button>
                         </div>
                         <button type="button" class="console-tool-btn" onclick="clearConsoleLogs()" title="Clear Console">
-                            <span class="material-symbols-outlined">block</span>
+                            <span class="material-symbols-outlined">clear_all</span>
                             <span>Clear</span>
                         </button>
                     </div>
                     <div class="console-output" id="console-output">
-                        <div class="console-empty">Console is empty. Logs and errors from the running preview will appear here.</div>
+                        <div class="console-empty">No console output yet. Logs, warnings, and errors from active previews appear here.</div>
                     </div>
                 </div>
 
@@ -971,15 +1040,38 @@
                 <!-- Tab 1: General & Inference Settings -->
                 <div class="settings-tab-pane active" id="settings-tab-general">
                     <div class="settings-scroll-area">
+                        <!-- Appearance / Theme Selector -->
+                        <div class="agentic-card appearance-settings-section">
+                            <div class="setting-row-inline">
+                                <div class="agentic-card-header" style="flex: 1;">
+                                    <span class="material-symbols-outlined agentic-card-icon">palette</span>
+                                    <div class="agentic-card-title-group">
+                                        <h4>Appearance</h4>
+                                        <p class="agentic-subtitle">Interface color theme</p>
+                                    </div>
+                                </div>
+                                <div class="theme-segmented-control" role="group" aria-label="Color theme">
+                                    <button type="button" class="theme-seg-btn active" id="theme-btn-dark" onclick="setUiTheme('dark')">
+                                        <span class="material-symbols-outlined" style="font-size: 14px;">dark_mode</span>
+                                        <span>Dark</span>
+                                    </button>
+                                    <button type="button" class="theme-seg-btn" id="theme-btn-light" onclick="setUiTheme('light')">
+                                        <span class="material-symbols-outlined" style="font-size: 14px;">light_mode</span>
+                                        <span>Light</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
                         <!-- Hybrid Cloud APIs (External Wrapper) Card -->
-                        <div class="agentic-card" id="hybrid-cloud-settings-card" style="border: 1px solid rgba(56, 189, 248, 0.28); margin-bottom: 14px;">
+                        <div class="agentic-card" id="hybrid-cloud-settings-card">
                             <div class="agentic-card-header" onclick="toggleHybridCloudCard()" style="cursor: pointer; user-select: none;">
-                                <span class="material-symbols-outlined agentic-card-icon" style="color: #38bdf8;">cloud_sync</span>
+                                <span class="material-symbols-outlined agentic-card-icon">cloud_sync</span>
                                 <div class="agentic-card-title-group" style="flex: 1;">
                                     <h4>Hybrid Cloud APIs (Google, Claude, OpenAI)</h4>
-                                    <p class="agentic-subtitle">Route chat &amp; reasoning to external cloud APIs while keeping Moecher's local tools, 3D Studio, MCP servers, and GPU ZDB</p>
+                                    <p class="agentic-subtitle">Route chat &amp; reasoning to external cloud APIs while keeping local tools, 3D Studio, MCP, and ZDB</p>
                                 </div>
-                                <span class="material-symbols-outlined" id="hybrid-cloud-card-chevron" style="color: var(--text-secondary); font-size: 20px; transition: transform 0.2s ease;">expand_more</span>
+                                <span class="material-symbols-outlined" id="hybrid-cloud-card-chevron" style="color: var(--text-muted); font-size: 18px; transition: transform 0.2s ease;">expand_more</span>
                             </div>
 
                             <div id="hybrid-cloud-card-body" style="display: none;">
@@ -1167,145 +1259,136 @@
                         <!-- Inference & Model Parameters Card -->
                         <div class="agentic-card">
                             <div class="agentic-card-header">
-                                <span class="material-symbols-outlined agentic-card-icon" style="color: #38bdf8;">psychology</span>
+                                <span class="material-symbols-outlined agentic-card-icon">psychology</span>
                                 <div class="agentic-card-title-group">
-                                    <h4>Inference & Model Parameters</h4>
+                                    <h4>Inference &amp; Model Parameters</h4>
                                     <p class="agentic-subtitle">Sampling, temperature, thinking budgets, and system instructions</p>
                                 </div>
                             </div>
                             
-                            <div class="setting-item" style="margin-top: 10px;">
-                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                            <div class="setting-item" style="margin-top: 8px;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px;">
                                     <label for="system-prompt" style="margin-bottom: 0;">System Prompt</label>
-                                    <span id="system-prompt-sync-status" style="font-size: 11px; color: var(--text-secondary); display: flex; align-items: center; gap: 4px;">
-                                        <span style="display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #22c55e;"></span> Synced with engine
+                                    <span id="system-prompt-sync-status" class="settings-sync-pill">
+                                        <span class="settings-sync-dot"></span> Synced
                                     </span>
                                 </div>
-                                <textarea id="system-prompt" class="textarea-input" rows="6" style="font-family: inherit; font-size: 12px; line-height: 1.4; resize: vertical; min-height: 120px;" placeholder="System instructions (optional, defaults to model protocol)..."></textarea>
-                                <small style="color: var(--text-secondary); font-size: 11px; margin-top: 4px; display: block;">Synchronized with engine initial KV cache snapshot &amp; active tools.</small>
+                                <textarea id="system-prompt" class="textarea-input" rows="4" placeholder="System instructions (optional, defaults to model protocol)..."></textarea>
+                                <small class="settings-field-hint">Synchronized with engine initial KV cache snapshot &amp; active tools.</small>
                             </div>
 
-                            <div class="setting-item">
-                                <label>Temperature</label>
-                                <div class="slider-container">
-                                    <input type="range" id="temp-slider" min="0" max="1.5" step="0.05" value="1.0">
-                                    <span id="temp-val">1.0</span>
+                            <div class="settings-compact-rows">
+                                <div class="setting-row-inline compact-param-row">
+                                    <label for="temp-slider">Temperature</label>
+                                    <div class="slider-container compact-slider">
+                                        <input type="range" id="temp-slider" min="0" max="1.5" step="0.05" value="1.0">
+                                        <span id="temp-val" class="slider-readout">1.0</span>
+                                    </div>
+                                </div>
+
+                                <div class="setting-row-inline compact-param-row">
+                                    <label for="rep-penalty-slider">Repetition Penalty</label>
+                                    <div class="slider-container compact-slider">
+                                        <input type="range" id="rep-penalty-slider" min="1.0" max="1.3" step="0.02" value="1.00">
+                                        <span id="rep-penalty-val" class="slider-readout">1.00</span>
+                                    </div>
+                                </div>
+
+                                <div class="setting-row-inline compact-param-row">
+                                    <label for="tokens-input">Max Tokens</label>
+                                    <input type="number" id="tokens-input" value="20000" class="num-input compact-num-input">
+                                </div>
+
+                                <div class="setting-row-inline compact-param-row">
+                                    <label for="reasoning-effort">Reasoning Effort</label>
+                                    <select id="reasoning-effort" class="select-input compact-select-input">
+                                        <option value="none">None (Direct Answer)</option>
+                                        <option value="low">Low</option>
+                                        <option value="medium">Medium</option>
+                                        <option value="high" selected>High</option>
+                                        <option value="xhigh">Very High</option>
+                                        <option value="max">Max</option>
+                                    </select>
+                                </div>
+
+                                <div class="setting-row-inline compact-param-row">
+                                    <label for="thinking-budget">Thinking Budget</label>
+                                    <input type="number" id="thinking-budget" value="4096" min="0" max="32768" step="128" class="num-input compact-num-input">
                                 </div>
                             </div>
 
-                            <div class="setting-item">
-                                <label>Repetition Penalty</label>
-                                <div class="slider-container">
-                                    <input type="range" id="rep-penalty-slider" min="1.0" max="1.3" step="0.02" value="1.00">
-                                    <span id="rep-penalty-val">1.00</span>
-                                </div>
-                            </div>
-                            
-                            <div class="setting-item">
-                                <label>Max Tokens</label>
-                                <input type="number" id="tokens-input" value="20000" class="num-input">
-                            </div>
-
-                            <div class="setting-item">
-                                <label>Reasoning Effort</label>
-                                <select id="reasoning-effort" class="select-input">
-                                    <option value="none">None (Direct Answer)</option>
-                                    <option value="low">Low</option>
-                                    <option value="medium">Medium</option>
-                                    <option value="high" selected>High</option>
-                                    <option value="xhigh">Very High</option>
-                                    <option value="max">Max</option>
-                                </select>
-                            </div>
-
-                            <div class="setting-item">
-                                <label>Thinking Budget (Tokens)</label>
-                                <input type="number" id="thinking-budget" value="4096" min="0" max="32768" step="128" class="num-input">
-                            </div>
-                            
-                            <div class="setting-item">
-                                <label class="checkbox-label">
-                                    <input type="checkbox" id="thinking-enabled" checked>
-                                    Enable Thinking
+                            <div class="settings-switches-list">
+                                <label class="setting-switch-row">
+                                    <span>Enable Thinking</span>
+                                    <input type="checkbox" id="thinking-enabled" class="agentic-toggle" checked>
                                 </label>
-                            </div>
 
-                            <div class="setting-item">
-                                <label class="checkbox-label" title="Detect repeating token cycles and halt cleanly.">
-                                    <input type="checkbox" id="anti-loop-enabled">
-                                    Anti-Loop Repetition Detector
+                                <label class="setting-switch-row" title="Detect repeating token cycles and halt cleanly.">
+                                    <span>Anti-Loop Repetition Detector</span>
+                                    <input type="checkbox" id="anti-loop-enabled" class="agentic-toggle">
                                 </label>
-                            </div>
 
-                            <div class="setting-item">
-                                <label class="checkbox-label" title="Evaluate L1 VRAM missed MoE experts (L2 Pinned / L2.5 Unpinned RAM) in-place on the CPU using AVX2 in parallel with GPU L1-hit experts">
-                                    <input type="checkbox" id="cpu-experts-enabled" checked>
-                                    Hybrid CPU Expert Offload (L2/L2.5 Misses)
+                                <label class="setting-switch-row" title="Evaluate L1 VRAM missed MoE experts (L2 Pinned / L2.5 Unpinned RAM) in-place on the CPU using AVX2 in parallel with GPU L1-hit experts">
+                                    <span>Hybrid CPU Expert Offload (L2/L2.5)</span>
+                                    <input type="checkbox" id="cpu-experts-enabled" class="agentic-toggle" checked>
                                 </label>
-                            </div>
-                            <div style="display:none;"><label>
-                                    Anti-Loop Repetition Detector
-                                </label>
-                            </div>
+                                <div style="display:none;"><label>Anti-Loop Repetition Detector</label></div>
 
-                            <div class="setting-item">
-                                <label class="checkbox-label" title="Enable model to fetch and read content from web URLs (fetch_url)">
-                                    <input type="checkbox" id="web-retrieval-enabled" checked>
-                                    Web Retrieval
+                                <label class="setting-switch-row" title="Enable model to fetch and read content from web URLs (fetch_url)">
+                                    <span>Web Retrieval</span>
+                                    <input type="checkbox" id="web-retrieval-enabled" class="agentic-toggle" checked>
                                 </label>
-                            </div>
 
-                            <div class="setting-item">
-                                <label class="checkbox-label" title="When querying music or videos, search YouTube directly with zero API cost and instant playback">
-                                    <input type="checkbox" id="sidebar-fast-media-search" checked onchange="syncFastMediaSearchToggle(this.checked)">
-                                    Fast Media / YouTube (0 Cost)
+                                <label class="setting-switch-row" title="When querying music or videos, search YouTube directly with zero API cost and instant playback">
+                                    <span>Fast Media / YouTube (0 Cost)</span>
+                                    <input type="checkbox" id="sidebar-fast-media-search" class="agentic-toggle" checked onchange="syncFastMediaSearchToggle(this.checked)">
                                 </label>
                             </div>
                         </div>
 
                         <!-- Zero Decode Bypass (ZDB) / Fast Decision Mode Card -->
-                        <div class="agentic-card" style="margin-top: 14px; border: 1px solid rgba(168, 85, 247, 0.45); background: linear-gradient(180deg, rgba(168, 85, 247, 0.05) 0%, rgba(15, 23, 42, 0.4) 100%);">
+                        <div class="agentic-card">
                             <div class="agentic-card-header">
-                                <span class="material-symbols-outlined agentic-card-icon" style="color: #c084fc;">bolt</span>
+                                <span class="material-symbols-outlined agentic-card-icon">bolt</span>
                                 <div class="agentic-card-title-group">
-                                    <h4 style="color: #e9d5ff;">Zero Decode Bypass (ZDB)</h4>
+                                    <h4>Zero Decode Bypass (ZDB)</h4>
                                     <p class="agentic-subtitle">Sub-100ms Non-Autoregressive System 1 classification &amp; deterministic routing (0 decode passes)</p>
                                 </div>
                             </div>
 
-                            <div class="setting-item" style="margin-top: 10px;">
-                                <label class="checkbox-label" title="Enable Zero Decode Bypass (ZDB) for instant decision making without autoregressive decode loops">
-                                    <input type="checkbox" id="zdb-enabled" onchange="toggleZdbMode(this.checked);">
-                                    <span style="font-weight: 600; color: #f3e8ff;">Enable Zero Decode Bypass (ZDB)</span>
+                            <div class="settings-switches-list" style="margin-top: 6px;">
+                                <label class="setting-switch-row" title="Enable Zero Decode Bypass (ZDB) for instant decision making without autoregressive decode loops">
+                                    <span>Enable Zero Decode Bypass (ZDB)</span>
+                                    <input type="checkbox" id="zdb-enabled" class="agentic-toggle" onchange="toggleZdbMode(this.checked);">
                                 </label>
                             </div>
 
-                            <div id="zdb-options-panel" style="display: none; margin-top: 10px; padding: 10px; background: rgba(0,0,0,0.25); border-radius: 6px; border: 1px dashed rgba(192, 132, 252, 0.3);">
+                            <div id="zdb-options-panel" class="settings-subpanel" style="display: none;">
                                 <div class="setting-item">
-                                    <label for="zdb-choices-input" style="font-size: 12px; color: #d8b4fe;">Candidate Choices (comma-separated):</label>
-                                    <input type="text" id="zdb-choices-input" class="text-input" style="font-size: 12px; padding: 6px 10px; width: 100%; border-radius: 4px; border: 1px solid rgba(192, 132, 252, 0.4); background: #0f172a; color: #fff;" value="APPROVED, REJECTED" placeholder="e.g. APPROVED, REJECTED or POSITIVE, NEGATIVE, NEUTRAL" onchange="saveZdbSettings();">
+                                    <label for="zdb-choices-input" style="font-size: 12px;">Candidate Choices (comma-separated):</label>
+                                    <input type="text" id="zdb-choices-input" class="text-input num-input" style="font-size: 12px; width: 100%;" value="APPROVED, REJECTED" placeholder="e.g. APPROVED, REJECTED or POSITIVE, NEGATIVE, NEUTRAL" onchange="saveZdbSettings();">
                                     <small style="color: var(--text-secondary); font-size: 11px; margin-top: 4px; display: block;">Choices will be evaluated at step-zero prefill boundary with 0 decode passes.</small>
                                 </div>
                                 <div style="display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap;">
-                                    <button type="button" class="btn-preset" style="font-size: 10px; padding: 4px 8px; border-radius: 4px; background: rgba(192, 132, 252, 0.15); border: 1px solid rgba(192, 132, 252, 0.3); color: #e9d5ff; cursor: pointer;" onclick="setZdbPreset('APPROVED, REJECTED');">Preset: Approval</button>
-                                    <button type="button" class="btn-preset" style="font-size: 10px; padding: 4px 8px; border-radius: 4px; background: rgba(192, 132, 252, 0.15); border: 1px solid rgba(192, 132, 252, 0.3); color: #e9d5ff; cursor: pointer;" onclick="setZdbPreset('POSITIVE, NEGATIVE, NEUTRAL');">Preset: Sentiment</button>
-                                    <button type="button" class="btn-preset" style="font-size: 10px; padding: 4px 8px; border-radius: 4px; background: rgba(192, 132, 252, 0.15); border: 1px solid rgba(192, 132, 252, 0.3); color: #e9d5ff; cursor: pointer;" onclick="setZdbPreset('web_search, read_file, fetch_url, none');">Preset: Tool Router</button>
-                                    <button type="button" class="btn-preset" style="font-size: 10px; padding: 4px 8px; border-radius: 4px; background: rgba(192, 132, 252, 0.15); border: 1px solid rgba(192, 132, 252, 0.3); color: #e9d5ff; cursor: pointer;" onclick="setZdbPreset('CRITICAL, HIGH, MEDIUM, LOW');">Preset: Compliance</button>
+                                    <button type="button" class="editor-btn" onclick="setZdbPreset('APPROVED, REJECTED');">Preset: Approval</button>
+                                    <button type="button" class="editor-btn" onclick="setZdbPreset('POSITIVE, NEGATIVE, NEUTRAL');">Preset: Sentiment</button>
+                                    <button type="button" class="editor-btn" onclick="setZdbPreset('web_search, read_file, fetch_url, none');">Preset: Tool Router</button>
+                                    <button type="button" class="editor-btn" onclick="setZdbPreset('CRITICAL, HIGH, MEDIUM, LOW');">Preset: Compliance</button>
                                 </div>
-                                <div class="setting-item" style="margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(192, 132, 252, 0.2);">
+                                <div class="setting-item" style="margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border-subtle);">
                                     <label class="checkbox-label" title="Automatically fall back to System 2 autoregressive reasoning if step-0 confidence is low or if query requires deliberation">
                                         <input type="checkbox" id="zdb-auto-fallback" checked onchange="saveZdbSettings();">
-                                        <span style="font-weight: 600; color: #e9d5ff;">Hybrid System 1 / System 2 Confidence Arbiter</span>
+                                        <span style="font-weight: 500;">Hybrid System 1 / System 2 Confidence Arbiter</span>
                                     </label>
                                     <small style="color: var(--text-secondary); font-size: 11px; margin-top: 2px; display: block;">If the model hesitates or requires calculation, seamlessly falls back to autoregressive thinking.</small>
                                 </div>
                                 <div style="display: flex; gap: 10px; margin-top: 6px;">
                                     <div style="flex: 1;">
-                                        <label for="zdb-min-confidence" style="font-size: 11px; color: #d8b4fe;">Min Confidence: <span id="zdb-min-conf-val">0.70</span></label>
+                                        <label for="zdb-min-confidence" style="font-size: 11px;">Min Confidence: <span id="zdb-min-conf-val">0.70</span></label>
                                         <input type="range" id="zdb-min-confidence" min="0.50" max="0.99" step="0.01" value="0.70" style="width: 100%;" oninput="document.getElementById('zdb-min-conf-val').textContent = this.value; saveZdbSettings();">
                                     </div>
                                     <div style="flex: 1;">
-                                        <label for="zdb-max-top1-gap" style="font-size: 11px; color: #d8b4fe;">Max Top-1 Gap: <span id="zdb-max-gap-val">1.50</span></label>
+                                        <label for="zdb-max-top1-gap" style="font-size: 11px;">Max Top-1 Gap: <span id="zdb-max-gap-val">1.50</span></label>
                                         <input type="range" id="zdb-max-top1-gap" min="0.10" max="3.00" step="0.05" value="1.50" style="width: 100%;" oninput="document.getElementById('zdb-max-gap-val').textContent = this.value; saveZdbSettings();">
                                     </div>
                                 </div>
@@ -1313,7 +1396,7 @@
                         </div>
 
                         <!-- Speculative Decoding (MTP & Tree Attention) Settings Card -->
-                        <div class="agentic-card" style="margin-top: 14px; border: 1px solid rgba(56, 189, 248, 0.35);">
+                        <div class="agentic-card">
                             <div class="agentic-card-header">
                                 <span class="material-symbols-outlined agentic-card-icon" style="color: #38bdf8;">bolt</span>
                                 <div class="agentic-card-title-group">
@@ -1512,7 +1595,7 @@
                 <div class="settings-tab-pane" id="settings-tab-agentic">
                     <div class="settings-scroll-area">
                         <!-- Operational Mode Card (Chat vs Agentic) -->
-                        <div class="agentic-card" style="margin-bottom: 14px; border: 1px solid rgba(56, 189, 248, 0.4); background: linear-gradient(180deg, rgba(56, 189, 248, 0.06) 0%, rgba(15, 23, 42, 0.4) 100%);">
+                        <div class="agentic-card">
                             <div class="agentic-card-header">
                                 <span class="material-symbols-outlined agentic-card-icon" style="color: #38bdf8;">tune</span>
                                 <div class="agentic-card-title-group">
@@ -1574,14 +1657,14 @@
                             </div>
                             <div class="agentic-control-row">
                                 <div class="slider-container" style="flex:1;">
-                                    <input type="range" id="agentic-max-rounds-slider" min="1" max="30" step="1" value="10">
+                                    <input type="range" id="agentic-max-rounds-slider" min="1" max="150" step="1" value="10">
                                 </div>
                                 <div class="agentic-num-badge">
-                                    <input type="number" id="agentic-max-rounds-input" min="1" max="50" value="10" class="agentic-num-field">
+                                    <input type="number" id="agentic-max-rounds-input" min="1" max="200" value="10" class="agentic-num-field">
                                     <span>rounds</span>
                                 </div>
                             </div>
-                            <div class="agentic-hint">Default: 10 rounds. Configurable via CLI (--max-tool-rounds). Prevents runaway loops while allowing deep multi-step research.</div>
+                            <div class="agentic-hint">Default: 10 rounds (auto-raises to 120 rounds on security &amp; OPSEC audits). Configurable up to 200 or via CLI (--max-tool-rounds).</div>
                         </div>
 
                         <div class="agentic-card">
@@ -1606,6 +1689,13 @@
                                         <span class="agentic-switch-sub">Ask user confirmation if model attempts outside workspace access</span>
                                     </div>
                                     <input type="checkbox" id="agentic-require-auth" class="agentic-toggle" checked>
+                                </label>
+                                <label class="agentic-switch-row">
+                                    <div class="agentic-switch-info">
+                                        <span class="agentic-switch-label">Dynamic Sandbox PoC Verification (--verify-poc)</span>
+                                        <span class="agentic-switch-sub">Run Critical/High audit findings in a disposable git worktree unit test</span>
+                                    </div>
+                                    <input type="checkbox" id="agentic-verify-poc" class="agentic-toggle">
                                 </label>
                             </div>
                             
@@ -1677,6 +1767,14 @@
                                     <div class="tool-chip-text">
                                         <strong>create_3d_model</strong>
                                         <small>Interactive Three.js 3D Studio</small>
+                                    </div>
+                                </label>
+                                <label class="agentic-tool-chip">
+                                    <input type="checkbox" id="tool-enable-minnie-express" checked>
+                                    <span class="material-symbols-outlined tool-chip-icon">mood</span>
+                                    <div class="tool-chip-text">
+                                        <strong>minnie_express</strong>
+                                        <small>Live Minnie avatar expressions</small>
                                     </div>
                                 </label>
                             </div>
@@ -2259,6 +2357,29 @@
                     <span>Apply Texture to Selected Mesh</span>
                 </button>
             </div>
+        </div>
+    </div>
+
+    <!-- Full-Size Image Lightbox Viewer -->
+    <div class="image-lightbox-modal hidden" id="image-lightbox-modal" role="dialog" aria-modal="true" aria-label="Full size image preview">
+        <div class="image-lightbox-topbar">
+            <div class="image-lightbox-meta">
+                <span class="material-symbols-outlined" style="font-size: 16px; opacity: 0.7;">image</span>
+                <span id="lightbox-filename">image.png</span>
+                <span id="lightbox-dimensions" class="image-lightbox-dims"></span>
+            </div>
+            <div class="image-lightbox-actions">
+                <button type="button" class="image-lightbox-btn" id="lightbox-zoom-btn" onclick="toggleLightboxActualSize()" title="Toggle 1:1 actual pixel size vs fit to window">1:1</button>
+                <button type="button" class="image-lightbox-btn" onclick="downloadLightboxImage()" title="Download image">
+                    <span class="material-symbols-outlined" style="font-size: 16px;">download</span>
+                </button>
+                <button type="button" class="image-lightbox-btn close-btn" onclick="closeImageLightbox()" title="Close (Esc)">
+                    <span class="material-symbols-outlined" style="font-size: 18px;">close</span>
+                </button>
+            </div>
+        </div>
+        <div class="image-lightbox-stage" id="image-lightbox-stage">
+            <img id="image-lightbox-img" src="" alt="Full size preview" />
         </div>
     </div>
 

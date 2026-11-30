@@ -1807,6 +1807,19 @@
         // Check if messages contains an initial system prompt
         bool has_system = (!messages.empty() && messages[0].value("role", "") == "system");
         std::string sys_content = has_system ? get_message_content_string(messages[0]) : get_default_system_prompt_deepseek_v41();
+        {
+            size_t t_pos = sys_content.find("\n\n## Tools");
+            if (t_pos == std::string::npos) t_pos = sys_content.find("## Tools");
+            if (t_pos == std::string::npos) t_pos = sys_content.find("\n\n# Tools");
+            if (t_pos == std::string::npos) t_pos = sys_content.find("# Tools");
+            if (t_pos == std::string::npos) t_pos = sys_content.find("<tools>");
+            if (t_pos != std::string::npos) {
+                sys_content = sys_content.substr(0, t_pos);
+                while (!sys_content.empty() && (sys_content.back() == ' ' || sys_content.back() == '\n' || sys_content.back() == '\r')) {
+                    sys_content.pop_back();
+                }
+            }
+        }
 
         // Render tools using official V4.1 DSML format (<｜DSML｜ calls>)
         std::string tools_prompt = "";
@@ -1885,6 +1898,16 @@
                 }
                 if (!has_reasoning) {
                     result.push_back(THINK_END);
+                }
+                if (messages[i].contains("tool_calls") && messages[i]["tool_calls"].is_array() &&
+                    content.find("<tool_call>") == std::string::npos && content.find("DSML") == std::string::npos) {
+                    for (const auto& tc : messages[i]["tool_calls"]) {
+                        std::string fn_name = tc.value("function", nlohmann::json::object()).value("name", tc.value("name", ""));
+                        nlohmann::json fn_args = tc.value("function", nlohmann::json::object()).value("arguments", tc.value("arguments", nlohmann::json::object()));
+                        std::string args_str = fn_args.is_string() ? fn_args.get<std::string>() : fn_args.dump();
+                        if (!content.empty() && content.back() != '\n') content += "\n";
+                        content += "<tool_call>\n{\"name\": \"" + fn_name + "\", \"arguments\": " + args_str + "}\n</tool_call>";
+                    }
                 }
                 auto enc = tokenizer_.encode(content);
                 result.insert(result.end(), enc.begin(), enc.end());

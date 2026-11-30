@@ -1578,6 +1578,12 @@
 
         // Per official chat_template.jinja (lines 85-140), always emit <|im_start|>system...<|im_end|>
         std::string full_sys = sys_content;
+        size_t existing_tools_pos = full_sys.find("\n\n# Tools");
+        if (existing_tools_pos == std::string::npos) existing_tools_pos = full_sys.find("# Tools");
+        if (existing_tools_pos == std::string::npos) existing_tools_pos = full_sys.find("<tools>");
+        if (existing_tools_pos != std::string::npos) {
+            full_sys = trim_str(full_sys.substr(0, existing_tools_pos));
+        }
         if (!tools_prompt.empty()) {
             if (!full_sys.empty()) full_sys += "\n\n";
             full_sys += tools_prompt;
@@ -1648,6 +1654,16 @@
                         if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
                             body = "<think></think>" + trim_str(body);
                         }
+                    }
+                }
+                if (messages[i].contains("tool_calls") && messages[i]["tool_calls"].is_array() &&
+                    body.find("<tool_call>") == std::string::npos) {
+                    for (const auto& tc : messages[i]["tool_calls"]) {
+                        std::string fn_name = tc.value("function", nlohmann::json::object()).value("name", tc.value("name", ""));
+                        nlohmann::json fn_args = tc.value("function", nlohmann::json::object()).value("arguments", tc.value("arguments", nlohmann::json::object()));
+                        std::string args_str = fn_args.is_string() ? fn_args.get<std::string>() : fn_args.dump();
+                        if (!body.empty() && body.back() != '\n') body += "\n";
+                        body += "<tool_call>\n{\"name\": \"" + fn_name + "\", \"arguments\": " + args_str + "}\n</tool_call>";
                     }
                 }
             }

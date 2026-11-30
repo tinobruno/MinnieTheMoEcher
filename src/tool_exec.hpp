@@ -21,6 +21,7 @@
 #include <thread>
 #include <regex>
 #include <nlohmann/json.hpp>
+#include "audit_v2.hpp"
 #include "logging.hpp"
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -804,11 +805,44 @@ inline bool is_dangerous_command(const std::string& cmd, std::string& reason) {
     }
 
     // File deletion / directory destruction
-    if (contains_word("del") || contains_word("erase") || contains_word("rmdir") || contains_word("rd") ||
-        contains_word("rm") || contains_word("unlink") || contains_word("shred") || contains_word("wipe") ||
-        contains_word("remove-item") || contains_word("clear-content")) {
-        reason = "File or directory deletion commands are blocked by security policy.";
+    if (contains_word("shred") || contains_word("wipe")) {
+        reason = "File shredding/wiping commands are blocked by security policy.";
         return true;
+    }
+    if (contains_word("del") || contains_word("erase") || contains_word("rmdir") || contains_word("rd") ||
+        contains_word("rm") || contains_word("unlink") ||
+        contains_word("remove-item") || contains_word("clear-content")) {
+        if (!g_allow_file_write) {
+            reason = "File or directory deletion commands are blocked in read-only mode.";
+            return true;
+        }
+        // When workspace file writing is enabled, allow cleaning up relative or /tmp subdirectories
+        // while strictly blocking parent traversal (..), home/root/system paths, or broad wildcards.
+        bool has_unsafe_target =
+            lower.find("..") != std::string::npos ||
+            lower.find("~") != std::string::npos ||
+            lower.find("$home") != std::string::npos ||
+            lower.find("%userprofile%") != std::string::npos ||
+            lower.find("%systemroot%") != std::string::npos ||
+            lower.find("%windir%") != std::string::npos ||
+            lower.find("c:\\") != std::string::npos ||
+            lower.find("c:/") != std::string::npos ||
+            lower.find("/etc") != std::string::npos ||
+            lower.find("/usr") != std::string::npos ||
+            lower.find("/var") != std::string::npos ||
+            lower.find("/bin") != std::string::npos ||
+            lower.find("/sbin") != std::string::npos ||
+            lower.find("/home") != std::string::npos ||
+            lower.find("/root") != std::string::npos ||
+            lower.find(" *") != std::string::npos ||
+            lower.find("/*") != std::string::npos ||
+            lower.find("\\*") != std::string::npos ||
+            lower.find(" / ") != std::string::npos ||
+            (lower.size() >= 2 && lower.substr(lower.size() - 2) == " /");
+        if (has_unsafe_target) {
+            reason = "File or directory deletion outside the workspace or using wildcards/traversal is blocked by security policy.";
+            return true;
+        }
     }
 
     // System power / reboot
@@ -860,7 +894,8 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
     }
 
     try {
-        std::string ws_target_str = !override_workspace_root.empty() ? override_workspace_root : g_workspace_root;
+        bool bypass_boundary = (override_workspace_root == "*");
+        std::string ws_target_str = (!override_workspace_root.empty() && !bypass_boundary) ? override_workspace_root : g_workspace_root;
         fs::path ws_root = ws_target_str.empty() ? (fs::current_path() / "workspace") : fs::path(ws_target_str);
         if (!fs::exists(ws_root)) {
             std::error_code ec;
@@ -868,7 +903,16 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
         }
         fs::path root = fs::canonical(ws_root).lexically_normal();
 
-        fs::path p(raw_path);
+        std::string norm_raw = raw_path;
+#if defined(_WIN32) || defined(_WIN64)
+        if (norm_raw == "/tmp" || norm_raw == "\\tmp") {
+            norm_raw = root.string();
+        } else if (norm_raw.rfind("/tmp/", 0) == 0 || norm_raw.rfind("\\tmp\\", 0) == 0) {
+            norm_raw = (root / norm_raw.substr(5)).string();
+        }
+#endif
+
+        fs::path p(norm_raw);
         fs::path candidate;
         if (p.is_relative()) {
             candidate = fs::absolute(root / p).lexically_normal();
@@ -895,6 +939,8 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
                 part_lower == ".git" || part_lower == ".ssh" || part_lower == ".aws" ||
                 part_lower == "id_rsa" || part_lower == "id_ed25519" || part_lower == "id_ecdsa" ||
                 part_lower == "id_dsa" || part_lower == "cookie_jar.json" ||
+                part_lower == ".moecher_config.json" || part_lower == ".moecher_cookies.json" ||
+                part_lower == "oauth_creds.json" ||
                 part_lower == "authorized_keys" || part_lower == "known_hosts" ||
                 part_lower == ".bashrc" || part_lower == ".zshrc" || part_lower == ".netrc" ||
                 part_lower == ".bash_history" || part_lower == ".history") {
@@ -903,39 +949,41 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
             }
         }
 
-        // 2. Strict boundary check against sandbox root
-        std::string final_str = final_path.string();
-        std::string root_str = root.string();
+        // 2. Strict boundary check against sandbox root (unless explicitly authorized by user)
+        if (!bypass_boundary) {
+            std::string final_str = final_path.string();
+            std::string root_str = root.string();
 
 #if defined(_WIN32) || defined(_WIN64)
-        auto to_lower = [](std::string s) {
-            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (char)::tolower(c); });
-            return s;
-        };
-        final_str = to_lower(final_str);
-        root_str = to_lower(root_str);
-        std::replace(final_str.begin(), final_str.end(), '\\', '/');
-        std::replace(root_str.begin(), root_str.end(), '\\', '/');
+            auto to_lower = [](std::string s) {
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (char)::tolower(c); });
+                return s;
+            };
+            final_str = to_lower(final_str);
+            root_str = to_lower(root_str);
+            std::replace(final_str.begin(), final_str.end(), '\\', '/');
+            std::replace(root_str.begin(), root_str.end(), '\\', '/');
 #endif
 
-        while (!root_str.empty() && (root_str.back() == '/' || root_str.back() == '\\')) {
-            root_str.pop_back();
-        }
-
-        bool is_inside = false;
-        if (final_str == root_str) {
-            is_inside = true;
-        } else if (final_str.rfind(root_str, 0) == 0) {
-            if (final_str.size() > root_str.size() && 
-                (final_str[root_str.size()] == '/' || final_str[root_str.size()] == '\\')) {
-                is_inside = true;
+            while (!root_str.empty() && (root_str.back() == '/' || root_str.back() == '\\')) {
+                root_str.pop_back();
             }
-        }
 
-        if (!is_inside) {
-            err_msg = "[Security Error: Path traversal blocked. Path '" + raw_path + 
-                      "' resolves outside the designated workspace sandbox (" + root.string() + ")]";
-            return false;
+            bool is_inside = false;
+            if (final_str == root_str) {
+                is_inside = true;
+            } else if (final_str.rfind(root_str, 0) == 0) {
+                if (final_str.size() > root_str.size() && 
+                    (final_str[root_str.size()] == '/' || final_str[root_str.size()] == '\\')) {
+                    is_inside = true;
+                }
+            }
+
+            if (!is_inside) {
+                err_msg = "[Security Error: Path traversal blocked. Path '" + raw_path + 
+                          "' resolves outside the designated workspace sandbox (" + root.string() + ")]";
+                return false;
+            }
         }
 
         out_safe_path = final_path;
@@ -960,17 +1008,129 @@ inline bool is_path_inside_workspace(const std::string& raw_path, const std::str
     }
 }
 
-inline std::string read_file(const std::string& path, int start_line = 1, int end_line = -1, size_t max_bytes = 64000) {
+inline std::string read_file(const std::string& path, int start_line = 1, int end_line = -1, size_t max_bytes = 64000, const std::string& override_workspace_root = "") {
     if (path.empty()) return "[Error: Empty file path]";
+    if (!moecher::audit::get_active_audit_session_id().empty() && moecher::audit::is_blind_excluded_audit_path(path)) {
+        return "[Error: File is excluded from blind target repository audit scope: " + path + "]";
+    }
     fs::path safe_p;
     std::string err_msg;
-    if (!validate_workspace_path(path, /*is_write=*/false, safe_p, err_msg)) {
+    if (!validate_workspace_path(path, /*is_write=*/false, safe_p, err_msg, override_workspace_root)) {
         return err_msg;
     }
 
     try {
+        std::string resolved_note;
         if (!fs::exists(safe_p)) {
-            return "[Error: File does not exist: " + path + "]";
+            // Smart workspace auto-discovery when model omits repo subdirectory prefix or guesses package path
+            std::string ws_root_str = get_workspace_directory();
+            fs::path ws_root = ws_root_str.empty() ? (fs::current_path() / "workspace") : fs::path(ws_root_str);
+            std::string target_fname = safe_p.filename().string();
+            std::vector<fs::path> matches;
+
+            // Determine if the requested path explicitly targets a top-level subdirectory (e.g. "my-service-1.0.0/...")
+            // so searches and missing-file directory hints stay scoped to that repository rather than workspace root distractors!
+            fs::path scoped_root = ws_root;
+            {
+                std::error_code rel_ec;
+                fs::path req_rel = fs::relative(safe_p, ws_root, rel_ec);
+                if (!rel_ec && !req_rel.empty()) {
+                    auto it_comp = req_rel.begin();
+                    if (it_comp != req_rel.end() && it_comp->string() != "." && it_comp->string() != "..") {
+                        fs::path candidate_sub = ws_root / *it_comp;
+                        std::error_code sub_ec;
+                        if (fs::exists(candidate_sub, sub_ec) && fs::is_directory(candidate_sub, sub_ec)) {
+                            scoped_root = candidate_sub;
+                        }
+                    }
+                }
+            }
+
+            auto scan_for_filename = [&](const fs::path& search_base) {
+                std::error_code ec;
+                if (!fs::exists(search_base, ec) || !fs::is_directory(search_base, ec) || target_fname.empty()) return;
+                fs::recursive_directory_iterator it(search_base, fs::directory_options::skip_permission_denied, ec);
+                fs::recursive_directory_iterator end_it;
+                for (; it != end_it; it.increment(ec)) {
+                    if (ec) { ec.clear(); continue; }
+                    if (it.depth() > 10) { it.disable_recursion_pending(); continue; }
+                    std::string dname = it->path().filename().string();
+                    if (it->is_directory(ec)) {
+                        if (dname == ".git" || dname == "node_modules" || dname == "target" || dname == "build" || dname == "__pycache__") {
+                            it.disable_recursion_pending();
+                        }
+                        continue;
+                    }
+                    if (dname == target_fname) {
+                        matches.push_back(it->path());
+                        if (matches.size() >= 10) break;
+                    }
+                }
+            };
+
+            scan_for_filename(scoped_root);
+            if (matches.empty() && scoped_root != ws_root) {
+                scan_for_filename(ws_root);
+            }
+
+            if (matches.size() == 1) {
+                std::error_code rel_ec;
+                fs::path rel = fs::relative(matches[0], ws_root, rel_ec);
+                std::string rel_str = rel_ec ? matches[0].string() : rel.generic_string();
+                safe_p = matches[0];
+                resolved_note = "[Resolved workspace path '" + path + "' -> '" + rel_str + "']\n";
+            } else if (matches.size() > 1) {
+                std::string msg = "[Error: File does not exist at '" + path + "'. Multiple matching files found in workspace — specify one of these exact relative paths:]\n";
+                for (const auto& m : matches) {
+                    std::error_code rel_ec;
+                    fs::path rel = fs::relative(m, ws_root, rel_ec);
+                    msg += "- " + (rel_ec ? m.generic_string() : rel.generic_string()) + "\n";
+                }
+                return msg;
+            } else {
+                std::string msg = "[Error: File does not exist: " + path + "]";
+                // Walk upward to the closest existing parent directory (staying inside scoped_root / ws_root)
+                // so the model sees actual sibling files/packages instead of unrelated loose files at workspace root!
+                std::error_code ec;
+                fs::path hint_dir = safe_p.parent_path();
+                fs::path stop_root = fs::weakly_canonical(scoped_root, ec);
+                while (!hint_dir.empty()) {
+                    std::error_code ex_ec;
+                    if (fs::exists(hint_dir, ex_ec) && fs::is_directory(hint_dir, ex_ec)) {
+                        break;
+                    }
+                    fs::path parent = hint_dir.parent_path();
+                    if (parent == hint_dir) { hint_dir = scoped_root; break; }
+                    hint_dir = parent;
+                }
+                std::error_code wc_ec;
+                fs::path canon_hint = fs::weakly_canonical(hint_dir, wc_ec);
+                if (!wc_ec && !ec && canon_hint.generic_string().find(stop_root.generic_string()) != 0) {
+                    hint_dir = scoped_root;
+                }
+                if (fs::exists(hint_dir, ec) && fs::is_directory(hint_dir, ec)) {
+                    std::vector<std::string> dir_entries;
+                    for (const auto& entry : fs::directory_iterator(hint_dir, ec)) {
+                        std::string ename = entry.path().filename().string();
+                        if (!ename.empty() && ename[0] == '.') continue;
+                        dir_entries.push_back(entry.is_directory(ec) ? (ename + "/") : ename);
+                    }
+                    std::sort(dir_entries.begin(), dir_entries.end());
+                    if (!dir_entries.empty()) {
+                        std::error_code rel_ec;
+                        fs::path hint_rel = fs::relative(hint_dir, ws_root, rel_ec);
+                        std::string hint_label = (rel_ec || hint_rel.empty()) ? "." : hint_rel.generic_string();
+                        msg += "\n[Nearest existing directory '" + hint_label + "' contains: ";
+                        for (size_t i = 0; i < std::min((size_t)20, dir_entries.size()); ++i) {
+                            if (i > 0) msg += ", ";
+                            msg += dir_entries[i];
+                        }
+                        if (dir_entries.size() > 20) msg += ", ...";
+                        msg += "]";
+                    }
+                }
+                return msg;
+            }
         }
         if (fs::is_directory(safe_p)) {
             return "[Error: Path is a directory, not a file: " + path + "]";
@@ -981,9 +1141,30 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
             return "[Error: Could not open file for reading: " + path + "]";
         }
 
+        // Compute clean workspace-relative path for canonical File header
+        std::string ws_root_str = get_workspace_directory();
+        fs::path ws_root = ws_root_str.empty() ? (fs::current_path() / "workspace") : fs::path(ws_root_str);
+        std::error_code rel_ec;
+        fs::path rel_disp = fs::relative(safe_p, ws_root, rel_ec);
+        std::string display_path;
+        if (!rel_ec && !rel_disp.empty() && rel_disp.generic_string().rfind("..", 0) != 0) {
+            display_path = rel_disp.generic_string();
+        } else {
+            display_path = safe_p.generic_string();
+        }
+
+        if (start_line < 1) start_line = 1;
+
+        std::error_code sz_ec;
+        uintmax_t raw_fsize = fs::file_size(safe_p, sz_ec);
+        const bool count_full_lines = sz_ec || (raw_fsize <= 16ULL * 1024ULL * 1024ULL);
+
         std::ostringstream ss;
         std::string line;
         int current_line = 1;
+        int shown_start = 0;
+        int shown_end = 0;
+        bool truncated_by_bytes = false;
         size_t total_bytes = 0;
 
         while (std::getline(file, line)) {
@@ -991,23 +1172,44 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
                 line.pop_back();
             }
 
-            if (current_line >= start_line && (end_line == -1 || current_line <= end_line)) {
+            if (!truncated_by_bytes && current_line >= start_line && (end_line == -1 || current_line <= end_line)) {
                 std::string formatted_line = std::to_string(current_line) + ": " + line + "\n";
                 if (total_bytes + formatted_line.size() > max_bytes) {
-                    ss << "\n... [Content truncated at " << max_bytes << " bytes. Specify start_line/end_line to view remaining content]";
-                    break;
+                    int next_line = (shown_end > 0) ? (shown_end + 1) : current_line;
+                    ss << "\n... [Content truncated at " << max_bytes << " bytes. Call read_file with start_line=" << next_line << " to view remaining lines]";
+                    truncated_by_bytes = true;
+                    if (!count_full_lines) {
+                        current_line++;
+                        break;
+                    }
+                } else {
+                    if (shown_start == 0) shown_start = current_line;
+                    shown_end = current_line;
+                    ss << formatted_line;
+                    total_bytes += formatted_line.size();
                 }
-                ss << formatted_line;
-                total_bytes += formatted_line.size();
+            } else if ((truncated_by_bytes || (end_line != -1 && current_line > end_line)) && !count_full_lines) {
+                break;
             }
             current_line++;
         }
 
-        std::string result = ss.str();
-        if (result.empty()) {
-            return "[File is empty: " + path + "]";
+        int total_lines = current_line - 1;
+        if (total_lines == 0) {
+            return resolved_note + "File: " + display_path + " (0 lines — file is empty)";
         }
-        return result;
+
+        std::string result = ss.str();
+        if (shown_start == 0 || result.empty()) {
+            std::string req_end_str = (end_line > 0) ? std::to_string(end_line) : "end";
+            return resolved_note + "[Error: Requested line range " + std::to_string(start_line) + "-" + req_end_str +
+                   " is out of bounds for File: " + display_path + " (file has " + std::to_string(total_lines) + " lines)]";
+        }
+
+        std::string total_str = count_full_lines ? std::to_string(total_lines) : (std::to_string(total_lines) + "+");
+        std::string header = "File: " + display_path + " (Showing lines " + std::to_string(shown_start) + "-" +
+                             std::to_string(shown_end) + " of " + total_str + ")\n";
+        return resolved_note + header + result;
     } catch (const std::exception& e) {
         return std::string("[Error reading file: ") + e.what() + "]";
     } catch (...) {
@@ -1015,11 +1217,11 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
     }
 }
 
-inline std::string write_file(const std::string& path, const std::string& content, bool overwrite = true) {
+inline std::string write_file(const std::string& path, const std::string& content, bool overwrite = true, const std::string& override_workspace_root = "") {
     if (path.empty()) return "[Error: Empty file path]";
     fs::path safe_p;
     std::string err_msg;
-    if (!validate_workspace_path(path, /*is_write=*/true, safe_p, err_msg)) {
+    if (!validate_workspace_path(path, /*is_write=*/true, safe_p, err_msg, override_workspace_root)) {
         return err_msg;
     }
 
@@ -1048,12 +1250,12 @@ inline std::string write_file(const std::string& path, const std::string& conten
     }
 }
 
-inline std::string edit_file(const std::string& path, const std::string& target_content, const std::string& replacement_content) {
+inline std::string edit_file(const std::string& path, const std::string& target_content, const std::string& replacement_content, const std::string& override_workspace_root = "") {
     if (path.empty()) return "[Error: Empty file path]";
     if (target_content.empty()) return "[Error: Target content to replace cannot be empty]";
     fs::path safe_p;
     std::string err_msg;
-    if (!validate_workspace_path(path, /*is_write=*/true, safe_p, err_msg)) {
+    if (!validate_workspace_path(path, /*is_write=*/true, safe_p, err_msg, override_workspace_root)) {
         return err_msg;
     }
 
@@ -1099,10 +1301,11 @@ inline std::string edit_file(const std::string& path, const std::string& target_
     }
 }
 
-inline std::string execute_system_command(const std::string& command, int timeout_ms = 60000, size_t max_output_bytes = 8192) {
+inline std::string execute_system_command(const std::string& command, int timeout_ms = 60000, size_t max_output_bytes = 32768, bool use_workspace_cwd = false) {
 #ifndef ENABLE_UNSAFE_HOST_EXEC
     (void)timeout_ms;
     (void)max_output_bytes;
+    (void)use_workspace_cwd;
     return "[Security Error: Host system command execution is disabled at compile time for security. To enable, recompile with -DENABLE_UNSAFE_HOST_EXEC=ON.]";
 #else
     if (!g_server_exec) {
@@ -1116,6 +1319,132 @@ inline std::string execute_system_command(const std::string& command, int timeou
     }
 
 #if defined(_WIN32) || defined(_WIN64)
+    std::string eff_cmd = command;
+    std::string ws_dir = get_workspace_directory();
+    std::string ws_posix = ws_dir;
+    for (char& c : ws_posix) {
+        if (c == '\\') c = '/';
+    }
+
+    auto replace_all = [](std::string& str, const std::string& from, const std::string& to) {
+        if (from.empty()) return;
+        size_t start_pos = 0;
+        while ((start_pos = str.find(from, start_pos)) != std::string::npos) {
+            str.replace(start_pos, from.length(), to);
+            start_pos += to.length();
+        }
+    };
+
+    // Detect if Git Bash is available on Windows so POSIX/Linux commands (find, grep, ls, head, tail, rm -rf, 2>/dev/null) work natively
+    std::string git_bash_path;
+    if (fs::exists("C:\\Program Files\\Git\\bin\\bash.exe")) {
+        git_bash_path = "C:\\Program Files\\Git\\bin\\bash.exe";
+    } else if (fs::exists("C:\\Program Files (x86)\\Git\\bin\\bash.exe")) {
+        git_bash_path = "C:\\Program Files (x86)\\Git\\bin\\bash.exe";
+    }
+
+    std::string lower_cmd = eff_cmd;
+    std::transform(lower_cmd.begin(), lower_cmd.end(), lower_cmd.begin(), [](unsigned char c) { return (char)::tolower(c); });
+    size_t first_non_ws = lower_cmd.find_first_not_of(" \t\r\n");
+    std::string trimmed_cmd = (first_non_ws != std::string::npos) ? lower_cmd.substr(first_non_ws) : std::string();
+
+    bool has_posix_syntax =
+        lower_cmd.find("2>/dev/null") != std::string::npos ||
+        lower_cmd.find(">/dev/null") != std::string::npos ||
+        lower_cmd.find("ls -") != std::string::npos ||
+        lower_cmd.find("ls ") != std::string::npos ||
+        lower_cmd.find("grep ") != std::string::npos ||
+        lower_cmd.find("find ") != std::string::npos ||
+        lower_cmd.find("wc -") != std::string::npos ||
+        lower_cmd.find("head ") != std::string::npos ||
+        lower_cmd.find("tail ") != std::string::npos ||
+        lower_cmd.find("sed ") != std::string::npos ||
+        lower_cmd.find("awk ") != std::string::npos ||
+        lower_cmd.find("for ") != std::string::npos ||
+        lower_cmd.find("if [") != std::string::npos ||
+        lower_cmd.find("; ") != std::string::npos;
+
+    bool starts_with_win_dir =
+        !has_posix_syntax &&
+        (trimmed_cmd == "dir" ||
+         trimmed_cmd.rfind("dir ", 0) == 0 ||
+         trimmed_cmd.rfind("dir/", 0) == 0);
+
+    bool is_win_cmd_specific =
+        starts_with_win_dir ||
+        trimmed_cmd.rfind("powershell", 0) == 0 ||
+        trimmed_cmd.rfind("pwsh", 0) == 0 ||
+        trimmed_cmd.rfind("cmd.exe", 0) == 0 ||
+        trimmed_cmd.rfind("cmd /c", 0) == 0 ||
+        lower_cmd.find("%temp%") != std::string::npos ||
+        lower_cmd.find("%userprofile%") != std::string::npos ||
+        lower_cmd.find("%cd%") != std::string::npos ||
+        lower_cmd.find("xcopy ") != std::string::npos ||
+        lower_cmd.find("robocopy ") != std::string::npos ||
+        lower_cmd.find("findstr ") != std::string::npos ||
+        lower_cmd.find("get-childitem") != std::string::npos ||
+        lower_cmd.find("get-content") != std::string::npos ||
+        lower_cmd.find("cd /d ") != std::string::npos;
+
+    bool use_git_bash = (!git_bash_path.empty() && !is_win_cmd_specific);
+    std::string temp_sh_win;
+
+    if (use_workspace_cwd && !ws_dir.empty()) {
+        if (use_git_bash) {
+            replace_all(eff_cmd, "/tmp/", ws_posix + "/");
+            replace_all(eff_cmd, "cd /tmp", "cd \"" + ws_posix + "\"");
+            // When shallow-cloning with --depth 1 and then running git checkout <tag/branch>,
+            // add --no-single-branch so tags and non-default branches are fetched.
+            if (eff_cmd.find("git clone --depth 1 ") != std::string::npos &&
+                eff_cmd.find("--branch") == std::string::npos &&
+                eff_cmd.find("-b ") == std::string::npos &&
+                eff_cmd.find("--no-single-branch") == std::string::npos &&
+                eff_cmd.find("git checkout ") != std::string::npos) {
+                replace_all(eff_cmd, "git clone --depth 1 ", "git clone --depth 1 --no-single-branch ");
+            }
+        } else {
+            replace_all(eff_cmd, "cd /tmp/", "cd /d " + ws_dir + "\\");
+            replace_all(eff_cmd, "cd /tmp", "cd /d \"" + ws_dir + "\"");
+            replace_all(eff_cmd, "/tmp/", ws_dir + "\\");
+            replace_all(eff_cmd, "2>/dev/null", "2>NUL");
+            replace_all(eff_cmd, ">/dev/null", ">NUL");
+        }
+    }
+
+    std::string full_cmd;
+    if (use_git_bash) {
+        static std::atomic<uint64_t> s_sh_counter{0};
+        uint64_t seq = ++s_sh_counter;
+        std::string sh_name = ".moecher_cmd_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq) + ".sh";
+        fs::path sh_path = (!ws_dir.empty() ? fs::path(ws_dir) : fs::temp_directory_path()) / sh_name;
+        temp_sh_win = sh_path.string();
+        std::string temp_sh_posix = temp_sh_win;
+        for (char& c : temp_sh_posix) {
+            if (c == '\\') c = '/';
+        }
+        {
+            std::ofstream ofs(sh_path, std::ios::binary | std::ios::trunc);
+            std::string clean_script;
+            clean_script.reserve(eff_cmd.size() + 2);
+            for (char c : eff_cmd) {
+                if (c != '\r') clean_script.push_back(c);
+            }
+            clean_script.push_back('\n');
+            ofs.write(clean_script.data(), (std::streamsize)clean_script.size());
+        }
+        full_cmd = "\"" + git_bash_path + "\" --noprofile --norc \"" + temp_sh_posix + "\"";
+    } else {
+        full_cmd = "cmd.exe /c " + eff_cmd;
+    }
+
+    auto cleanup_temp_sh = [&]() {
+        if (!temp_sh_win.empty()) {
+            std::error_code ec;
+            fs::remove(temp_sh_win, ec);
+            temp_sh_win.clear();
+        }
+    };
+
     HANDLE h_read_pipe = NULL;
     HANDLE h_write_pipe = NULL;
 
@@ -1124,14 +1453,19 @@ inline std::string execute_system_command(const std::string& command, int timeou
     sa.bInheritHandle = TRUE;
     sa.lpSecurityDescriptor = NULL;
 
-    if (!CreatePipe(&h_read_pipe, &h_write_pipe, &sa, 0)) {
+    // Allocate a 1 MB kernel pipe buffer and drain continuously to prevent 4 KB pipe deadlocks
+    if (!CreatePipe(&h_read_pipe, &h_write_pipe, &sa, 1048576)) {
+        cleanup_temp_sh();
         return "[Error: Failed to create pipe for command execution]";
     }
     SetHandleInformation(h_read_pipe, HANDLE_FLAG_INHERIT, 0);
 
+    HANDLE h_nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
+    si.hStdInput = (h_nul_in != INVALID_HANDLE_VALUE) ? h_nul_in : GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = h_write_pipe;
     si.hStdError = h_write_pipe;
     si.dwFlags |= STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -1140,28 +1474,95 @@ inline std::string execute_system_command(const std::string& command, int timeou
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
 
-    // Execute via cmd.exe /c
-    std::string full_cmd = "cmd.exe /c " + command;
     int wlen = MultiByteToWideChar(CP_UTF8, 0, full_cmd.c_str(), -1, NULL, 0);
     std::vector<wchar_t> wcmd(wlen);
     MultiByteToWideChar(CP_UTF8, 0, full_cmd.c_str(), -1, wcmd.data(), wlen);
 
-    if (!CreateProcessW(NULL, wcmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    std::vector<wchar_t> w_cwd;
+    LPCWSTR lp_cwd = NULL;
+    if (use_workspace_cwd && !ws_dir.empty()) {
+        int cwd_len = MultiByteToWideChar(CP_UTF8, 0, ws_dir.c_str(), -1, NULL, 0);
+        if (cwd_len > 0) {
+            w_cwd.resize(cwd_len);
+            MultiByteToWideChar(CP_UTF8, 0, ws_dir.c_str(), -1, w_cwd.data(), cwd_len);
+            lp_cwd = w_cwd.data();
+        }
+    }
+
+    if (!CreateProcessW(NULL, wcmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, lp_cwd, &si, &pi)) {
+        if (h_nul_in != INVALID_HANDLE_VALUE && h_nul_in != NULL) CloseHandle(h_nul_in);
         CloseHandle(h_read_pipe);
         CloseHandle(h_write_pipe);
+        cleanup_temp_sh();
         return "[Error: Failed to create process]";
     }
 
-    // Close write end in parent process so read pipe will signal EOF
+    // Close child handles in parent process so read pipe will signal EOF
+    if (h_nul_in != INVALID_HANDLE_VALUE && h_nul_in != NULL) CloseHandle(h_nul_in);
     CloseHandle(h_write_pipe);
 
-    // Wait for process with timeout
-    DWORD wait_result = WaitForSingleObject(pi.hProcess, (DWORD)timeout_ms);
-    if (wait_result == WAIT_TIMEOUT) {
+    std::string output;
+    bool truncated_flag = false;
+    char buffer[4096];
+
+    auto drain_pipe = [&]() -> bool {
+        bool read_any = false;
+        DWORD avail = 0;
+        while (PeekNamedPipe(h_read_pipe, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD to_read = (avail < sizeof(buffer)) ? avail : (DWORD)sizeof(buffer);
+            DWORD bytes_read = 0;
+            if (!ReadFile(h_read_pipe, buffer, to_read, &bytes_read, NULL) || bytes_read == 0) {
+                break;
+            }
+            read_any = true;
+            if (output.size() < max_output_bytes) {
+                size_t remaining = max_output_bytes - output.size();
+                if (bytes_read <= remaining) {
+                    output.append(buffer, bytes_read);
+                } else {
+                    output.append(buffer, remaining);
+                    if (!truncated_flag) {
+                        output += "\n... [Output truncated at " + std::to_string(max_output_bytes) + " bytes]";
+                        truncated_flag = true;
+                    }
+                }
+            } else if (!truncated_flag) {
+                output += "\n... [Output truncated at " + std::to_string(max_output_bytes) + " bytes]";
+                truncated_flag = true;
+            }
+        }
+        return read_any;
+    };
+
+    auto start_tp = std::chrono::steady_clock::now();
+    bool timed_out = false;
+
+    while (true) {
+        bool got_data = drain_pipe();
+        DWORD wait_slice = got_data ? 0 : 10;
+        DWORD wait_result = WaitForSingleObject(pi.hProcess, wait_slice);
+        if (wait_result == WAIT_OBJECT_0) {
+            drain_pipe();
+            break;
+        }
+        auto elapsed_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_tp).count();
+        if (elapsed_ms >= timeout_ms) {
+            timed_out = true;
+            break;
+        }
+    }
+
+    if (timed_out) {
         TerminateProcess(pi.hProcess, 1);
+        drain_pipe();
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         CloseHandle(h_read_pipe);
+        cleanup_temp_sh();
+        if (!output.empty()) {
+            return output + "\n[Error: Command execution timed out after " + std::to_string(timeout_ms / 1000) + "s]";
+        }
         return "[Error: Command execution timed out after " + std::to_string(timeout_ms / 1000) + "s]";
     }
 
@@ -1169,25 +1570,13 @@ inline std::string execute_system_command(const std::string& command, int timeou
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-
-    // Read output from pipe
-    std::string output;
-    char buffer[1024];
-    DWORD bytes_read = 0;
-
-    while (ReadFile(h_read_pipe, buffer, sizeof(buffer), &bytes_read, NULL) && bytes_read > 0) {
-        if (output.size() + bytes_read <= max_output_bytes) {
-            output.append(buffer, bytes_read);
-        } else {
-            size_t remaining = max_output_bytes - output.size();
-            if (remaining > 0) {
-                output.append(buffer, remaining);
-            }
-            output += "\n... [Output truncated at " + std::to_string(max_output_bytes) + " bytes]";
-            break;
-        }
-    }
     CloseHandle(h_read_pipe);
+    cleanup_temp_sh();
+
+    // If the model passed /tmp/ paths and we rewrote them to ws_posix/, normalize ws_posix/ back to /tmp/ in stdout so path prefixes stay consistent
+    if (use_workspace_cwd && !ws_posix.empty() && command.find("/tmp/") != std::string::npos && !output.empty()) {
+        replace_all(output, ws_posix + "/", "/tmp/");
+    }
 
     if (output.empty()) {
         output = (exit_code == 0) ? "[Command completed with no output]" : "[Command exited with code " + std::to_string(exit_code) + "]";
@@ -1792,9 +2181,41 @@ struct RetrievedDocument {
     std::string raw_html;
 };
 
+inline std::string rewrite_github_blob_url(const std::string& url) {
+    // Convert https://github.com/<owner>/<repo>/blob/<ref>/<path> or /raw/<ref>/<path>
+    // to https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>
+    std::string prefix = "https://github.com/";
+    if (url.rfind(prefix, 0) != 0) {
+        prefix = "http://github.com/";
+        if (url.rfind(prefix, 0) != 0) return url;
+    }
+    std::string rest = url.substr(prefix.size());
+    size_t s1 = rest.find('/');
+    if (s1 == std::string::npos) return url;
+    size_t s2 = rest.find('/', s1 + 1);
+    if (s2 == std::string::npos) return url;
+    std::string owner_repo = rest.substr(0, s2);
+    std::string after_repo = rest.substr(s2);
+    if (after_repo.rfind("/blob/", 0) == 0) {
+        return "https://raw.githubusercontent.com/" + owner_repo + "/" + after_repo.substr(6);
+    }
+    if (after_repo.rfind("/raw/", 0) == 0) {
+        return "https://raw.githubusercontent.com/" + owner_repo + "/" + after_repo.substr(5);
+    }
+    return url;
+}
+
 inline bool is_raw_code_url(const std::string& url) {
     std::string lower = url;
     for (auto& c : lower) c = (char)tolower(c);
+    if (lower.find("://api.github.com/") != std::string::npos ||
+        lower.find("://raw.githubusercontent.com/") != std::string::npos) {
+        return true;
+    }
+    // HTML pages on github.com (even if ending in .md or .java before rewrite) are not raw code
+    if (lower.find("://github.com/") != std::string::npos) {
+        return false;
+    }
     size_t q = lower.find('?');
     if (q != std::string::npos) lower = lower.substr(0, q);
     size_t hash = lower.find('#');
@@ -2001,7 +2422,7 @@ inline std::string fetch_url_with_browser_dom(const std::string& url, int timeou
     for (const auto& b : candidates) {
         DWORD attrib = GetFileAttributesA(b.exe_path.c_str());
         if (attrib != INVALID_FILE_ATTRIBUTES && !(attrib & FILE_ATTRIBUTE_DIRECTORY)) {
-            std::string cmd = "\"" + b.exe_path + "\" --headless=new --disable-gpu --user-data-dir=\"" + b.user_data + "\" --profile-directory=\"Default\" --disable-blink-features=AutomationControlled --disable-features=IsolateOrigins,site-per-process --no-first-run --no-default-browser-check --disable-dev-shm-usage --disable-infobars --window-size=1920,1080";
+            std::string cmd = "\"" + b.exe_path + "\" --headless=new --disable-gpu --log-level=3 --silent --user-data-dir=\"" + b.user_data + "\" --profile-directory=\"Default\" --disable-blink-features=AutomationControlled --disable-features=IsolateOrigins,site-per-process --no-first-run --no-default-browser-check --disable-dev-shm-usage --disable-infobars --window-size=1920,1080";
             if (!ua.empty()) {
                 cmd += " \"--user-agent=" + ua + "\"";
             }
@@ -2010,11 +2431,15 @@ inline std::string fetch_url_with_browser_dom(const std::string& url, int timeou
             }
             cmd += " --dump-dom \"" + url + "\"";
             std::string rendered = execute_system_command(cmd, timeout_ms, 4000000);
-            if (!rendered.empty() && (rendered.find("<html") != std::string::npos ||
-                                      rendered.find("<!DOCTYPE") != std::string::npos ||
-                                      rendered.find("<!doctype") != std::string::npos ||
-                                      rendered.find("<HTML") != std::string::npos)) {
-                return rendered;
+            if (!rendered.empty()) {
+                size_t html_start = rendered.find("<!DOCTYPE");
+                if (html_start == std::string::npos) html_start = rendered.find("<!doctype");
+                if (html_start == std::string::npos) html_start = rendered.find("<html");
+                if (html_start == std::string::npos) html_start = rendered.find("<HTML");
+                if (html_start != std::string::npos) {
+                    if (html_start > 0) rendered.erase(0, html_start);
+                    return rendered;
+                }
             }
         }
     }
@@ -2434,12 +2859,232 @@ inline std::string extract_search_results_from_html(const std::string& html, con
     return "";
 }
 
+inline std::string format_github_git_tree_json(const std::string& json_str, const std::string& owner_repo = "", const std::string& ref_name = "HEAD", const std::string& filter_prefix = "", size_t max_chars = 9000) {
+    try {
+        auto j = json::parse(json_str);
+        if (!j.is_object() || !j.contains("tree") || !j["tree"].is_array()) return "";
+
+        struct TreeBlob {
+            std::string path;
+            size_t size;
+            int priority;
+        };
+        std::vector<TreeBlob> blobs;
+        for (const auto& item : j["tree"]) {
+            if (!item.is_object()) continue;
+            std::string type = item.value("type", "");
+            std::string path = item.value("path", "");
+            if (path.empty() || type == "tree") continue;
+            size_t sz = item.value("size", 0);
+
+            int prio = 3;
+            if (!filter_prefix.empty() && path.rfind(filter_prefix, 0) == 0) {
+                prio = 0;
+            } else if (path.rfind("src/main/", 0) == 0) {
+                prio = 1;
+            } else if (path.find('/') == std::string::npos || path.rfind("src/", 0) == 0 || path.rfind("config/", 0) == 0) {
+                prio = 2;
+            }
+            blobs.push_back({path, sz, prio});
+        }
+        std::stable_sort(blobs.begin(), blobs.end(), [](const TreeBlob& a, const TreeBlob& b) {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return a.path < b.path;
+        });
+
+        std::string out = "[GitHub Repository File Tree";
+        if (!owner_repo.empty()) out += " (" + owner_repo + " @ " + ref_name + ")";
+        out += ": " + std::to_string(blobs.size()) + " files]\n";
+        if (!owner_repo.empty()) {
+            out += "To fetch any file below, use fetch_url with: https://raw.githubusercontent.com/" + owner_repo + "/" + ref_name + "/<path>\n\n";
+        }
+        for (const auto& b : blobs) {
+            std::string line = b.path + " (" + std::to_string(b.size) + "B)\n";
+            if (out.size() + line.size() > max_chars) {
+                out += "... [Remaining files omitted at " + std::to_string(max_chars) + " chars]\n";
+                break;
+            }
+            out += line;
+        }
+        return out;
+    } catch (...) {
+        return "";
+    }
+}
+
+inline std::string lookup_github_tree_on_404(const std::string& failed_url) {
+    std::string owner_repo;
+    std::string ref_name = "HEAD";
+    std::string missed_path;
+
+    std::string raw_prefix = "https://raw.githubusercontent.com/";
+    std::string api_prefix = "https://api.github.com/repos/";
+    if (failed_url.rfind(raw_prefix, 0) == 0) {
+        std::string rest = failed_url.substr(raw_prefix.size());
+        size_t s1 = rest.find('/');
+        size_t s2 = (s1 != std::string::npos) ? rest.find('/', s1 + 1) : std::string::npos;
+        size_t s3 = (s2 != std::string::npos) ? rest.find('/', s2 + 1) : std::string::npos;
+        if (s2 != std::string::npos && s3 != std::string::npos) {
+            owner_repo = rest.substr(0, s2);
+            ref_name = rest.substr(s2 + 1, s3 - s2 - 1);
+            missed_path = rest.substr(s3 + 1);
+        }
+    } else if (failed_url.rfind(api_prefix, 0) == 0) {
+        std::string rest = failed_url.substr(api_prefix.size());
+        size_t s1 = rest.find('/');
+        size_t s2 = (s1 != std::string::npos) ? rest.find('/', s1 + 1) : std::string::npos;
+        if (s2 != std::string::npos) {
+            owner_repo = rest.substr(0, s2);
+            std::string after = rest.substr(s2);
+            size_t q = after.find("?ref=");
+            if (q != std::string::npos) {
+                ref_name = after.substr(q + 5);
+                size_t amp = ref_name.find('&');
+                if (amp != std::string::npos) ref_name = ref_name.substr(0, amp);
+                after = after.substr(0, q);
+            }
+            if (after.rfind("/contents/", 0) == 0) {
+                missed_path = after.substr(10);
+            }
+        }
+    }
+    if (owner_repo.empty()) return "";
+
+    std::string parent_dir;
+    size_t last_slash = missed_path.rfind('/');
+    if (last_slash != std::string::npos) {
+        parent_dir = missed_path.substr(0, last_slash + 1);
+    }
+
+    std::string tree_api = "https://api.github.com/repos/" + owner_repo + "/git/trees/" + ref_name + "?recursive=1";
+    std::string tree_json = fetch_http_fast(tree_api, 5000);
+    if (tree_json.empty()) return "";
+    return format_github_git_tree_json(tree_json, owner_repo, ref_name, parent_dir, 8000);
+}
+
+inline std::string extract_github_html_embedded_view(const std::string& html, const std::string& url, size_t max_chars = 9000) {
+    if (url.find("://github.com/") == std::string::npos) return "";
+    std::string marker = "data-target=\"react-app.embeddedData\">";
+    size_t m_pos = html.find(marker);
+    if (m_pos == std::string::npos) return "";
+    size_t j_start = m_pos + marker.size();
+    size_t j_end = html.find("</script>", j_start);
+    if (j_end == std::string::npos) return "";
+
+    try {
+        auto j = json::parse(html.substr(j_start, j_end - j_start));
+        if (!j.is_object() || !j.contains("payload") || !j["payload"].is_object()) return "";
+        const auto& payload = j["payload"];
+
+        std::string prefix = "https://github.com/";
+        std::string rest = (url.rfind(prefix, 0) == 0) ? url.substr(prefix.size()) : "";
+        size_t q = rest.find('?');
+        if (q != std::string::npos) rest = rest.substr(0, q);
+        size_t s1 = rest.find('/');
+        size_t s2 = (s1 != std::string::npos) ? rest.find('/', s1 + 1) : std::string::npos;
+        std::string owner_repo = (s2 != std::string::npos) ? rest.substr(0, s2) : rest;
+
+        std::string ref_name = "HEAD";
+        std::string cur_path = "";
+        json items = json::array();
+
+        if (payload.contains("codeViewTreeRoute") && payload["codeViewTreeRoute"].is_object()) {
+            const auto& r = payload["codeViewTreeRoute"];
+            cur_path = r.value("path", "");
+            if (r.contains("refInfo") && r["refInfo"].is_object()) {
+                ref_name = r["refInfo"].value("name", "HEAD");
+            }
+            if (r.contains("tree") && r["tree"].is_object() && r["tree"].contains("items")) {
+                items = r["tree"]["items"];
+            }
+        } else if (payload.contains("codeViewRepoRoute") && payload["codeViewRepoRoute"].is_object()) {
+            const auto& r = payload["codeViewRepoRoute"];
+            if (r.contains("refInfo") && r["refInfo"].is_object()) {
+                ref_name = r["refInfo"].value("name", "HEAD");
+            }
+            if (r.contains("tree") && r["tree"].is_object() && r["tree"].contains("items")) {
+                items = r["tree"]["items"];
+            }
+        } else if (payload.contains("tree") && payload["tree"].is_object() && payload["tree"].contains("items")) {
+            items = payload["tree"]["items"];
+        }
+
+        if (!items.is_array() || items.empty()) return "";
+
+        std::string out = "[GitHub Repository Directory: " + owner_repo + " @ " + ref_name;
+        if (!cur_path.empty()) out += " / " + cur_path;
+        out += "]\n";
+        out += "Raw file URL format: https://raw.githubusercontent.com/" + owner_repo + "/" + ref_name + "/<path>\n\n";
+        out += "Directory contents:\n";
+        for (const auto& item : items) {
+            if (!item.is_object()) continue;
+            std::string name = item.value("name", "");
+            std::string path = item.value("path", name);
+            std::string ctype = item.value("contentType", "file");
+            if (ctype == "directory") {
+                out += "- [dir]  " + path + "/\n";
+            } else {
+                out += "- [file] " + path + " -> https://raw.githubusercontent.com/" + owner_repo + "/" + ref_name + "/" + path + "\n";
+            }
+        }
+
+        // Also fetch the recursive source file tree so the model has the exact paths of all files in the repo immediately
+        if (!owner_repo.empty()) {
+            std::string tree_api = "https://api.github.com/repos/" + owner_repo + "/git/trees/" + ref_name + "?recursive=1";
+            std::string tree_json = fetch_http_fast(tree_api, 4000);
+            if (!tree_json.empty()) {
+                std::string formatted_tree = format_github_git_tree_json(tree_json, owner_repo, ref_name, cur_path, max_chars > out.size() ? (max_chars - out.size()) : 6000);
+                if (!formatted_tree.empty()) {
+                    out += "\n" + formatted_tree;
+                }
+            }
+        }
+
+        // Append README overview if present on repo root and space permits
+        if (payload.contains("codeViewRepoRoute") && payload["codeViewRepoRoute"].is_object()) {
+            const auto& r = payload["codeViewRepoRoute"];
+            if (r.contains("overview") && r["overview"].is_object() &&
+                r["overview"].contains("overviewFiles") && r["overview"]["overviewFiles"].is_array() &&
+                !r["overview"]["overviewFiles"].empty()) {
+                const auto& ov = r["overview"]["overviewFiles"][0];
+                if (ov.is_object() && ov.contains("richText") && ov["richText"].is_string()) {
+                    std::string readme_txt = strip_html_to_text(ov["richText"].get<std::string>(), 4000);
+                    if (!readme_txt.empty() && out.size() < max_chars) {
+                        out += "\n[README.md]:\n" + readme_txt;
+                    }
+                }
+            }
+        }
+
+        return out;
+    } catch (...) {
+        return "";
+    }
+}
+
 inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_ms = 10000, size_t max_chars = 4000, const std::string& mode = "text", const std::string& pattern = "", size_t offset = 0, const std::string& method = "GET", const std::string& post_body = "", const std::string& post_content_type = "") {
     RetrievedDocument doc;
-    doc.url = sanitize_and_normalize_url(raw_url);
+    doc.url = rewrite_github_blob_url(sanitize_and_normalize_url(raw_url));
     if (doc.url.empty()) {
         doc.clean_text = "[Error: Empty URL]";
         return doc;
+    }
+
+    // Fast guard against hallucinated placeholder URLs (e.g. https://i.imgur.com/placeholder when an image is already attached in Vision input)
+    {
+        std::string lower_u = doc.url;
+        for (char& ch : lower_u) ch = (char)std::tolower((unsigned char)ch);
+        if (lower_u.find("/placeholder") != std::string::npos ||
+            lower_u.find("imgur.com/placeholder") != std::string::npos ||
+            lower_u.find("://example.com") != std::string::npos ||
+            lower_u.find(".example.com") != std::string::npos ||
+            lower_u.find("://example.org") != std::string::npos ||
+            lower_u.find("your-image-url") != std::string::npos ||
+            lower_u.find("attached_image") != std::string::npos) {
+            doc.title = "Placeholder URL Ignored";
+            doc.clean_text = "[Notice: Placeholder URL '" + doc.url + "' ignored. Any user-attached image is already directly visible in your multimodal vision input — analyze the image directly and produce your response without calling fetch_url.]";
+            return doc;
+        }
     }
 
     // 0. Fast direct YouTube video handler (Instant 0-latency client-side player registration)
@@ -2497,12 +3142,15 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
     std::string raw_html;
 
     // 1. Primary Strategy: Live Browser DOM & JavaScript Execution (Edge / Chrome Engine)
+    bool is_github_fast_url = (doc.url.find("://github.com/") != std::string::npos ||
+                               doc.url.find("://api.github.com/") != std::string::npos ||
+                               doc.url.find("://raw.githubusercontent.com/") != std::string::npos);
     if (doc.url.find("youtube.com/results") != std::string::npos) {
         raw_html = fetch_http_fast(doc.url, 5000);
         if (raw_html.empty() || raw_html.find("videoRenderer") == std::string::npos) {
             raw_html = fetch_url_with_browser_dom(doc.url, std::min(timeout_ms, 8000));
         }
-    } else if (!is_raw_code_url(doc.url) && method == "GET") {
+    } else if (!is_raw_code_url(doc.url) && !is_github_fast_url && method == "GET") {
         raw_html = fetch_url_with_browser_dom(doc.url, std::min(timeout_ms, 8000));
     }
 
@@ -2713,6 +3361,12 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
             doc.raw_html = raw_html.empty() ? ("<!DOCTYPE html><html><body><h3>HTTP Error " + std::to_string(status_code) + "</h3><p>Could not load " + cur_url + "</p></body></html>") : raw_html;
             doc.title = extract_html_title(raw_html);
             doc.clean_text = "[HTTP Error " + std::to_string(status_code) + " when fetching " + cur_url + "]";
+            if (status_code == 404) {
+                std::string gh_tree_hint = lookup_github_tree_on_404(cur_url);
+                if (!gh_tree_hint.empty()) {
+                    doc.clean_text += "\nNote: The guessed file path does not exist in this repository. Use one of the actual repository file paths below:\n" + gh_tree_hint;
+                }
+            }
             return doc;
         }
 
@@ -2754,6 +3408,68 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
             cache_file.close();
         }
     } catch (...) {}
+
+    // Special handling for GitHub REST API (/git/trees/ and /contents/) and GitHub repository tree/root pages
+    if (doc.url.find("://api.github.com/repos/") != std::string::npos) {
+        if (doc.url.find("/git/trees/") != std::string::npos) {
+            std::string rest = doc.url.substr(doc.url.find("://api.github.com/repos/") + 24);
+            size_t s1 = rest.find('/');
+            size_t s2 = (s1 != std::string::npos) ? rest.find('/', s1 + 1) : std::string::npos;
+            std::string owner_repo = (s2 != std::string::npos) ? rest.substr(0, s2) : "";
+            std::string ref_name = "HEAD";
+            size_t t_pos = rest.find("/git/trees/");
+            if (t_pos != std::string::npos) {
+                ref_name = rest.substr(t_pos + 11);
+                size_t q = ref_name.find('?');
+                if (q != std::string::npos) ref_name = ref_name.substr(0, q);
+            }
+            std::string formatted = format_github_git_tree_json(raw_html, owner_repo, ref_name, "", std::max(max_chars, (size_t)9000));
+            if (!formatted.empty()) {
+                doc.raw_html = raw_html;
+                doc.title = "GitHub Tree: " + owner_repo + " @ " + ref_name;
+                doc.clean_text = formatted;
+                return doc;
+            }
+        } else if (doc.url.find("/contents/") != std::string::npos) {
+            try {
+                auto j = json::parse(raw_html);
+                if (j.is_array()) {
+                    std::string out = "[GitHub Directory Contents (" + doc.url + ")]:\n";
+                    for (const auto& item : j) {
+                        if (!item.is_object()) continue;
+                        std::string type = item.value("type", "file");
+                        std::string path = item.value("path", item.value("name", ""));
+                        size_t sz = item.value("size", 0);
+                        std::string dl = item.value("download_url", "");
+                        if (type == "dir") {
+                            out += "- [dir]  " + path + "/\n";
+                        } else {
+                            out += "- [file] " + path + " (" + std::to_string(sz) + "B)";
+                            if (!dl.empty()) out += " -> " + dl;
+                            out += "\n";
+                        }
+                    }
+                    doc.raw_html = raw_html;
+                    doc.title = "GitHub Contents: " + doc.url;
+                    doc.clean_text = out;
+                    return doc;
+                } else if (j.is_object() && j.value("type", "") == "file" && j.contains("download_url") && j["download_url"].is_string()) {
+                    std::string dl_url = j["download_url"].get<std::string>();
+                    if (!dl_url.empty()) {
+                        return fetch_url_full(dl_url, timeout_ms, max_chars, mode, pattern, offset);
+                    }
+                }
+            } catch (...) {}
+        }
+    } else if (doc.url.find("://github.com/") != std::string::npos && mode == "text") {
+        std::string gh_view = extract_github_html_embedded_view(raw_html, doc.url, std::max(max_chars, (size_t)9000));
+        if (!gh_view.empty()) {
+            doc.raw_html = raw_html;
+            doc.title = extract_html_title(raw_html);
+            doc.clean_text = gh_view;
+            return doc;
+        }
+    }
 
     // Check if URL directly targets raw code/data or raw mode was requested
     bool is_code = is_raw_code_url(doc.url);
@@ -3286,6 +4002,37 @@ inline RetrievedDocument search_duckduckgo_lite(const std::string& clean_q, int 
             html_cards += "</div>";
         }
 
+        if (count == 0) {
+            std::string html_resp = http_request_native("GET", "https://html.duckduckgo.com/html/?q=" + url_encode(clean_q), "",
+                {"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                 "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                 "Accept-Language: en-US,en;q=0.9"}, 6000);
+            if (!html_resp.empty()) {
+                std::regex h_link_re(R"(<a\s+[^>]*class=[\x27\"][^\x27\"]*result__a[^\x27\"]*[\x27\"][^>]*href=[\x27\"]([^\x27\"]+)[\x27\"][^>]*>([\s\S]*?)<\/a>)", std::regex_constants::icase);
+                std::regex h_snip_re(R"(<a\s+[^>]*class=[\x27\"][^\x27\"]*result__snippet[^\x27\"]*[\x27\"][^>]*>([\s\S]*?)<\/a>)", std::regex_constants::icase);
+                std::vector<std::string> h_snips;
+                for (std::sregex_iterator it(html_resp.begin(), html_resp.end(), h_snip_re), end; it != end; ++it) {
+                    std::string s = std::regex_replace((*it)[1].str(), strip_tags, "");
+                    size_t sf = s.find_first_not_of(" \t\r\n"), sl = s.find_last_not_of(" \t\r\n");
+                    h_snips.push_back((sf != std::string::npos && sl != std::string::npos) ? s.substr(sf, sl - sf + 1) : "");
+                }
+                size_t hi = 0;
+                for (std::sregex_iterator it(html_resp.begin(), html_resp.end(), h_link_re), end; it != end && count < num_results; ++it, ++hi) {
+                    std::string href = (*it)[1].str();
+                    std::string title = std::regex_replace((*it)[2].str(), strip_tags, "");
+                    size_t tf = title.find_first_not_of(" \t\r\n"), tl = title.find_last_not_of(" \t\r\n");
+                    if (tf != std::string::npos && tl != std::string::npos) title = title.substr(tf, tl - tf + 1);
+                    std::string snip = (hi < h_snips.size()) ? h_snips[hi] : "";
+                    count++;
+                    if (count == 1 && !href.empty()) { doc.url = href; doc.title = title; }
+                    text_out += std::to_string(count) + ". **" + title + "**\n   URL: " + href + "\n   Snippet: " + snip + "\n\n";
+                    html_cards += "<div style=\"background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px 16px; margin-bottom:12px;\">"
+                                  "<a href=\"" + href + "\" target=\"_blank\" style=\"font-size:16px; font-weight:600; color:#93c5fd; text-decoration:none; display:inline-block; margin-bottom:6px;\">" + title + " &rarr;</a>"
+                                  "<p style=\"font-size:13px; color:#cbd5e1; margin:0; line-height:1.5;\">" + snip + "</p></div>";
+                }
+            }
+        }
+
         html_cards += "</div>";
 
         if (count > 0) {
@@ -3767,13 +4514,26 @@ inline RetrievedDocument web_search_full(
         return res_doc;
     }
 
-    // Zero-config automatic fallback: DuckDuckGo Lite ensures web search always succeeds out-of-the-box
+    // Zero-config automatic fallback: DuckDuckGo Lite -> Wikipedia API -> explicit non-empty notice
     RetrievedDocument fallback_doc = search_duckduckgo_lite(clean_q, num_results);
     if (!fallback_doc.clean_text.empty()) {
         return fallback_doc;
     }
 
-    return !res_doc.clean_text.empty() ? res_doc : fallback_doc;
+    RetrievedDocument wiki_doc = search_wikipedia(clean_q, num_results);
+    if (!wiki_doc.clean_text.empty()) {
+        return wiki_doc;
+    }
+
+    if (!res_doc.clean_text.empty()) {
+        return res_doc;
+    }
+
+    fallback_doc.clean_text =
+        "[Web Search Results: \"" + clean_q + "\"]\n"
+        "No matching web results were returned for this query (0 hits or search engine rate-limited repeated queries). "
+        "Do NOT repeat similar web_search calls — synthesize your answer now using any results already retrieved above and your general knowledge.";
+    return fallback_doc;
 }
 
 inline std::string web_search_content(
@@ -3991,6 +4751,49 @@ inline std::string get_builtin_tools_json() {
         "required": ["command"]
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "record_finding",
+      "description": "Persist a confirmed security vulnerability or Git history OPSEC leak immediately upon verification. Slices exact verbatim lines from disk into findings_ledger.jsonl.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "additional_locations": { "type": "array" },
+          "git_commit_sha": { "type": "string" },
+          "severity": { "type": "string", "enum": ["Critical", "High", "Medium", "Low", "Info"] },
+          "title": { "type": "string" },
+          "cwe": { "type": "string" },
+          "applicability": { "type": "string" },
+          "caller_trace": { "type": "string" },
+          "attack_mechanics": { "type": "string" },
+          "remediation": { "type": "string" }
+        },
+        "required": ["file", "start_line", "end_line", "severity", "title", "applicability", "caller_trace", "attack_mechanics", "remediation"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "record_ruled_out",
+      "description": "Persist a verified non-issue, dead-code helper (0 callers), or already-mitigated security control into ruled_out_ledger.jsonl.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "area": { "type": "string" },
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "reason": { "type": "string" }
+        },
+        "required": ["area", "file", "reason"]
+      }
+    }
   }
 ])JSON";
 }
@@ -4006,7 +4809,254 @@ struct ToolCall {
     std::string arguments; // serialized JSON string
 };
 
+inline std::string canonicalize_and_validate_tool_name(std::string fn_name) {
+    while (!fn_name.empty() && (fn_name.front() == ' ' || fn_name.front() == '\t' || fn_name.front() == '\n' || fn_name.front() == '\r' || fn_name.front() == '"' || fn_name.front() == '\'')) {
+        fn_name.erase(0, 1);
+    }
+    while (!fn_name.empty() && (fn_name.back() == ' ' || fn_name.back() == '\t' || fn_name.back() == '\n' || fn_name.back() == '\r' || fn_name.back() == '"' || fn_name.back() == '\'')) {
+        fn_name.pop_back();
+    }
+    if (fn_name.empty()) return "";
+
+    if (fn_name == "fetch" || fn_name == "fetch_page" || fn_name == "browse" || fn_name == "curl" || fn_name == "get_url") fn_name = "fetch_url";
+    else if (fn_name == "search" || fn_name == "google_search") fn_name = "web_search";
+    else if (fn_name == "bash" || fn_name == "sh" || fn_name == "shell" || fn_name == "cmd" || fn_name == "exec" || fn_name == "run_command") fn_name = "execute_command";
+    else if (fn_name == "read" || fn_name == "view_file" || fn_name == "cat") fn_name = "read_file";
+    else if (fn_name == "write" || fn_name == "create_file") fn_name = "write_file";
+    else if (fn_name == "edit" || fn_name == "modify_file") fn_name = "edit_file";
+    else if (fn_name == "set_expression" || fn_name == "avatar_expression" || fn_name == "express_emotion" || fn_name == "minnie_emotion") fn_name = "minnie_express";
+
+    bool is_valid_tool_name =
+        (fn_name == "web_search" || fn_name == "youtube_search" || fn_name == "fetch_url" ||
+         fn_name == "read_file" || fn_name == "write_file" || fn_name == "edit_file" ||
+         fn_name == "execute_command" || fn_name == "record_finding" || fn_name == "record_ruled_out" ||
+         fn_name == "create_3d_model" || fn_name == "model_3d" || fn_name == "minnie_express" ||
+         fn_name.rfind("mcp__", 0) == 0 || fn_name.rfind("tinobruno-", 0) == 0);
+    return is_valid_tool_name ? fn_name : "";
+}
+
+inline std::string unescape_lenient_json_string(const std::string& raw) {
+    // If raw already contains real newlines and very few escaped \n sequences, treat raw newlines literally
+    // while still unescaping explicit \" and \n sequences where present.
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            char next = raw[i + 1];
+            if (next == 'n') { out += '\n'; i++; }
+            else if (next == 'r') { out += '\r'; i++; }
+            else if (next == 't') { out += '\t'; i++; }
+            else if (next == '"') { out += '"'; i++; }
+            else if (next == '\\') { out += '\\'; i++; }
+            else if (next == '/') { out += '/'; i++; }
+            else { out += raw[i]; }
+        } else {
+            out += raw[i];
+        }
+    }
+    return out;
+}
+
+inline std::string extract_lenient_json_field(const std::string& str, const std::string& key, size_t search_from = 0, bool greedy_to_end = false) {
+    std::string pat = "\"" + key + "\"";
+    size_t kpos = str.find(pat, search_from);
+    if (kpos == std::string::npos) return "";
+    size_t colon = str.find(':', kpos + pat.size());
+    if (colon == std::string::npos) return "";
+    size_t q1 = colon + 1;
+    while (q1 < str.size() && (str[q1] == ' ' || str[q1] == '\t' || str[q1] == '\n' || str[q1] == '\r')) q1++;
+    if (q1 >= str.size() || str[q1] != '"') return "";
+    size_t val_start = q1 + 1;
+
+    if (!greedy_to_end) {
+        bool esc = false;
+        for (size_t i = val_start; i < str.size(); ++i) {
+            if (esc) { esc = false; continue; }
+            if (str[i] == '\\') { esc = true; continue; }
+            if (str[i] == '"') {
+                return unescape_lenient_json_string(str.substr(val_start, i - val_start));
+            }
+        }
+        return unescape_lenient_json_string(str.substr(val_start));
+    }
+
+    // Greedy extraction for large code/content fields where inner JS/HTML may have unescaped quotes or truncation.
+    // First clamp scan_end BEFORE any subsequent adjacent JSON tool object (e.g. `"}} {"name": "write_file", ...`).
+    size_t scan_end = str.size();
+    {
+        static const std::regex next_tool_re(R"re("\s*\}\s*\}\s*,?\s*\{\s*"(?:name|tool|tool_name|function|action)"\s*:)re", std::regex_constants::icase);
+        std::smatch m_next;
+        std::string tail_view = str.substr(val_start);
+        if (std::regex_search(tail_view, m_next, next_tool_re)) {
+            scan_end = val_start + static_cast<size_t>(m_next.position()) + 1; // include closing `"` of current field
+        }
+    }
+
+    size_t end_quote = std::string::npos;
+    // Walk backwards from scan_end skipping whitespace and closing braces `}`
+    size_t scan = scan_end;
+    while (scan > val_start && (str[scan - 1] == ' ' || str[scan - 1] == '\t' || str[scan - 1] == '\n' || str[scan - 1] == '\r' || str[scan - 1] == '}')) {
+        scan--;
+    }
+    if (scan > val_start && str[scan - 1] == '"') {
+        end_quote = scan - 1;
+    } else {
+        size_t rq = str.rfind('"', scan_end - 1);
+        if (rq != std::string::npos && rq > val_start) {
+            // Only use rfind('"') if what follows looks like another JSON key `, "key":` or closing braces
+            std::string after = str.substr(rq + 1, scan_end - (rq + 1));
+            size_t af = after.find_first_not_of(" \t\n\r");
+            if (af == std::string::npos || after[af] == '}' || after[af] == ',') {
+                end_quote = rq;
+            }
+        }
+    }
+    std::string slice = (end_quote != std::string::npos && end_quote >= val_start)
+        ? str.substr(val_start, end_quote - val_start)
+        : str.substr(val_start, scan_end - val_start);
+    return unescape_lenient_json_string(slice);
+}
+
+// Parse Qwen3 / Qwen3.5 / Qwen3.8 / Nemotron XML tool format:
+//   <function=create_3d_model>
+//   <parameter=name>Three Ripening Bananas</parameter>
+//   <parameter=code>function createModel(...) { ... }</parameter>
+//   </function>
+// Supports both closed and truncated/unclosed <parameter=...> and <function=...> blocks.
+inline bool try_parse_xml_function_call(const std::string& str, ToolCall& tc, int idx) {
+    size_t fn_open = std::string::npos;
+    std::string lower = str;
+    for (char& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = ch + ('a' - 'A');
+
+    fn_open = lower.find("<function");
+    if (fn_open == std::string::npos) return false;
+    // Ensure it's <function=... or <function name=...
+    size_t gt = str.find('>', fn_open + 9);
+    if (gt == std::string::npos) return false;
+
+    std::string header = str.substr(fn_open + 9, gt - (fn_open + 9));
+    std::string raw_fn_name;
+    size_t eq = header.find('=');
+    if (eq != std::string::npos) {
+        std::string lhs = header.substr(0, eq);
+        std::string rhs = header.substr(eq + 1);
+        while (!lhs.empty() && (lhs.front() == ' ' || lhs.front() == '\t')) lhs.erase(0, 1);
+        while (!lhs.empty() && (lhs.back() == ' ' || lhs.back() == '\t')) lhs.pop_back();
+        if (lhs.empty() || lhs == "name" || lhs == "Name") {
+            raw_fn_name = rhs;
+        }
+    }
+    std::string fn_name = canonicalize_and_validate_tool_name(raw_fn_name);
+    if (fn_name.empty()) return false;
+
+    size_t fn_body_start = gt + 1;
+    size_t fn_close = lower.find("</function", fn_body_start);
+    std::string fn_body = (fn_close != std::string::npos)
+        ? str.substr(fn_body_start, fn_close - fn_body_start)
+        : str.substr(fn_body_start);
+
+    std::string lower_body = fn_body;
+    for (char& ch : lower_body) if (ch >= 'A' && ch <= 'Z') ch = ch + ('a' - 'A');
+
+    nlohmann::json args = nlohmann::json::object();
+    size_t p_search = 0;
+    bool found_any_param = false;
+    while (p_search < lower_body.size()) {
+        size_t p_open = lower_body.find("<parameter", p_search);
+        if (p_open == std::string::npos) break;
+        size_t p_gt = fn_body.find('>', p_open + 10);
+        if (p_gt == std::string::npos) break;
+
+        std::string p_hdr = fn_body.substr(p_open + 10, p_gt - (p_open + 10));
+        std::string p_name;
+        size_t peq = p_hdr.find('=');
+        if (peq != std::string::npos) {
+            p_name = p_hdr.substr(peq + 1);
+            // Strip optional quotes and trailing attributes like string="true"
+            while (!p_name.empty() && (p_name.front() == ' ' || p_name.front() == '\t')) p_name.erase(0, 1);
+            if (!p_name.empty() && (p_name.front() == '"' || p_name.front() == '\'')) {
+                char q = p_name.front();
+                size_t qend = p_name.find(q, 1);
+                p_name = (qend != std::string::npos) ? p_name.substr(1, qend - 1) : p_name.substr(1);
+            } else {
+                size_t sp = p_name.find_first_of(" \t\r\n");
+                if (sp != std::string::npos) p_name = p_name.substr(0, sp);
+            }
+        }
+
+        size_t val_start = p_gt + 1;
+        size_t p_close = lower_body.find("</parameter", val_start);
+        size_t next_p_open = lower_body.find("<parameter", val_start);
+        size_t val_end = fn_body.size();
+        if (p_close != std::string::npos && (next_p_open == std::string::npos || p_close <= next_p_open)) {
+            val_end = p_close;
+            size_t p_close_gt = fn_body.find('>', p_close);
+            p_search = (p_close_gt != std::string::npos) ? (p_close_gt + 1) : fn_body.size();
+        } else if (next_p_open != std::string::npos) {
+            val_end = next_p_open;
+            p_search = next_p_open;
+        } else {
+            p_search = fn_body.size();
+        }
+
+        std::string p_val = fn_body.substr(val_start, val_end - val_start);
+        // Qwen XML wraps parameter values with a single leading and trailing newline:
+        // <parameter=code>\nfunction createModel...\n</parameter>
+        if (!p_val.empty() && p_val.front() == '\r') p_val.erase(0, 1);
+        if (!p_val.empty() && p_val.front() == '\n') p_val.erase(0, 1);
+        if (!p_val.empty() && p_val.back() == '\n') p_val.pop_back();
+        if (!p_val.empty() && p_val.back() == '\r') p_val.pop_back();
+
+        if (!p_name.empty()) {
+            found_any_param = true;
+            bool force_string = (p_name == "code" || p_name == "content" || p_name == "replacement_content" ||
+                                 p_name == "target_content" || p_name == "old_content" || p_name == "path" ||
+                                 p_name == "command" || p_name == "query" || p_name == "url" ||
+                                 p_name == "name" || p_name == "expression" || p_name == "mode" || p_name == "pattern");
+            if (force_string) {
+                args[p_name] = p_val;
+            } else if (p_val == "true") {
+                args[p_name] = true;
+            } else if (p_val == "false") {
+                args[p_name] = false;
+            } else if (p_val == "null") {
+                args[p_name] = nullptr;
+            } else {
+                try {
+                    if (!p_val.empty() && (p_val[0] == '{' || p_val[0] == '[' || std::isdigit((unsigned char)p_val[0]) || (p_val[0] == '-' && p_val.size() > 1 && std::isdigit((unsigned char)p_val[1])))) {
+                        args[p_name] = nlohmann::json::parse(p_val);
+                    } else {
+                        args[p_name] = p_val;
+                    }
+                } catch (...) {
+                    args[p_name] = p_val;
+                }
+            }
+        }
+    }
+
+    if (!found_any_param) {
+        size_t fb = fn_body.find_first_not_of(" \t\n\r");
+        size_t lb = fn_body.find_last_not_of(" \t\n\r");
+        if (fb != std::string::npos && lb != std::string::npos) {
+            std::string trimmed_body = fn_body.substr(fb, lb - fb + 1);
+            if (!trimmed_body.empty() && trimmed_body.front() == '{') {
+                try { args = nlohmann::json::parse(trimmed_body); } catch (...) {}
+            }
+        }
+    }
+
+    tc.name = fn_name;
+    tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
+    tc.type = "function";
+    tc.arguments = args.dump();
+    return true;
+}
+
 inline bool try_parse_tool_json(const std::string& str, ToolCall& tc, int idx) {
+    if (try_parse_xml_function_call(str, tc, idx)) {
+        return true;
+    }
     try {
         nlohmann::json j = nlohmann::json::parse(str);
         if (!j.is_object()) return false;
@@ -4026,20 +5076,15 @@ inline bool try_parse_tool_json(const std::string& str, ToolCall& tc, int idx) {
             // Require explicit tool/function signature so standard data objects like {"name": "John", "age": 23} are never mistaken for tool invocations
             if (j.contains("arguments") || j.contains("parameters") || j.contains("args") ||
                 j.value("type", "") == "function" ||
-                j.contains("url") || j.contains("query") || j.contains("command") || j.contains("path")) {
+                j.contains("code") || j.contains("content") ||
+                j.contains("url") || j.contains("query") || j.contains("command") || j.contains("path") ||
+                j.contains("file") || j.contains("area") || j.contains("expression") || j.contains("emotion")) {
                 fn_name = j["name"].get<std::string>();
             }
         }
 
+        fn_name = canonicalize_and_validate_tool_name(fn_name);
         if (fn_name.empty()) return false;
-
-        // Canonicalize tool aliases
-        if (fn_name == "fetch" || fn_name == "fetch_page" || fn_name == "browse" || fn_name == "curl" || fn_name == "get_url") fn_name = "fetch_url";
-        else if (fn_name == "search" || fn_name == "google_search") fn_name = "web_search";
-        else if (fn_name == "bash" || fn_name == "sh" || fn_name == "shell" || fn_name == "cmd" || fn_name == "exec" || fn_name == "run_command") fn_name = "execute_command";
-        else if (fn_name == "read" || fn_name == "view_file" || fn_name == "cat") fn_name = "read_file";
-        else if (fn_name == "write" || fn_name == "create_file") fn_name = "write_file";
-        else if (fn_name == "edit" || fn_name == "modify_file") fn_name = "edit_file";
 
         tc.name = fn_name;
         tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
@@ -4066,19 +5111,64 @@ inline bool try_parse_tool_json(const std::string& str, ToolCall& tc, int idx) {
         }
         return true;
     } catch (...) {
-        if (str.find("\"write_file\"") != std::string::npos || str.find("'write_file'") != std::string::npos) {
+        // Lenient recovery for multiline code/text tool calls where raw newlines, unescaped quotes,
+        // or max_tokens truncation caused strict json::parse() to throw!
+        std::string raw_fn = extract_lenient_json_field(str, "name", 0, false);
+        if (raw_fn.empty()) raw_fn = extract_lenient_json_field(str, "tool", 0, false);
+        if (raw_fn.empty()) raw_fn = extract_lenient_json_field(str, "function", 0, false);
+        std::string fn_name = canonicalize_and_validate_tool_name(raw_fn);
+
+        if (fn_name == "create_3d_model" || fn_name == "model_3d") {
+            size_t args_pos = str.find("\"arguments\"");
+            if (args_pos == std::string::npos) args_pos = str.find("\"parameters\"");
+            std::string model_title = (args_pos != std::string::npos)
+                ? extract_lenient_json_field(str, "name", args_pos, false)
+                : "";
+            if (model_title.empty() || model_title == fn_name) model_title = "3D Model";
+            std::string code = extract_lenient_json_field(str, "code", (args_pos != std::string::npos ? args_pos : 0), true);
+            if (!code.empty()) {
+                nlohmann::json args = {{"name", model_title}, {"code", code}};
+                tc.name = fn_name;
+                tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
+                tc.type = "function";
+                tc.arguments = args.dump();
+                return true;
+            }
+        }
+        if (fn_name == "write_file" || str.find("\"write_file\"") != std::string::npos || str.find("'write_file'") != std::string::npos) {
             tc.name = "write_file";
             tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
             tc.type = "function";
-            tc.arguments = str;
+            std::string p = extract_lenient_json_field(str, "path", 0, false);
+            std::string c = extract_lenient_json_field(str, "content", 0, true);
+            if (!p.empty() || !c.empty()) {
+                nlohmann::json args = {{"path", p}, {"content", c}};
+                tc.arguments = args.dump();
+            } else {
+                tc.arguments = str;
+            }
             return true;
         }
-        if (str.find("\"edit_file\"") != std::string::npos || str.find("'edit_file'") != std::string::npos) {
+        if (fn_name == "edit_file" || str.find("\"edit_file\"") != std::string::npos || str.find("'edit_file'") != std::string::npos) {
             tc.name = "edit_file";
             tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
             tc.type = "function";
             tc.arguments = str;
             return true;
+        }
+        if (!fn_name.empty()) {
+            nlohmann::json args = nlohmann::json::object();
+            for (const char* k : {"query", "url", "path", "command", "expression", "mode", "pattern"}) {
+                std::string v = extract_lenient_json_field(str, k, 0, false);
+                if (!v.empty()) args[k] = v;
+            }
+            if (!args.empty()) {
+                tc.name = fn_name;
+                tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
+                tc.type = "function";
+                tc.arguments = args.dump();
+                return true;
+            }
         }
         return false;
     }
@@ -4146,16 +5236,25 @@ inline std::string scrub_dsml_and_tool_tags(const std::string& text) {
         i++;
     }
 
-    // Trim trailing/leading whitespace and stray braces
+    // Trim leading/trailing whitespace without corrupting valid Markdown code fences or JS/JSON blocks!
     size_t f = out.find_first_not_of(" \t\n\r");
     size_t l = out.find_last_not_of(" \t\n\r");
     if (f != std::string::npos && l != std::string::npos) {
         std::string trimmed = out.substr(f, l - f + 1);
-        while (!trimmed.empty() && (trimmed.back() == '}' || trimmed.back() == '`')) {
-            trimmed.pop_back();
-            size_t nb = trimmed.find_last_not_of(" \t\n\r");
-            if (nb != std::string::npos) trimmed = trimmed.substr(0, nb + 1);
-            else { trimmed.clear(); break; }
+        bool has_code_fence = (trimmed.find("```") != std::string::npos);
+        if (!has_code_fence) {
+            int open_braces = 0, close_braces = 0;
+            for (char ch : trimmed) {
+                if (ch == '{') open_braces++;
+                else if (ch == '}') close_braces++;
+            }
+            while (!trimmed.empty() && trimmed.back() == '}' && close_braces > open_braces) {
+                trimmed.pop_back();
+                close_braces--;
+                size_t nb = trimmed.find_last_not_of(" \t\n\r");
+                if (nb != std::string::npos) trimmed = trimmed.substr(0, nb + 1);
+                else { trimmed.clear(); break; }
+            }
         }
         return trimmed;
     }
@@ -4266,6 +5365,7 @@ inline void extract_tool_calls(
         std::string clean_acc;
         size_t last_end = 0;
         size_t search_pos = 0;
+        bool had_unparsed_salvage = false;
 
         while (true) {
             size_t start = response_text.find(start_tag, search_pos);
@@ -4279,9 +5379,108 @@ inline void extract_tool_calls(
             size_t c_len = (end > c_start) ? (end - c_start) : 0;
             std::string raw_block = response_text.substr(c_start, c_len);
 
-            ToolCall tc;
-            if (try_parse_tool_json(raw_block, tc, ++call_idx)) {
-                out_tool_calls.push_back(tc);
+            // Split raw_block if the LLM placed multiple JSON tool objects or <function=...> calls inside one <tool_call>...</tool_call>
+            std::vector<std::string> sub_blocks;
+            {
+                std::string lb = to_lower_ascii(raw_block);
+                if (lb.find("<function") != std::string::npos) {
+                    size_t fp = 0;
+                    while (true) {
+                        size_t fo = lb.find("<function", fp);
+                        if (fo == std::string::npos) break;
+                        size_t fc = lb.find("</function>", fo + 9);
+                        if (fc != std::string::npos) {
+                            sub_blocks.push_back(raw_block.substr(fo, (fc + 11) - fo));
+                            fp = fc + 11;
+                        } else {
+                            sub_blocks.push_back(raw_block.substr(fo));
+                            break;
+                        }
+                    }
+                } else {
+                    // Scan for top-level JSON `{ ... }` objects inside raw_block
+                    bool in_str = false, esc = false;
+                    int depth = 0;
+                    size_t obj_start = std::string::npos;
+                    for (size_t bi = 0; bi < raw_block.size(); ++bi) {
+                        char ch = raw_block[bi];
+                        if (esc) { esc = false; continue; }
+                        if (in_str) {
+                            if (ch == '\\') esc = true;
+                            else if (ch == '"') in_str = false;
+                            continue;
+                        }
+                        if (ch == '"') { in_str = true; continue; }
+                        if (ch == '{') {
+                            if (depth == 0) obj_start = bi;
+                            depth++;
+                        } else if (ch == '}') {
+                            if (depth > 0) {
+                                depth--;
+                                if (depth == 0 && obj_start != std::string::npos) {
+                                    sub_blocks.push_back(raw_block.substr(obj_start, bi - obj_start + 1));
+                                    obj_start = std::string::npos;
+                                }
+                            }
+                        }
+                    }
+                    if (depth > 0 && obj_start != std::string::npos && !sub_blocks.empty()) {
+                        // Trailing truncated second/third JSON tool call inside same <tool_call>
+                        sub_blocks.push_back(raw_block.substr(obj_start));
+                    }
+                    // Fallback regex split if unescaped inner quotes prevented brace depth from returning to 0 between two tool calls
+                    if (sub_blocks.size() <= 1) {
+                        static const std::regex multi_tool_split_re(R"re(("\s*\}\s*\})\s*,?\s*(\{\s*"(?:name|tool|tool_name|function|action)"\s*:))re", std::regex_constants::icase);
+                        std::smatch sm;
+                        if (std::regex_search(raw_block, sm, multi_tool_split_re)) {
+                            sub_blocks.clear();
+                            size_t split_at = static_cast<size_t>(sm.position(1)) + static_cast<size_t>(sm.length(1));
+                            size_t second_at = static_cast<size_t>(sm.position(2));
+                            sub_blocks.push_back(raw_block.substr(0, split_at));
+                            sub_blocks.push_back(raw_block.substr(second_at));
+                        }
+                    }
+                }
+            }
+
+            bool parsed_any_in_block = false;
+            if (sub_blocks.size() >= 2) {
+                for (const auto& sb : sub_blocks) {
+                    ToolCall sub_tc;
+                    if (try_parse_tool_json(sb, sub_tc, ++call_idx)) {
+                        out_tool_calls.push_back(sub_tc);
+                        parsed_any_in_block = true;
+                    }
+                }
+            }
+            if (!parsed_any_in_block) {
+                ToolCall tc;
+                if (try_parse_tool_json(raw_block, tc, ++call_idx)) {
+                    out_tool_calls.push_back(tc);
+                    parsed_any_in_block = true;
+                }
+            }
+            if (!parsed_any_in_block) {
+                // Zero-data-loss invariant: NEVER silently erase unparsed <tool_call> payloads!
+                // If it contains Three.js / HTML / code, salvage into a fenced Markdown code block.
+                had_unparsed_salvage = true;
+                size_t rb_f = raw_block.find_first_not_of(" \t\n\r");
+                size_t rb_l = raw_block.find_last_not_of(" \t\n\r");
+                std::string rb_trim = (rb_f != std::string::npos && rb_l != std::string::npos)
+                    ? raw_block.substr(rb_f, rb_l - rb_f + 1)
+                    : "";
+                if (!rb_trim.empty()) {
+                    if (!clean_acc.empty() && clean_acc.back() != '\n') clean_acc += "\n\n";
+                    if (rb_trim.find("```") != std::string::npos) {
+                        clean_acc += rb_trim + "\n";
+                    } else if (rb_trim.find("function createModel") != std::string::npos || rb_trim.find("new THREE.") != std::string::npos) {
+                        clean_acc += "```javascript\n" + rb_trim + "\n```\n";
+                    } else if (rb_trim.find("<!DOCTYPE html") != std::string::npos || rb_trim.find("<html") != std::string::npos) {
+                        clean_acc += "```html\n" + rb_trim + "\n```\n";
+                    } else {
+                        clean_acc += rb_trim + "\n";
+                    }
+                }
             }
 
             last_end = (end < response_text.size()) ? (end + end_tag.size()) : response_text.size();
@@ -4289,8 +5488,29 @@ inline void extract_tool_calls(
         }
 
         clean_acc.append(response_text, last_end, response_text.size() - last_end);
-        out_clean_content = scrub_dsml_and_tool_tags(clean_acc);
-        if (!out_tool_calls.empty()) return;
+        out_clean_content = had_unparsed_salvage ? clean_acc : scrub_dsml_and_tool_tags(clean_acc);
+        if (!out_tool_calls.empty() || had_unparsed_salvage) return;
+    }
+
+    // 1.5 Check standalone Qwen/Nemotron <function=NAME> ... </function> without <tool_call> wrapper
+    {
+        std::string lower_resp = to_lower_ascii(response_text);
+        size_t fn_pos = lower_resp.find("<function=");
+        if (fn_pos == std::string::npos) fn_pos = lower_resp.find("<function name=");
+        if (fn_pos != std::string::npos) {
+            size_t fn_end = lower_resp.find("</function>", fn_pos);
+            std::string fn_block = (fn_end != std::string::npos)
+                ? response_text.substr(fn_pos, (fn_end + 11) - fn_pos)
+                : response_text.substr(fn_pos);
+            ToolCall tc;
+            if (try_parse_xml_function_call(fn_block, tc, ++call_idx)) {
+                out_tool_calls.push_back(tc);
+                std::string before = response_text.substr(0, fn_pos);
+                std::string after = (fn_end != std::string::npos) ? response_text.substr(fn_end + 11) : "";
+                out_clean_content = scrub_dsml_and_tool_tags(before + after);
+                return;
+            }
+        }
     }
 
     // 2. Check DeepSeek DSML tokens: <｜tool call begin｜> ... <｜tool call end｜> (or ASCII pipes)
@@ -4336,7 +5556,20 @@ inline void extract_tool_calls(
         return;
     }
 
-    // 4. Scan for any embedded JSON object { ... } containing "name" or "function"
+    // 4. Bare JSON fallback: ONLY when the response itself is a standalone JSON tool call (not prose/markdown with embedded code blocks)
+    std::string trimmed_resp = response_text;
+    size_t tf = trimmed_resp.find_first_not_of(" \t\n\r");
+    if (tf != std::string::npos) trimmed_resp.erase(0, tf);
+    if (trimmed_resp.rfind("```json", 0) == 0) {
+        trimmed_resp.erase(0, 7);
+        size_t tf2 = trimmed_resp.find_first_not_of(" \t\n\r");
+        if (tf2 != std::string::npos) trimmed_resp.erase(0, tf2);
+    }
+    if (trimmed_resp.empty() || trimmed_resp[0] != '{') {
+        out_clean_content = scrub_dsml_and_tool_tags(out_clean_content);
+        return;
+    }
+
     std::string text = response_text;
     std::string remaining;
     size_t scan_idx = 0;
@@ -4409,26 +5642,6 @@ inline void extract_tool_calls(
             out_clean_content = remaining.substr(f, l - f + 1);
         } else {
             out_clean_content.clear();
-        }
-    } else {
-        // Fallback: Check if the model explicitly announced an intent to search
-        static const std::regex s_intent_re(R"((?:i'll|i’ll|i will|let me|allow me to|i can|i am going to|i'm going to|i’m going to)\s+search\s+(?:the\s+web\s+)?(?:for|to\s+find)?\s*["'’]?([^.\n!?:;]+))", std::regex::icase);
-        std::smatch m;
-        if (std::regex_search(response_text, m, s_intent_re) && m.size() > 1) {
-            std::string q = m[1].str();
-            size_t fb = q.find_first_not_of(" \t\r\n\"'");
-            size_t lb = q.find_last_not_of(" \t\r\n\"'");
-            if (fb != std::string::npos && lb != std::string::npos) q = q.substr(fb, lb - fb + 1);
-            if (q.size() >= 3) {
-                ToolCall tc;
-                tc.id = "call_intent_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
-                tc.type = "function";
-                tc.name = "web_search";
-                json args = json::object();
-                args["query"] = q;
-                tc.arguments = args.dump();
-                out_tool_calls.push_back(tc);
-            }
         }
     }
     out_clean_content = scrub_dsml_and_tool_tags(out_clean_content);
@@ -5857,6 +7070,745 @@ inline json test_external_llm_provider(const std::string& provider, const std::s
         {"reply", stats.full_content},
         {"error", stats.error_message}
     };
+}
+
+// ════════════════════════════════════════════════════════════════════════════════
+//  Deterministic Security Audit Citation & Verbatim Snippet Verifier (Pure C++17)
+// ════════════════════════════════════════════════════════════════════════════════
+
+struct AuditVerificationResult {
+    bool ok = true;
+    bool skipped_no_local_repo = false;
+    int checked_citations = 0;
+    int checked_snippets = 0;
+    std::vector<std::string> errors;
+};
+
+inline AuditVerificationResult verify_audit_citations(
+    const std::string& markdown_report,
+    const std::vector<std::string>& authorized_paths = {})
+{
+    AuditVerificationResult res;
+    if (markdown_report.empty()) return res;
+
+    // 1. Collect candidate repository roots (workspace + immediate workspace subdirs + authorized external dirs)
+    std::vector<fs::path> search_roots;
+    std::unordered_set<std::string> seen_roots;
+    auto add_root = [&](const fs::path& p) {
+        std::error_code ec;
+        if (p.empty() || !fs::exists(p, ec) || !fs::is_directory(p, ec)) return;
+        fs::path abs_p = fs::weakly_canonical(p, ec);
+        if (ec) abs_p = p;
+        std::string key = abs_p.generic_string();
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if (seen_roots.insert(key).second) {
+            search_roots.push_back(abs_p);
+        }
+    };
+
+    std::string ws_str = get_workspace_directory();
+    fs::path ws_root = ws_str.empty() ? (fs::current_path() / "workspace") : fs::path(ws_str);
+    add_root(ws_root);
+    {
+        std::error_code ec;
+        if (fs::exists(ws_root, ec) && fs::is_directory(ws_root, ec)) {
+            for (const auto& entry : fs::directory_iterator(ws_root, ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (entry.is_directory(ec)) {
+                    std::string dn = entry.path().filename().string();
+                    if (!dn.empty() && dn[0] != '.') {
+                        add_root(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& ap : authorized_paths) {
+        if (ap.empty() || ap == "*") continue;
+        std::error_code ec;
+        fs::path p(ap);
+        if (fs::exists(p, ec)) {
+            if (fs::is_directory(p, ec)) add_root(p);
+            else if (p.has_parent_path()) add_root(p.parent_path());
+        }
+    }
+
+    // Build fast index of local repository files (up to depth 12, max 25,000 files)
+    struct IndexedFile {
+        fs::path full_path;
+        std::string generic_lower;
+        std::string filename_lower;
+        std::string display_rel;
+    };
+    std::vector<IndexedFile> indexed_files;
+    indexed_files.reserve(1024);
+
+    {
+        std::unordered_set<std::string> seen_files;
+        auto index_tree = [&](const fs::path& base_dir) {
+            std::error_code ec;
+            fs::recursive_directory_iterator it(base_dir, fs::directory_options::skip_permission_denied, ec);
+            fs::recursive_directory_iterator end_it;
+            for (; it != end_it; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (it.depth() > 12) { it.disable_recursion_pending(); continue; }
+                std::string dname = it->path().filename().string();
+                if (it->is_directory(ec)) {
+                    if (dname == ".git" || dname == "node_modules" || dname == "target" ||
+                        dname == "build" || dname == "__pycache__" || dname == ".venv" || dname == "dist") {
+                        it.disable_recursion_pending();
+                    }
+                    continue;
+                }
+                if (!it->is_regular_file(ec)) continue;
+                fs::path abs_f = fs::weakly_canonical(it->path(), ec);
+                if (ec) abs_f = it->path();
+                std::string gen = abs_f.generic_string();
+                std::string gen_low = gen;
+                std::transform(gen_low.begin(), gen_low.end(), gen_low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (!seen_files.insert(gen_low).second) continue;
+
+                std::string fname_low = dname;
+                std::transform(fname_low.begin(), fname_low.end(), fname_low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+
+                std::error_code rel_ec;
+                fs::path rel_ws = fs::relative(abs_f, ws_root, rel_ec);
+                std::string disp = (!rel_ec && !rel_ws.empty() && rel_ws.generic_string().rfind("..", 0) != 0)
+                                       ? rel_ws.generic_string()
+                                       : abs_f.generic_string();
+
+                indexed_files.push_back({abs_f, gen_low, fname_low, disp});
+                if (indexed_files.size() >= 25000) break;
+            }
+        };
+        // Index primary roots (ws_root covers its subdirs automatically)
+        add_root(ws_root);
+        if (fs::exists(ws_root)) index_tree(ws_root);
+        for (const auto& ap : authorized_paths) {
+            if (ap.empty() || ap == "*") continue;
+            fs::path p(ap);
+            std::error_code ec;
+            if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
+                index_tree(p);
+            }
+        }
+    }
+
+    if (indexed_files.empty()) {
+        res.skipped_no_local_repo = true;
+        return res;
+    }
+
+    auto to_lower_copy = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        return s;
+    };
+
+    static const std::unordered_set<std::string> kValidCodeExts = {
+        ".java", ".py", ".cpp", ".c", ".cc", ".cxx", ".h", ".hpp", ".cu", ".cuh",
+        ".go", ".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".cs", ".kt",
+        ".scala", ".groovy", ".rb", ".php", ".swift", ".m", ".lua", ".pl", ".r",
+        ".yaml", ".yml", ".json", ".xml", ".properties", ".toml", ".ini", ".conf",
+        ".cfg", ".env", ".tf", ".hcl", ".rego", ".sql", ".graphql", ".proto",
+        ".sh", ".bash", ".zsh", ".bat", ".cmd", ".ps1", ".gradle", ".cmake",
+        ".md", ".html", ".htm", ".css", ".scss", ".vue", ".svelte", ".dockerfile"
+    };
+
+    auto is_verifiable_path_token = [&](const std::string& raw_p) -> bool {
+        if (raw_p.empty() || raw_p.size() > 260) return false;
+        std::string low = to_lower_copy(raw_p);
+        if (low.find("localhost") != std::string::npos ||
+            low.find("127.0.0.1") != std::string::npos ||
+            low.find("0.0.0.0") != std::string::npos ||
+            low.find("example.com") != std::string::npos) {
+            return false;
+        }
+        fs::path p(raw_p);
+        std::string fname_low = to_lower_copy(p.filename().string());
+        if (fname_low == "dockerfile" || fname_low == "makefile" || fname_low == "jenkinsfile" || fname_low == "helmfile") {
+            return true;
+        }
+        std::string ext_low = to_lower_copy(p.extension().string());
+        return kValidCodeExts.count(ext_low) > 0;
+    };
+
+    auto normalize_rel_candidate = [&](std::string p) -> std::string {
+        for (char& c : p) {
+            if (c == '\\') c = '/';
+        }
+        if (p.rfind("file:///", 0) == 0) {
+            p = p.substr(8);
+#if !defined(_WIN32) && !defined(_WIN64)
+            p = "/" + p;
+#endif
+        } else if (p.rfind("file://", 0) == 0) {
+            p = p.substr(7);
+        }
+        // URL-decode %20 if present in markdown link
+        size_t pos = 0;
+        while ((pos = p.find("%20", pos)) != std::string::npos) {
+            p.replace(pos, 3, " ");
+            pos += 1;
+        }
+        while (p.rfind("./", 0) == 0) p = p.substr(2);
+        return p;
+    };
+
+    std::string report_lower = to_lower_copy(markdown_report);
+    auto resolve_repo_candidates = [&](const std::string& raw_rel) -> std::vector<std::pair<fs::path, std::string>> {
+        std::vector<std::pair<fs::path, std::string>> out;
+        std::unordered_set<std::string> seen;
+        auto push_cand = [&](const fs::path& p, const std::string& disp) {
+            std::string k = to_lower_copy(p.generic_string());
+            if (seen.insert(k).second) {
+                out.emplace_back(p, disp);
+            }
+        };
+
+        std::string norm = normalize_rel_candidate(raw_rel);
+        if (norm.empty()) return out;
+
+        // 1a. Direct absolute or exact ws_root-relative lookup (unambiguous single match)
+        std::error_code ec;
+        fs::path direct_p(norm);
+        if (direct_p.is_absolute() && fs::exists(direct_p, ec) && fs::is_regular_file(direct_p, ec)) {
+            fs::path rel_ws = fs::relative(direct_p, ws_root, ec);
+            std::string d = (!ec && !rel_ws.empty() && rel_ws.generic_string().rfind("..", 0) != 0)
+                                ? rel_ws.generic_string()
+                                : direct_p.generic_string();
+            push_cand(direct_p, d);
+            return out;
+        }
+
+        std::string clean_rel = norm;
+        while (!clean_rel.empty() && clean_rel.front() == '/') clean_rel.erase(0, 1);
+        {
+            fs::path ws_cand = ws_root / clean_rel;
+            if (fs::exists(ws_cand, ec) && fs::is_regular_file(ws_cand, ec)) {
+                fs::path rel_ws = fs::relative(ws_cand, ws_root, ec);
+                std::string d = (!ec && !rel_ws.empty() && rel_ws.generic_string().rfind("..", 0) != 0)
+                                    ? rel_ws.generic_string()
+                                    : ws_cand.generic_string();
+                push_cand(ws_cand, d);
+                return out;
+            }
+        }
+
+        // 1b. Collect matches across workspace repo subdirectories & authorized roots (prioritizing roots mentioned in the report)
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& root : search_roots) {
+                if (root == ws_root) continue;
+                std::string rname_low = to_lower_copy(root.filename().string());
+                bool mentioned = !rname_low.empty() && (report_lower.find(rname_low) != std::string::npos);
+                if ((pass == 0 && !mentioned) || (pass == 1 && mentioned)) continue;
+
+                fs::path cand = root / clean_rel;
+                if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
+                    fs::path rel_ws = fs::relative(cand, ws_root, ec);
+                    std::string d = (!ec && !rel_ws.empty() && rel_ws.generic_string().rfind("..", 0) != 0)
+                                        ? rel_ws.generic_string()
+                                        : cand.generic_string();
+                    push_cand(cand, d);
+                }
+            }
+        }
+        if (!out.empty()) return out;
+
+        // 2. Suffix match in indexed files
+        std::string suffix_low = "/" + to_lower_copy(clean_rel);
+        for (const auto& item : indexed_files) {
+            if (item.generic_lower.size() >= suffix_low.size() &&
+                item.generic_lower.compare(item.generic_lower.size() - suffix_low.size(), suffix_low.size(), suffix_low) == 0) {
+                push_cand(item.full_path, item.display_rel);
+            }
+        }
+        if (!out.empty() && out.size() <= 4) return out;
+        out.clear();
+        seen.clear();
+
+        // 3. Filename match in indexed files (up to 4 sibling checkouts)
+        std::string target_fname_low = to_lower_copy(fs::path(clean_rel).filename().string());
+        if (!target_fname_low.empty()) {
+            for (const auto& item : indexed_files) {
+                if (item.filename_lower == target_fname_low) {
+                    push_cand(item.full_path, item.display_rel);
+                }
+            }
+            if (out.size() > 4) out.clear();
+        }
+        return out;
+    };
+
+    std::unordered_map<std::string, std::vector<std::string>> file_lines_cache;
+    auto get_file_lines = [&](const fs::path& p) -> const std::vector<std::string>& {
+        std::string key = p.generic_string();
+        auto it = file_lines_cache.find(key);
+        if (it != file_lines_cache.end()) return it->second;
+
+        std::vector<std::string> lines;
+        std::ifstream f(p, std::ios::in | std::ios::binary);
+        std::string ln;
+        while (std::getline(f, ln)) {
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(std::move(ln));
+        }
+        return file_lines_cache.emplace(std::move(key), std::move(lines)).first->second;
+    };
+
+    std::unordered_set<std::string> seen_errors;
+    auto add_error = [&](const std::string& msg) {
+        if (res.errors.size() >= 15) return;
+        if (seen_errors.insert(msg).second) {
+            res.errors.push_back(msg);
+        }
+    };
+
+    // Split report into lines for line-by-line citation + snippet context inspection
+    std::vector<std::string> report_lines;
+    {
+        std::istringstream rss(markdown_report);
+        std::string rline;
+        while (std::getline(rss, rline)) {
+            if (!rline.empty() && rline.back() == '\r') rline.pop_back();
+            report_lines.push_back(std::move(rline));
+        }
+    }
+
+    // Regex 0 (Upgrade 2): Ban approximate line markers (~L575, ≈L575, ≈575)
+    static const std::regex re_approx_line(R"((?:\xe2\x89\x88\s*[Ll]?\d+|~\s*[Ll]\d+|\bapprox\.?\s*[Ll]?\d+))");
+    // Regex 1: path/to/File.ext#L64 or #L64-L72 or #L64–72 (also supports file:///E:/...#L64-L72 and UTF-8 en/em dashes)
+    static const std::regex re_hash_line(R"(((?:file:///[A-Za-z]:/)?[A-Za-z0-9_./\\\-]+\.[A-Za-z0-9]+)#L(\d+)(?:\s*(?:-|\xe2\x80\x93|\xe2\x80\x94)\s*L?(\d+))?)");
+    // Regex 2: path/to/File.ext:64 or path/to/File.ext:64-72
+    static const std::regex re_colon_line(R"(([A-Za-z0-9_./\\\-]+\.[A-Za-z0-9]+):(\d+)(?:\s*(?:-|\xe2\x80\x93|\xe2\x80\x94)\s*(\d+))?\b)");
+    // Regex 3: Prose citations like `PolicyService.java` (lines 420-443) or `ApiGateway.java` (L575–590) or File.java, line 64
+    static const std::regex re_prose_line(R"(([A-Za-z0-9_./\\\-]+\.[A-Za-z0-9]+)[`*'"]*\s*(?:,|\(|-|:)?\s*(?:[Ll]ines?\s+|[Ll])(\d+)(?:\s*(?:-|\xe2\x80\x93|\xe2\x80\x94|\.\.|to)\s*[Ll]?(\d+))?)");
+    // Regex 4: Standalone backticked or bolded file mention (e.g. **File:** `PolicyService.java`) to anchor subsequent **Lines:** or code fences
+    static const std::regex re_standalone_file(R"(`([A-Za-z0-9_./\\\-]+\.[A-Za-z0-9]+)`)");
+    static const std::regex re_lines_only(R"((?:\*\*|-|\(|\b)(?:[Ll]ines?[*\s:]+|[Ll])(\d+)(?:\s*(?:-|\xe2\x80\x93|\xe2\x80\x94|\.\.|to)\s*[Ll]?(\d+))?)");
+
+    auto line_mentions_git_history = [&](size_t line_idx) -> bool {
+        size_t start_i = (line_idx >= 2) ? (line_idx - 2) : 0;
+        size_t end_i = std::min(report_lines.size() - 1, line_idx + 1);
+        for (size_t k = start_i; k <= end_i; ++k) {
+            std::string low = to_lower_copy(report_lines[k]);
+            if (low.find("git history") != std::string::npos ||
+                low.find("commit ") != std::string::npos ||
+                low.find("deleted") != std::string::npos ||
+                low.find("scrubbed") != std::string::npos ||
+                low.find("removed in") != std::string::npos ||
+                low.find(".git") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto normalize_ws = [](const std::string& s) -> std::string {
+        std::string out;
+        out.reserve(s.size());
+        bool prev_space = false;
+        for (char c : s) {
+            if (c == ' ' || c == '\t') {
+                if (!out.empty() && !prev_space) {
+                    out.push_back(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push_back(c);
+                prev_space = false;
+            }
+        }
+        if (!out.empty() && out.back() == ' ') out.pop_back();
+        return out;
+    };
+
+    auto strip_leading_lineno = [](const std::string& s) -> std::string {
+        size_t i = 0;
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+        size_t d_start = i;
+        while (i < s.size() && std::isdigit((unsigned char)s[i])) i++;
+        if (i > d_start && i - d_start <= 6 && i < s.size() && s[i] == ':') {
+            i++;
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+            return s.substr(i);
+        }
+        return s;
+    };
+
+    bool in_code_fence = false;
+    std::string fence_lang;
+    std::vector<std::string> fence_lines;
+    size_t fence_start_line_idx = 0;
+
+    std::vector<std::pair<fs::path, std::string>> last_verified_candidates;
+    std::string last_verified_raw;
+    size_t last_verified_line_idx = 0;
+    int last_verified_lstart = 0;
+    int last_verified_lend = 0;
+    bool has_last_verified = false;
+    bool recent_section_is_remediation_or_poc = false;
+
+    auto check_citation_match = [&](const std::string& raw_path, const std::string& l_start_s, const std::string& l_end_s,
+                                    const std::string& full_match_str, size_t match_pos, const std::string& full_line, size_t line_idx) {
+        // Skip external http:// or https:// URLs
+        if (match_pos >= 8) {
+            std::string before = to_lower_copy(full_line.substr(0, match_pos));
+            size_t http_pos = before.rfind("http://");
+            size_t https_pos = before.rfind("https://");
+            size_t url_pos = (http_pos != std::string::npos && https_pos != std::string::npos)
+                                 ? std::max(http_pos, https_pos)
+                                 : (http_pos != std::string::npos ? http_pos : https_pos);
+            if (url_pos != std::string::npos) {
+                bool whitespace_between = false;
+                for (size_t bi = url_pos; bi < match_pos; ++bi) {
+                    if (before[bi] == ' ' || before[bi] == '(' || before[bi] == ')' || before[bi] == ']') {
+                        whitespace_between = true;
+                        break;
+                    }
+                }
+                if (!whitespace_between) return;
+            }
+        }
+
+        if (!is_verifiable_path_token(raw_path)) return;
+
+        int l_start = 0, l_end = 0;
+        try {
+            l_start = std::stoi(l_start_s);
+            l_end = l_end_s.empty() ? l_start : std::stoi(l_end_s);
+        } catch (...) {
+            return;
+        }
+
+        res.checked_citations++;
+        auto candidates = resolve_repo_candidates(raw_path);
+        if (candidates.empty()) {
+            if (!line_mentions_git_history(line_idx)) {
+                auto suggestions = moecher::audit::suggest_closest_repo_files(raw_path, ws_root.string(), 3);
+                std::string hint;
+                if (!suggestions.empty()) {
+                    hint = " Closest real files: ";
+                    for (size_t si = 0; si < suggestions.size(); ++si) {
+                        if (si > 0) hint += ", ";
+                        hint += "'" + suggestions[si] + "'";
+                    }
+                    hint += ".";
+                }
+                add_error("Cited file '" + raw_path + "' (" + full_match_str + ") does not exist in the repository." + hint);
+            }
+            return;
+        }
+
+        std::vector<std::pair<fs::path, std::string>> in_bounds_candidates;
+        int primary_total_lines = 0;
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            const auto& lines = get_file_lines(candidates[ci].first);
+            int tlines = (int)lines.size();
+            if (ci == 0) primary_total_lines = tlines;
+            if (l_start >= 1 && l_end >= l_start && l_end <= tlines) {
+                in_bounds_candidates.push_back(candidates[ci]);
+            }
+        }
+
+        std::string trimmed_line = normalize_ws(full_line);
+        bool is_markdown_table_row = (!trimmed_line.empty() && trimmed_line.front() == '|');
+        if (in_bounds_candidates.empty()) {
+            add_error("Invalid line range '" + full_match_str + "': file '" + candidates[0].second + "' has " + std::to_string(primary_total_lines) + " lines.");
+            if (!is_markdown_table_row) {
+                last_verified_candidates = candidates;
+            }
+        } else if (!is_markdown_table_row) {
+            last_verified_candidates = in_bounds_candidates;
+        }
+
+        if (!is_markdown_table_row) {
+            last_verified_raw = full_match_str;
+            last_verified_line_idx = line_idx;
+            last_verified_lstart = l_start;
+            last_verified_lend = l_end;
+            has_last_verified = true;
+        }
+    };
+
+    for (size_t idx = 0; idx < report_lines.size(); ++idx) {
+        const std::string& rline = report_lines[idx];
+        std::string trimmed = normalize_ws(rline);
+
+        if (trimmed.rfind("```", 0) == 0) {
+            if (!in_code_fence) {
+                in_code_fence = true;
+                fence_lang = to_lower_copy(normalize_ws(trimmed.substr(3)));
+                fence_lines.clear();
+                fence_start_line_idx = idx;
+            } else {
+                in_code_fence = false;
+                // Evaluate snippet verbatim check if applicable
+                static const std::unordered_set<std::string> kSkipFenceLangs = {
+                    "diff", "patch", "http", "bash", "sh", "shell", "zsh", "powershell", "ps1",
+                    "cmd", "bat", "console", "text", "plaintext", "mermaid", "json", "csv"
+                };
+                bool lang_ok = fence_lang.empty() || (kSkipFenceLangs.count(fence_lang) == 0);
+                if (lang_ok && !recent_section_is_remediation_or_poc && has_last_verified && !last_verified_candidates.empty() &&
+                    fence_start_line_idx > last_verified_line_idx &&
+                    (fence_start_line_idx - last_verified_line_idx) <= 24)
+                {
+                    std::vector<std::string> substantive_quote_lines;
+                    for (const auto& fl : fence_lines) {
+                        std::string stripped = normalize_ws(strip_leading_lineno(fl));
+                        if (stripped.size() < 15) continue;
+                        if (stripped.rfind("//", 0) == 0 || stripped.rfind("#", 0) == 0 ||
+                            stripped.rfind("/*", 0) == 0 || stripped.rfind("*", 0) == 0 ||
+                            stripped.find("...") != std::string::npos) {
+                            continue;
+                        }
+                        substantive_quote_lines.push_back(stripped);
+                    }
+                    if (!substantive_quote_lines.empty()) {
+                        res.checked_snippets++;
+                        bool any_candidate_all_matched = false;
+                        std::string first_missing_line;
+                        for (const auto& cand : last_verified_candidates) {
+                            const auto& actual_lines = get_file_lines(cand.first);
+                            // Upgrade 2: Enforce range-bounded verification [l_start - 5 .. l_end + 5] when a line range was cited
+                            // so stitched quotes combining distant methods are caught deterministically!
+                            size_t win_start = 0;
+                            size_t win_end = actual_lines.size();
+                            if (last_verified_lstart >= 1 && last_verified_lend >= last_verified_lstart &&
+                                (size_t)last_verified_lstart <= actual_lines.size()) {
+                                win_start = (last_verified_lstart > 6) ? (size_t)(last_verified_lstart - 6) : 0;
+                                win_end = std::min(actual_lines.size(), (size_t)(last_verified_lend + 5));
+                            }
+                            std::vector<std::string> norm_actual;
+                            norm_actual.reserve(win_end - win_start);
+                            for (size_t li = win_start; li < win_end; ++li) {
+                                norm_actual.push_back(normalize_ws(actual_lines[li]));
+                            }
+                            bool all_lines_found = true;
+                            std::string cand_missing;
+                            for (const auto& ql : substantive_quote_lines) {
+                                bool found_this_line = false;
+                                for (const auto& al : norm_actual) {
+                                    if (!al.empty() && al.find(ql) != std::string::npos) {
+                                        found_this_line = true;
+                                        break;
+                                    }
+                                }
+                                if (!found_this_line) {
+                                    all_lines_found = false;
+                                    cand_missing = ql;
+                                    break;
+                                }
+                            }
+                            if (all_lines_found) {
+                                any_candidate_all_matched = true;
+                                break;
+                            }
+                            if (first_missing_line.empty() && !cand_missing.empty()) {
+                                first_missing_line = cand_missing;
+                            }
+                        }
+                        if (!any_candidate_all_matched) {
+                            const std::string& primary_rel = last_verified_candidates[0].second;
+                            if (first_missing_line.size() > 90) first_missing_line = first_missing_line.substr(0, 90) + "...";
+                            // Upgrade 2: Auto-inject real numbered disk lines directly into the error so 1 retry fixes it!
+                            std::string disk_excerpt;
+                            const auto& real_lines = get_file_lines(last_verified_candidates[0].first);
+                            if (!real_lines.empty()) {
+                                int ex_s = (last_verified_lstart >= 1) ? std::max(1, last_verified_lstart - 3) : 1;
+                                int ex_e = (last_verified_lend >= ex_s) ? std::min((int)real_lines.size(), std::min(last_verified_lend + 3, ex_s + 26))
+                                                                        : std::min((int)real_lines.size(), 25);
+                                if (ex_s <= (int)real_lines.size()) {
+                                    std::ostringstream dss;
+                                    dss << " Actual disk lines in '" << primary_rel << "' (" << ex_s << "-" << ex_e << "):\n";
+                                    for (int ln = ex_s; ln <= ex_e; ++ln) {
+                                        dss << "  " << ln << ": " << real_lines[ln - 1] << "\n";
+                                    }
+                                    disk_excerpt = dss.str();
+                                }
+                            }
+                            add_error("Non-verbatim or out-of-range code in block after '" + last_verified_raw +
+                                      "' (line '" + first_missing_line + "' does not match '" + primary_rel + "')." + disk_excerpt);
+                        }
+                    }
+                }
+                fence_lines.clear();
+            }
+            continue;
+        }
+
+        if (in_code_fence) {
+            fence_lines.push_back(rline);
+            continue;
+        }
+
+        // Reset file anchor when entering a new top/finding heading (if the heading itself cites a file, the regex pass below immediately re-anchors it)
+        if (trimmed.rfind("## ", 0) == 0 || trimmed.rfind("### ", 0) == 0) {
+            std::string low_hdr = to_lower_copy(trimmed);
+            if (low_hdr.find("vulnerable code") == std::string::npos &&
+                low_hdr.find("code snippet") == std::string::npos &&
+                low_hdr.find("evidence") == std::string::npos &&
+                low_hdr.find("technical mechanic") == std::string::npos &&
+                low_hdr.find("affected") == std::string::npos) {
+                has_last_verified = false;
+                last_verified_candidates.clear();
+            }
+        }
+
+        // Track section / bullet context to distinguish existing-code evidence from Remediation / Fix / PoC examples
+        std::string low_line = to_lower_copy(trimmed);
+        if (!low_line.empty() && (low_line[0] == '#' || low_line.rfind("**", 0) == 0 || low_line.rfind("- **", 0) == 0 || low_line.rfind("* **", 0) == 0)) {
+            if (low_line.find("remediat") != std::string::npos ||
+                low_line.find("recommend") != std::string::npos ||
+                low_line.find("mitigat") != std::string::npos ||
+                low_line.find("patch") != std::string::npos ||
+                low_line.find("fix") != std::string::npos ||
+                low_line.find("proposed") != std::string::npos ||
+                low_line.find("poc") != std::string::npos ||
+                low_line.find("proof of concept") != std::string::npos ||
+                low_line.find("exploit") != std::string::npos ||
+                low_line.find("example request") != std::string::npos) {
+                recent_section_is_remediation_or_poc = true;
+            } else if (low_line[0] == '#' ||
+                       low_line.find("affected") != std::string::npos ||
+                       low_line.find("location") != std::string::npos ||
+                       low_line.find("mechanic") != std::string::npos ||
+                       low_line.find("evidence") != std::string::npos ||
+                       low_line.find("vulnerable") != std::string::npos ||
+                       low_line.find("snippet") != std::string::npos ||
+                       low_line.find("code:") != std::string::npos ||
+                       low_line.find("analysis") != std::string::npos) {
+                recent_section_is_remediation_or_poc = false;
+            }
+        }
+
+        // Upgrade 2: Ban approximate line citations (~L575, ≈L575, approx. L575)
+        {
+            std::smatch ap_m;
+            if (!recent_section_is_remediation_or_poc && std::regex_search(rline, ap_m, re_approx_line)) {
+                add_error("Approximate line citations like '" + ap_m[0].str() +
+                          "' are forbidden; cite exact verified line ranges using '#Lstart-Lend'.");
+            }
+        }
+
+        // Extract #L citations on this line
+        bool matched_line_citation_here = false;
+        std::unordered_set<size_t> covered_positions;
+        for (std::sregex_iterator it(rline.begin(), rline.end(), re_hash_line), end_it; it != end_it; ++it) {
+            size_t mpos = (size_t)it->position(0);
+            covered_positions.insert(mpos);
+            matched_line_citation_here = true;
+            check_citation_match((*it)[1].str(), (*it)[2].str(), (*it)[3].str(), (*it)[0].str(), mpos, rline, idx);
+        }
+
+        // Extract :line citations on this line (skipping any position already matched by #L)
+        for (std::sregex_iterator it(rline.begin(), rline.end(), re_colon_line), end_it; it != end_it; ++it) {
+            size_t mpos = (size_t)it->position(0);
+            if (covered_positions.count(mpos) > 0) continue;
+            covered_positions.insert(mpos);
+            matched_line_citation_here = true;
+            check_citation_match((*it)[1].str(), (*it)[2].str(), (*it)[3].str(), (*it)[0].str(), mpos, rline, idx);
+        }
+
+        // Extract prose citations like `File.java` (lines 420-443)
+        for (std::sregex_iterator it(rline.begin(), rline.end(), re_prose_line), end_it; it != end_it; ++it) {
+            size_t mpos = (size_t)it->position(0);
+            if (covered_positions.count(mpos) > 0) continue;
+            matched_line_citation_here = true;
+            check_citation_match((*it)[1].str(), (*it)[2].str(), (*it)[3].str(), (*it)[0].str(), mpos, rline, idx);
+        }
+
+        // Support split two-line citations (e.g. **File:** `PolicyService.java` followed by **Lines:** 420-443 or a code block),
+        // as well as ClassName.method() headers (e.g. `AccessGate.authorize() (lines 122-153):`)
+        if (!matched_line_citation_here && trimmed.rfind("|", 0) != 0) {
+            bool matched_standalone = false;
+            std::smatch fmatch;
+            if (std::regex_search(rline, fmatch, re_standalone_file)) {
+                std::string fcand = fmatch[1].str();
+                if (is_verifiable_path_token(fcand)) {
+                    auto cands = resolve_repo_candidates(fcand);
+                    if (!cands.empty()) {
+                        last_verified_candidates = cands;
+                        last_verified_raw = fcand;
+                        last_verified_line_idx = idx;
+                        last_verified_lstart = 0;
+                        last_verified_lend = 0;
+                        has_last_verified = true;
+                        matched_standalone = true;
+                    }
+                }
+            }
+            if (!matched_standalone) {
+                static const std::regex re_class_method(R"(\b([A-Z][A-Za-z0-9_]{2,})\.[a-z][A-Za-z0-9_]*\s*\()");
+                std::smatch cmatch;
+                if (std::regex_search(rline, cmatch, re_class_method)) {
+                    std::string cls = cmatch[1].str();
+                    static const char* kCodeExts[] = {".java", ".kt", ".cs", ".ts", ".tsx", ".js", ".py", ".go", ".rs", ".cpp", ".hpp"};
+                    bool resolved_cls = false;
+                    for (const char* ext : kCodeExts) {
+                        auto cands = resolve_repo_candidates(cls + ext);
+                        if (!cands.empty()) {
+                            last_verified_candidates = cands;
+                            last_verified_raw = cls + ext;
+                            last_verified_line_idx = idx;
+                            last_verified_lstart = 0;
+                            last_verified_lend = 0;
+                            has_last_verified = true;
+                            resolved_cls = true;
+                            break;
+                        }
+                    }
+                    if (!resolved_cls && has_last_verified && !last_verified_candidates.empty()) {
+                        std::string prev_stem = fs::path(last_verified_candidates[0].second).stem().string();
+                        if (to_lower_copy(prev_stem) != to_lower_copy(cls)) {
+                            has_last_verified = false;
+                            last_verified_candidates.clear();
+                        }
+                    }
+                }
+            }
+            std::smatch lmatch;
+            if (has_last_verified && !last_verified_candidates.empty() && (idx - last_verified_line_idx) <= 3 &&
+                std::regex_search(rline, lmatch, re_lines_only))
+            {
+                try {
+                    int ls = std::stoi(lmatch[1].str());
+                    int le = lmatch[2].matched ? std::stoi(lmatch[2].str()) : ls;
+                    res.checked_citations++;
+                    bool any_ok = false;
+                    int prim_tot = 0;
+                    for (size_t ci = 0; ci < last_verified_candidates.size(); ++ci) {
+                        int tot = (int)get_file_lines(last_verified_candidates[ci].first).size();
+                        if (ci == 0) prim_tot = tot;
+                        if (ls >= 1 && le >= ls && le <= tot) any_ok = true;
+                    }
+                    if (!any_ok) {
+                        add_error("Invalid line range " + std::to_string(ls) + "-" + std::to_string(le) + " for '" +
+                                  last_verified_candidates[0].second + "' (file has " + std::to_string(prim_tot) + " lines).");
+                    } else {
+                        last_verified_lstart = ls;
+                        last_verified_lend = le;
+                    }
+                } catch (...) {}
+            }
+        }
+    }
+
+    // Upgrade 2: Verify inline CamelCase architecture class/symbol names against indexed repository declarations
+    {
+        std::vector<std::string> sym_roots;
+        for (const auto& r : search_roots) {
+            if (r == ws_root && search_roots.size() > 1) continue;
+            sym_roots.push_back(r.string());
+        }
+        if (sym_roots.empty() && !ws_root.empty()) sym_roots.push_back(ws_root.string());
+        auto sym_res = moecher::audit::verify_repo_symbols_in_report(markdown_report, sym_roots);
+        for (const auto& se : sym_res.errors) {
+            add_error(se);
+        }
+    }
+
+    res.ok = res.errors.empty();
+    return res;
 }
 
 } // namespace tooling

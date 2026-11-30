@@ -2,6 +2,7 @@
 #include "engine.hpp"
 #include "logging.hpp"
 #include "agentic.hpp"
+#include "audit_v2.hpp"
 #include "web_ui.hpp"
 #include "multimodal.hpp"
 #include "zdb.hpp"
@@ -75,7 +76,7 @@ struct ServerConfigState {
 
     std::vector<std::string> active_tools = {
         "web_search", "youtube_search", "google_search", "fetch_url",
-        "create_3d_model", "read_file", "write_file", "edit_file", "execute_command"
+        "create_3d_model", "minnie_express", "read_file", "write_file", "edit_file", "execute_command"
     };
 
     json to_json() const {
@@ -429,6 +430,14 @@ static bool check_and_build_continuation(
         std::string cur_content = get_message_content_string(current_messages[i]);
         std::string last_content = get_message_content_string(last_conv_messages[i]);
         if (cur_content != last_content) {
+            if (cur_role == "assistant") {
+                std::string clean_last;
+                std::vector<moecher::tooling::ToolCall> dummy_tcs;
+                moecher::tooling::extract_tool_calls(last_content, clean_last, dummy_tcs);
+                if (cur_content == clean_last) {
+                    continue;
+                }
+            }
             return false;
         }
     }
@@ -483,27 +492,480 @@ static json prune_messages_to_fit(
     if (pruned.size() > 0 && pruned[0].value("role", "") == "system") preserve_count++;
     if (pruned.size() > preserve_count && pruned[preserve_count].value("role", "") == "user") preserve_count++;
 
-    // Step 1: Truncate oversized individual messages first (especially huge tool/scraping responses).
-    // This often frees thousands of tokens without evicting any conversation turns.
-    while (test_prompt.size() > (size_t)max_allowed_tokens) {
+    // Leave ~32% headroom whenever pruning triggers so the next 4-6 tool rounds hit fast incremental KV continuation (<0.5s) instead of re-prefilling every round, AND report synthesis retains ample generation space!
+    const size_t target_tokens = (size_t)std::max(1024, (max_allowed_tokens * 68) / 100);
+
+    // Protect up to the newest 6 tool-call rounds (bounded by ~half of target budget in chars)
+    // so multi-step pre-report re-reads (grep + read_file on start_line..end_line across several files) stay verbatim in context!
+    auto calc_recent_protect_start = [&](const json& arr) -> size_t {
+        size_t idx = arr.size();
+        // If trailing message is a synthesis/continuation user prompt, step over it so the latest tool results stay protected too
+        if (idx > preserve_count && arr[idx - 1].value("role", "") == "user") {
+            idx--;
+        }
+        const size_t max_protect_chars = target_tokens * 2;
+        size_t protected_chars = 0;
+        int rounds_protected = 0;
+        while (idx > preserve_count && rounds_protected < 6) {
+            size_t candidate = idx;
+            size_t round_chars = 0;
+            while (candidate > preserve_count) {
+                std::string r = arr[candidate - 1].value("role", "");
+                if (r == "tool" || r == "function") {
+                    round_chars += get_message_content_string(arr[candidate - 1]).size();
+                    candidate--;
+                } else {
+                    break;
+                }
+            }
+            if (candidate == idx) break;
+            if (candidate > preserve_count && arr[candidate - 1].value("role", "") == "assistant") {
+                round_chars += get_message_content_string(arr[candidate - 1]).size();
+                candidate--;
+            }
+            if (rounds_protected > 0 && (protected_chars + round_chars) > max_protect_chars) {
+                break;
+            }
+            idx = candidate;
+            protected_chars += round_chars;
+            rounds_protected++;
+        }
+        return std::max(preserve_count, idx);
+    };
+
+    size_t recent_protect_start = calc_recent_protect_start(pruned);
+    std::vector<std::string> evicted_breadcrumbs;
+    std::vector<std::string> evicted_finding_notes;
+
+    auto is_protected_summary_msg = [&](const json& m) -> bool {
+        std::string r = m.value("role", "");
+        if (r != "assistant" && r != "user" && r != "system") return false;
+        std::string c = get_message_content_string(m);
+        return c.rfind("[Earlier inspected files/commands", 0) == 0 ||
+               c.rfind("[Session Fact Ledger", 0) == 0;
+    };
+
+    // Cap protected summary / Fact Ledger blocks to ~8,500 chars (~2,200 tokens) so they never starve recent read_file tool outputs!
+    const size_t max_ledger_chars = std::max<size_t>(3500, target_tokens);
+    for (size_t i = preserve_count; i < pruned.size(); ++i) {
+        if (!is_protected_summary_msg(pruned[i])) continue;
+        std::string c = get_message_content_string(pruned[i]);
+        if (c.size() > max_ledger_chars) {
+            size_t first_nl = c.find('\n');
+            if (first_nl != std::string::npos && first_nl + 100 < c.size()) {
+                std::string hdr = c.substr(0, first_nl + 1);
+                size_t tail_budget = max_ledger_chars - hdr.size() - 80;
+                size_t tail_pos = (c.size() > tail_budget) ? (c.size() - tail_budget) : (first_nl + 1);
+                size_t next_nl = c.find('\n', tail_pos);
+                if (next_nl != std::string::npos && next_nl + 1 < c.size()) {
+                    tail_pos = next_nl + 1;
+                }
+                pruned[i]["content"] = hdr + "• [... earlier ledger entries compacted ...]\n" + c.substr(tail_pos);
+            }
+        }
+    }
+
+    auto record_assistant_note_if_any = [&](const json& m) {
+        if (m.value("role", "") != "assistant" || is_protected_summary_msg(m)) return;
+        std::string c = get_message_content_string(m);
+        if (c.size() < 60 && m.contains("reasoning_note") && m["reasoning_note"].is_string()) {
+            c = m["reasoning_note"].get<std::string>();
+        }
+        if (c.size() < 40) return;
+        std::string single_line;
+        single_line.reserve(std::min<size_t>(c.size(), 300));
+        bool last_sp = false;
+        for (char ch : c) {
+            if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
+                if (!single_line.empty() && !last_sp) {
+                    single_line.push_back(' ');
+                    last_sp = true;
+                }
+            } else {
+                single_line.push_back(ch);
+                last_sp = false;
+            }
+            if (single_line.size() >= 280) break;
+        }
+        if (c.size() > 280) single_line += "...";
+        if (!single_line.empty() && std::find(evicted_finding_notes.begin(), evicted_finding_notes.end(), single_line) == evicted_finding_notes.end()) {
+            evicted_finding_notes.push_back(single_line);
+        }
+    };
+
+    auto record_tool_breadcrumbs = [&](const json& m) {
+        std::string r = m.value("role", "");
+        if (r == "assistant") {
+            record_assistant_note_if_any(m);
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                for (const auto& tc : m["tool_calls"]) {
+                    std::string fn = tc.value("function", json::object()).value("name", tc.value("name", ""));
+                    if (fn == "minnie_express" || fn == "set_expression" || fn == "avatar_expression" ||
+                        fn == "express_emotion" || fn == "minnie_emotion") {
+                        continue;
+                    }
+                    std::string arg_str;
+                    try {
+                        json raw_a = tc.contains("function") ? tc["function"].value("arguments", json()) : tc.value("arguments", json());
+                        json parsed = raw_a.is_string() ? json::parse(raw_a.get<std::string>()) : raw_a;
+                        if (parsed.is_object()) {
+                            if (parsed.contains("path") && parsed["path"].is_string()) arg_str = parsed["path"].get<std::string>();
+                            else if (parsed.contains("command") && parsed["command"].is_string()) arg_str = parsed["command"].get<std::string>().substr(0, 80);
+                            else if (parsed.contains("url") && parsed["url"].is_string()) arg_str = parsed["url"].get<std::string>();
+                            else if (parsed.contains("query") && parsed["query"].is_string()) arg_str = parsed["query"].get<std::string>();
+                        }
+                    } catch (...) {}
+                    std::string item = arg_str.empty() ? fn : (fn + "(" + arg_str + ")");
+                    if (!item.empty() && std::find(evicted_breadcrumbs.begin(), evicted_breadcrumbs.end(), item) == evicted_breadcrumbs.end()) {
+                        evicted_breadcrumbs.push_back(item);
+                    }
+                }
+            }
+        } else if (r == "tool" || r == "function") {
+            std::string c = get_message_content_string(m);
+            size_t fpos = c.find("File: ");
+            if (fpos != std::string::npos && fpos < 220) {
+                size_t nl = c.find('\n', fpos);
+                std::string fline = (nl != std::string::npos) ? c.substr(fpos, nl - fpos) : c.substr(fpos, 160);
+                if (!fline.empty() && fline.back() == '\r') fline.pop_back();
+                // Extract up to 5 declaration line numbers/signatures so evicted files retain an exact symbol map
+                if (nl != std::string::npos) {
+                    std::vector<std::string> sigs;
+                    size_t lstart = nl + 1;
+                    while (lstart < c.size() && sigs.size() < 5) {
+                        size_t lend = c.find('\n', lstart);
+                        std::string sl = (lend != std::string::npos) ? c.substr(lstart, lend - lstart) : c.substr(lstart);
+                        lstart = (lend != std::string::npos) ? (lend + 1) : c.size();
+                        size_t colon = sl.find(": ");
+                        if (colon != std::string::npos && colon <= 6) {
+                            std::string lno = sl.substr(0, colon);
+                            bool all_dig = !lno.empty();
+                            for (char d : lno) if (d < '0' || d > '9') { all_dig = false; break; }
+                            if (all_dig) {
+                                size_t b = colon + 2;
+                                while (b < sl.size() && (sl[b] == ' ' || sl[b] == '\t')) b++;
+                                std::string body = sl.substr(b);
+                                if ((body.rfind("public ", 0) == 0 || body.rfind("private ", 0) == 0 ||
+                                     body.rfind("protected ", 0) == 0 || body.rfind("static ", 0) == 0 ||
+                                     body.rfind("class ", 0) == 0 || body.rfind("def ", 0) == 0 ||
+                                     body.rfind("func ", 0) == 0 || body.rfind("async function ", 0) == 0 ||
+                                     body.rfind("function ", 0) == 0) &&
+                                    (body.find('(') != std::string::npos || body.find("class ") != std::string::npos))
+                                {
+                                    size_t cut = body.find('{');
+                                    if (cut != std::string::npos) body = body.substr(0, cut);
+                                    while (!body.empty() && (body.back() == ' ' || body.back() == '\r')) body.pop_back();
+                                    if (body.size() > 52) body = body.substr(0, 52) + "..";
+                                    sigs.push_back("L" + lno + ":" + body);
+                                }
+                            }
+                        }
+                    }
+                    if (!sigs.empty()) {
+                        fline += " [";
+                        for (size_t si = 0; si < sigs.size(); ++si) {
+                            if (si > 0) fline += "; ";
+                            fline += sigs[si];
+                        }
+                        fline += "]";
+                    }
+                }
+                if (!fline.empty() && std::find(evicted_breadcrumbs.begin(), evicted_breadcrumbs.end(), fline) == evicted_breadcrumbs.end()) {
+                    evicted_breadcrumbs.push_back(fline);
+                }
+            }
+        }
+    };
+
+    size_t last_injected_bc_sz = 0;
+    size_t last_injected_notes_sz = 0;
+    auto inject_breadcrumbs_if_any = [&]() {
+        if (evicted_breadcrumbs.size() == last_injected_bc_sz && evicted_finding_notes.size() == last_injected_notes_sz) return;
+        last_injected_bc_sz = evicted_breadcrumbs.size();
+        last_injected_notes_sz = evicted_finding_notes.size();
+
+        std::string bc = "[Earlier inspected files/commands in this session:\n";
+        size_t max_bc = 35;
+        size_t start_i = evicted_breadcrumbs.size() > max_bc ? (evicted_breadcrumbs.size() - max_bc) : 0;
+        for (size_t i = start_i; i < evicted_breadcrumbs.size(); ++i) {
+            bc += "- " + evicted_breadcrumbs[i] + "\n";
+        }
+        if (!evicted_finding_notes.empty()) {
+            bc += "\nAccumulated analysis notes from earlier rounds:\n";
+            size_t max_notes = 24;
+            size_t start_n = evicted_finding_notes.size() > max_notes ? (evicted_finding_notes.size() - max_notes) : 0;
+            for (size_t i = start_n; i < evicted_finding_notes.size(); ++i) {
+                bc += "* " + evicted_finding_notes[i] + "\n";
+            }
+        }
+        bc += "\n(Internal context summary only — answer the user's message naturally without repeating or echoing this block.)]";
+        size_t ins_pos = std::min(preserve_count, pruned.size());
+        if (ins_pos < pruned.size() && get_message_content_string(pruned[ins_pos]).rfind("[Session Fact Ledger", 0) == 0) {
+            ins_pos++;
+        }
+        if (ins_pos < pruned.size() && get_message_content_string(pruned[ins_pos]).rfind("[Earlier inspected files/commands", 0) == 0) {
+            pruned[ins_pos]["role"] = "user";
+            pruned[ins_pos]["content"] = bc;
+        } else {
+            pruned.insert(pruned.begin() + (ptrdiff_t)ins_pos, json{{"role", "user"}, {"content", bc}});
+        }
+    };
+
+    // Fast O(1) character-budget pre-eviction pass to avoid O(N^2) BPE re-tokenization on 50K-100K token histories
+    auto compute_total_chars = [&](const json& arr) -> size_t {
+        size_t sum = 0;
+        for (const auto& m : arr) {
+            sum += get_message_content_string(m).size() + 48;
+            if (m.contains("tool_calls")) sum += 120;
+        }
+        return sum;
+    };
+    const size_t fast_char_ceiling = target_tokens * 4;
+    size_t cur_chars = compute_total_chars(pruned);
+    if (cur_chars > fast_char_ceiling) {
+        while (cur_chars > fast_char_ceiling && recent_protect_start > preserve_count) {
+            size_t evict_idx = std::string::npos;
+            for (size_t i = preserve_count; i < recent_protect_start; i++) {
+                if (is_protected_summary_msg(pruned[i])) continue;
+                std::string r = pruned[i].value("role", "");
+                if (r == "tool" || r == "function" || (r == "assistant" && pruned[i].contains("tool_calls"))) {
+                    evict_idx = i;
+                    break;
+                }
+            }
+            if (evict_idx == std::string::npos) break;
+            record_tool_breadcrumbs(pruned[evict_idx]);
+            size_t removed_sz = get_message_content_string(pruned[evict_idx]).size() + 48;
+            if (pruned[evict_idx].contains("tool_calls")) removed_sz += 120;
+            cur_chars = (cur_chars > removed_sz) ? (cur_chars - removed_sz) : 0;
+            pruned.erase(evict_idx);
+            recent_protect_start = calc_recent_protect_start(pruned);
+        }
+        inject_breadcrumbs_if_any();
+        recent_protect_start = calc_recent_protect_start(pruned);
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        if (test_prompt.size() <= target_tokens) {
+            LOG_INFO("[Context] Fast pre-pruning complete: retained %zu messages, prompt length %zu / %d (target %zu)",
+                     pruned.size(), test_prompt.size(), max_allowed_tokens, target_tokens);
+            return pruned;
+        }
+    }
+
+    // Step 1a: Compact oversized OLDER tool/function messages first (preserve_count .. recent_protect_start - 1)
+    // without touching conversational user/assistant messages so prior turn summaries/reports stay intact!
+    while (test_prompt.size() > target_tokens) {
         size_t largest_idx = 0;
         size_t largest_len = 0;
-        for (size_t i = preserve_count; i < pruned.size(); i++) {
+        for (size_t i = preserve_count; i < recent_protect_start; i++) {
+            std::string r = pruned[i].value("role", "");
+            if (r != "tool" && r != "function") continue;
             std::string content = get_message_content_string(pruned[i]);
             if (content.size() > largest_len) {
                 largest_len = content.size();
                 largest_idx = i;
             }
         }
-        if (largest_len < 1000) break; // Don't truncate reasonably-sized messages in Step 1
+        if (largest_len < 400) break;
 
         std::string content = get_message_content_string(pruned[largest_idx]);
-        size_t keep_len = (content.size() * 2) / 3;
-        std::string notice = "\n[... Tool content truncated to fit context window ...]\n";
+        size_t keep_len = std::max((size_t)250, content.size() / 2);
+        std::string notice = "\n[... Prior tool output compacted ...]\n";
         if (keep_len > notice.size()) {
             pruned[largest_idx]["content"] = content.substr(0, keep_len - notice.size()) + notice;
         } else {
             pruned[largest_idx]["content"] = notice;
+        }
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+    }
+
+    if (test_prompt.size() <= target_tokens) {
+        LOG_INFO("[Context] Pruning complete via prior tool compaction: retained %zu messages, prompt length %zu / %d",
+                 pruned.size(), test_prompt.size(), max_allowed_tokens);
+        return pruned;
+    }
+
+    // Step 1b: Evict oldest intermediate tool/tool-call messages BEFORE evicting substantive user/assistant turns
+    while (test_prompt.size() > target_tokens && recent_protect_start > preserve_count) {
+        size_t evict_idx = std::string::npos;
+        for (size_t i = preserve_count; i < recent_protect_start; i++) {
+            if (is_protected_summary_msg(pruned[i])) continue;
+            std::string r = pruned[i].value("role", "");
+            if (r == "tool" || r == "function" || (r == "assistant" && pruned[i].contains("tool_calls"))) {
+                evict_idx = i;
+                break;
+            }
+        }
+        if (evict_idx == std::string::npos) break;
+        record_tool_breadcrumbs(pruned[evict_idx]);
+        pruned.erase(evict_idx);
+        recent_protect_start = calc_recent_protect_start(pruned);
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+    }
+    if (!evicted_breadcrumbs.empty() || !evicted_finding_notes.empty()) {
+        inject_breadcrumbs_if_any();
+        recent_protect_start = calc_recent_protect_start(pruned);
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+    }
+
+    if (test_prompt.size() <= target_tokens) {
+        LOG_INFO("[Context] Pruning complete via intermediate tool eviction: retained %zu messages, prompt length %zu / %d (target %zu)",
+                 pruned.size(), test_prompt.size(), max_allowed_tokens, target_tokens);
+        return pruned;
+    }
+
+    // Step 1c: Condense lengthy prior assistant messages while preserving opening/closing sections
+    while (test_prompt.size() > target_tokens) {
+        size_t largest_idx = 0;
+        size_t largest_len = 0;
+        for (size_t i = preserve_count; i < pruned.size(); i++) {
+            if (pruned[i].value("role", "") != "assistant" || is_protected_summary_msg(pruned[i])) continue;
+            std::string content = get_message_content_string(pruned[i]);
+            if (content.size() > largest_len) {
+                largest_len = content.size();
+                largest_idx = i;
+            }
+        }
+        if (largest_len < 1200) break;
+
+        std::string content = get_message_content_string(pruned[largest_idx]);
+        size_t keep_len = content.size() / 2;
+        std::string notice = "\n[... Condensed ...]\n";
+        if (keep_len > notice.size() + 200) {
+            size_t half = (keep_len - notice.size()) / 2;
+            pruned[largest_idx]["content"] = content.substr(0, half) + notice + content.substr(content.size() - half);
+        } else {
+            pruned[largest_idx]["content"] = content.substr(0, keep_len);
+        }
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+    }
+
+    if (test_prompt.size() <= target_tokens) {
+        LOG_INFO("[Context] Pruning complete via head/tail assistant condensation: retained %zu messages, prompt length %zu / %d (target %zu)",
+                 pruned.size(), test_prompt.size(), max_allowed_tokens, target_tokens);
+        return pruned;
+    }
+
+    // Step 1d: Evict oldest intermediate turns if still over budget (NEVER evict <security_audit_protocol> or the protected summary block; harvest assistant notes first!)
+    while (recent_protect_start > preserve_count && pruned.size() > preserve_count + 2) {
+        size_t evict_pos = std::string::npos;
+        for (size_t i = preserve_count; i < recent_protect_start; ++i) {
+            if (is_protected_summary_msg(pruned[i])) continue;
+            if (pruned[i].value("role", "") == "user" &&
+                get_message_content_string(pruned[i]).find("<security_audit_protocol>") != std::string::npos) {
+                continue;
+            }
+            evict_pos = i;
+            break;
+        }
+        if (evict_pos == std::string::npos) break;
+        record_tool_breadcrumbs(pruned[evict_pos]);
+        pruned.erase(evict_pos);
+        recent_protect_start = calc_recent_protect_start(pruned);
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        if (test_prompt.size() <= target_tokens) {
+            inject_breadcrumbs_if_any();
+            test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+            if (test_prompt.size() <= target_tokens) {
+                LOG_INFO("[Context] Pruning complete via old-turn eviction (notes preserved): retained %zu messages, prompt length %zu / %d (target %zu)",
+                         pruned.size(), test_prompt.size(), max_allowed_tokens, target_tokens);
+                return pruned;
+            }
+        }
+    }
+    if (!evicted_breadcrumbs.empty() || !evicted_finding_notes.empty()) {
+        inject_breadcrumbs_if_any();
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+    }
+    if (test_prompt.size() <= (size_t)max_allowed_tokens) {
+        LOG_INFO("[Context] Pruning complete via old-turn eviction (notes preserved): retained %zu messages, prompt length %zu / %d",
+                 pruned.size(), test_prompt.size(), max_allowed_tokens);
+        return pruned;
+    }
+
+    // Compute the exact start of the newest single tool round so we NEVER shred a brand-new read_file output while older recent rounds still exist!
+    auto calc_newest_single_round_start = [&](const json& arr) -> size_t {
+        size_t idx = arr.size();
+        if (idx > preserve_count && arr[idx - 1].value("role", "") == "user") idx--;
+        while (idx > preserve_count) {
+            std::string r = arr[idx - 1].value("role", "");
+            if (r == "tool" || r == "function") idx--;
+            else break;
+        }
+        if (idx > preserve_count && arr[idx - 1].value("role", "") == "assistant") idx--;
+        return std::max(preserve_count, idx);
+    };
+
+    // Step 1e-A: Evict older recent rounds (between preserve_count and newest_round_start) BEFORE ever truncating the brand-new tool output!
+    while (test_prompt.size() > (size_t)max_allowed_tokens) {
+        size_t newest_start = calc_newest_single_round_start(pruned);
+        size_t evict_pos = std::string::npos;
+        for (size_t i = preserve_count; i < newest_start; ++i) {
+            if (is_protected_summary_msg(pruned[i])) continue;
+            if (pruned[i].value("role", "") == "user" &&
+                get_message_content_string(pruned[i]).find("<security_audit_protocol>") != std::string::npos) {
+                continue;
+            }
+            evict_pos = i;
+            break;
+        }
+        if (evict_pos == std::string::npos) break;
+        record_tool_breadcrumbs(pruned[evict_pos]);
+        pruned.erase(evict_pos);
+        inject_breadcrumbs_if_any();
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        if (test_prompt.size() <= (size_t)max_allowed_tokens) {
+            LOG_INFO("[Context] Pruning complete by preserving newest round verbatim: retained %zu messages, prompt length %zu / %d",
+                     pruned.size(), test_prompt.size(), max_allowed_tokens);
+            return pruned;
+        }
+    }
+
+    // Step 1e-B: Only if the newest round's tool outputs ALONE exceed context budget, truncate on a clean line boundary and update (Showing lines X-Y) accurately!
+    while (test_prompt.size() > (size_t)max_allowed_tokens) {
+        size_t largest_idx = 0;
+        size_t largest_len = 0;
+        for (size_t i = preserve_count; i < pruned.size(); i++) {
+            if (is_protected_summary_msg(pruned[i])) continue;
+            std::string content = get_message_content_string(pruned[i]);
+            if (pruned[i].value("role", "") == "user" && content.find("<security_audit_protocol>") != std::string::npos) {
+                continue;
+            }
+            if (content.size() > largest_len) {
+                largest_len = content.size();
+                largest_idx = i;
+            }
+        }
+        if (largest_len < 1000) break;
+
+        std::string content = get_message_content_string(pruned[largest_idx]);
+        size_t keep_len = (content.size() * 2) / 3;
+        size_t nl_cut = content.rfind('\n', keep_len);
+        if (nl_cut != std::string::npos && nl_cut > 200) {
+            keep_len = nl_cut;
+        }
+        std::string kept = content.substr(0, keep_len);
+        int last_line_num = -1;
+        size_t prev_nl = kept.rfind('\n');
+        size_t lstart = (prev_nl != std::string::npos) ? (prev_nl + 1) : 0;
+        size_t colon = kept.find(": ", lstart);
+        if (colon != std::string::npos && colon - lstart <= 6) {
+            std::string num_s = kept.substr(lstart, colon - lstart);
+            bool digits = !num_s.empty();
+            for (char ch : num_s) if (ch < '0' || ch > '9') { digits = false; break; }
+            if (digits) {
+                try { last_line_num = std::stoi(num_s); } catch (...) {}
+            }
+        }
+        if (last_line_num > 0) {
+            size_t sh_pos = kept.find("(Showing lines ");
+            size_t of_pos = (sh_pos != std::string::npos && sh_pos < 260) ? kept.find(" of ", sh_pos) : std::string::npos;
+            size_t dash_pos = (sh_pos != std::string::npos && of_pos != std::string::npos) ? kept.find('-', sh_pos + 15) : std::string::npos;
+            if (dash_pos != std::string::npos && dash_pos < of_pos) {
+                kept = kept.substr(0, dash_pos + 1) + std::to_string(last_line_num) + kept.substr(of_pos);
+            }
+            pruned[largest_idx]["content"] = kept + "\n... [Content truncated to fit context window. Call read_file with start_line=" + std::to_string(last_line_num + 1) + " to view remaining lines]\n";
+        } else {
+            pruned[largest_idx]["content"] = kept + "\n[... Tool content truncated to fit context window ...]\n";
         }
         test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
     }
@@ -514,7 +976,7 @@ static json prune_messages_to_fit(
         return pruned;
     }
 
-    // Step 2: Prune oldest intermediate turns between preserve_count and recent turns
+    // Step 2: Prune any remaining intermediate turns between preserve_count and recent turns
     while (pruned.size() > preserve_count + 2) {
         pruned.erase(preserve_count);
         test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
@@ -727,9 +1189,25 @@ struct ToolTagStreamFilter {
             } else if (state == State::BUFFERING_TOOL) {
                 tool_buffer.push_back(c);
 
-                // Early detection of tool name inside JSON arguments
-                if (current_tool_name.empty() && tool_buffer.size() > 15) {
-                    size_t npos = tool_buffer.find("\"name\"");
+                // Early detection of tool name inside JSON or Qwen/Nemotron XML <function=NAME> arguments
+                if (current_tool_name.empty() && tool_buffer.size() > 12) {
+                    size_t fn_xml = tool_buffer.find("<function=");
+                    if (fn_xml != std::string::npos) {
+                        size_t fn_gt = tool_buffer.find('>', fn_xml + 10);
+                        if (fn_gt != std::string::npos) {
+                            current_tool_name = tool_buffer.substr(fn_xml + 10, fn_gt - (fn_xml + 10));
+                            while (!current_tool_name.empty() && (current_tool_name.front() == '"' || current_tool_name.front() == '\'' || current_tool_name.front() == ' ')) current_tool_name.erase(0, 1);
+                            while (!current_tool_name.empty() && (current_tool_name.back() == '"' || current_tool_name.back() == '\'' || current_tool_name.back() == ' ')) current_tool_name.pop_back();
+                            if (on_status && !current_tool_name.empty()) {
+                                if (current_tool_name == "create_3d_model" || current_tool_name == "model_3d") {
+                                    on_status("Generating 3D model geometry & Three.js code...");
+                                } else {
+                                    on_status("Generating tool call: " + current_tool_name + "...");
+                                }
+                            }
+                        }
+                    }
+                    size_t npos = current_tool_name.empty() ? tool_buffer.find("\"name\"") : std::string::npos;
                     if (npos != std::string::npos) {
                         size_t colon = tool_buffer.find(':', npos);
                         if (colon != std::string::npos) {
@@ -834,10 +1312,7 @@ private:
         static const std::vector<std::string> roots = {
             "tool_call",
             "tool_calls",
-            "tools",
-            "tool",
             "function_call",
-            "call",
             "\xef\xbd\x9ctool call begin\xef\xbd\x9c",
             "\xef\xbd\x9ctool call end\xef\xbd\x9c",
             "\xef\xbd\x9ctool sep\xef\xbd\x9c",
@@ -886,12 +1361,9 @@ private:
 
         if (lower.find("tool_call") != std::string::npos) return true;
         if (lower.find("tool_calls") != std::string::npos) return true;
-        if (lower.find("tools") != std::string::npos) return true;
         if (lower.find("tool call begin") != std::string::npos) return true;
         if (lower.find("dsml") != std::string::npos) return true;
         if (lower.find("function_call") != std::string::npos) return true;
-        if (lower.find("<call") != std::string::npos) return true;
-        if (lower.find("<tool>") != std::string::npos || lower.find("<tool ") != std::string::npos) return true;
 
         return false;
     }
@@ -899,7 +1371,6 @@ private:
     static bool is_container_tool_tag(const std::string& s) {
         std::string lower = to_lower_ascii(s);
         if (lower.find("tool_calls") != std::string::npos) return true;
-        if (lower.find("<tools>") != std::string::npos || lower.find("<tools ") != std::string::npos) return true;
         return false;
     }
 
@@ -983,6 +1454,39 @@ static bool is_conversational_greeting(const std::string& text) {
 }
 
 static std::string convert_write_tool_call_to_markdown(const moecher::tooling::ToolCall& tc) {
+    if (tc.name == "create_3d_model" || tc.name == "model_3d") {
+        std::string model_name;
+        std::string code;
+        try {
+            json args = json::parse(tc.arguments);
+            model_name = args.value("name", "");
+            code = args.value("code", "");
+        } catch (...) {
+            moecher::tooling::ToolCall parsed_tc;
+            if (moecher::tooling::try_parse_xml_function_call(tc.arguments, parsed_tc, 1)) {
+                try {
+                    json args = json::parse(parsed_tc.arguments);
+                    model_name = args.value("name", "");
+                    code = args.value("code", "");
+                } catch (...) {}
+            }
+            if (code.empty()) {
+                code = moecher::tooling::extract_lenient_json_field(tc.arguments, "code", 0, true);
+            }
+        }
+        if (code.empty()) return "";
+        std::string md;
+        if (!model_name.empty() && model_name != "create_3d_model" && model_name != "model_3d") {
+            md += "### 3D Model: " + model_name + "\n\n";
+        }
+        if (code.find("```") != std::string::npos) {
+            md += code + "\n";
+        } else {
+            md += "```javascript\n" + code + "\n```\n";
+        }
+        return md;
+    }
+
     std::string path;
     std::string content;
     try {
@@ -993,50 +1497,21 @@ static std::string convert_write_tool_call_to_markdown(const moecher::tooling::T
             content = args.value("replacement_content", "");
         }
     } catch (...) {
+        moecher::tooling::ToolCall parsed_xml;
+        if (moecher::tooling::try_parse_xml_function_call(tc.arguments, parsed_xml, 1)) {
+            try {
+                json args = json::parse(parsed_xml.arguments);
+                path = args.value("path", "");
+                content = args.value("content", "");
+                if (content.empty() && args.contains("replacement_content")) {
+                    content = args.value("replacement_content", "");
+                }
+            } catch (...) {}
+        }
         // Fallback robust string extraction for unclosed JSON
-        size_t ppos = tc.arguments.find("\"path\"");
-        if (ppos != std::string::npos) {
-            size_t c = tc.arguments.find(':', ppos);
-            if (c != std::string::npos) {
-                size_t q1 = tc.arguments.find('"', c);
-                if (q1 != std::string::npos) {
-                    size_t q2 = tc.arguments.find('"', q1 + 1);
-                    if (q2 != std::string::npos) path = tc.arguments.substr(q1 + 1, q2 - q1 - 1);
-                }
-            }
-        }
-        size_t cpos = tc.arguments.find("\"content\"");
-        if (cpos == std::string::npos) cpos = tc.arguments.find("\"replacement_content\"");
-        if (cpos != std::string::npos) {
-            size_t c = tc.arguments.find(':', cpos);
-            if (c != std::string::npos) {
-                size_t q1 = tc.arguments.find('"', c);
-                if (q1 != std::string::npos) {
-                    size_t q2 = tc.arguments.rfind('"');
-                    if (q2 != std::string::npos && q2 > q1) {
-                        content = tc.arguments.substr(q1 + 1, q2 - q1 - 1);
-                    } else {
-                        content = tc.arguments.substr(q1 + 1);
-                    }
-                    std::string unescaped;
-                    unescaped.reserve(content.size());
-                    for (size_t i = 0; i < content.size(); ++i) {
-                        if (content[i] == '\\' && i + 1 < content.size()) {
-                            char next = content[i + 1];
-                            if (next == 'n') { unescaped += '\n'; i++; }
-                            else if (next == 'r') { unescaped += '\r'; i++; }
-                            else if (next == 't') { unescaped += '\t'; i++; }
-                            else if (next == '"') { unescaped += '"'; i++; }
-                            else if (next == '\\') { unescaped += '\\'; i++; }
-                            else { unescaped += content[i]; }
-                        } else {
-                            unescaped += content[i];
-                        }
-                    }
-                    content = unescaped;
-                }
-            }
-        }
+        if (path.empty()) path = moecher::tooling::extract_lenient_json_field(tc.arguments, "path", 0, false);
+        if (content.empty()) content = moecher::tooling::extract_lenient_json_field(tc.arguments, "content", 0, true);
+        if (content.empty()) content = moecher::tooling::extract_lenient_json_field(tc.arguments, "replacement_content", 0, true);
     }
     if (content.empty()) return "";
 
@@ -1059,12 +1534,37 @@ static std::string convert_write_tool_call_to_markdown(const moecher::tooling::T
         else lang = ext;
     }
 
+    if (lang == "markdown") {
+        // Render markdown content directly so inner ```lang code blocks remain intact and verifiable
+        return content;
+    }
     std::string md;
     if (!path.empty()) {
         md += "### `" + path + "`\n\n";
     }
     md += "```" + lang + "\n" + content + "\n```\n";
     return md;
+}
+
+static std::string salvage_truncated_write_tool_call_to_markdown(const std::string& raw_round_content) {
+    size_t tpos = raw_round_content.find("<tool_call>");
+    std::string tail;
+    if (tpos != std::string::npos) {
+        tail = raw_round_content.substr(tpos + 11);
+    } else {
+        size_t fpos = raw_round_content.find("<function=");
+        if (fpos == std::string::npos) return "";
+        tail = raw_round_content.substr(fpos);
+    }
+    bool is_3d = (tail.find("create_3d_model") != std::string::npos || tail.find("model_3d") != std::string::npos);
+    bool is_write = (tail.find("write_file") != std::string::npos || tail.find("edit_file") != std::string::npos);
+    if (!is_3d && !is_write) {
+        return "";
+    }
+    moecher::tooling::ToolCall dummy_tc;
+    dummy_tc.name = is_3d ? "create_3d_model" : "write_file";
+    dummy_tc.arguments = tail;
+    return convert_write_tool_call_to_markdown(dummy_tc);
 }
 
 void run_server(MoecherEngine& engine, int port, int default_thinking_budget, int proxy_port, bool enable_forward_proxy, bool enable_system_proxy) {
@@ -1094,6 +1594,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
              model_anti_loop ? "enabled" : "disabled");
     httplib::Server svr;
     svr.set_tcp_nodelay(true);
+    svr.set_read_timeout(1800, 0);
+    svr.set_write_timeout(1800, 0);
+    svr.set_keep_alive_timeout(120);
     svr.set_payload_max_length(64 * 1024 * 1024); // 64 MB
     svr.set_socket_options([](socket_t sock) {
         int opt = 1;
@@ -1544,6 +2047,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
         std::string active_prov = llm_cfg.value("llm_provider", "local");
         std::string default_sys = engine.get_model_default_system_prompt();
 
+        const bool local_is_moe = !engine.cfg_.is_qwen() && (engine.cfg_.max_n_routed_experts() > 1);
         json model_entry = {
             {"id", model_id},
             {"name", display_name},
@@ -1552,6 +2056,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"object", "model"},
             {"owned_by", "moecher"},
             {"architecture", arch_desc},
+            {"is_moe", local_is_moe},
+            {"n_routed_experts", local_is_moe ? engine.cfg_.max_n_routed_experts() : 0},
             {"max_context_length", engine.cfg_.max_seq_len},
             {"has_vision", engine.supports_vision()},
             {"has_vision_delegate", engine.has_vision_delegate()},
@@ -1571,6 +2077,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"object", "model"},
             {"owned_by", "google"},
             {"architecture", "Hybrid Wrapper: Google Gemini Cloud API + Moecher Local Tools & ZDB"},
+            {"is_moe", false},
             {"max_context_length", 1048576},
             {"has_vision", true},
             {"has_vision_delegate", false},
@@ -1590,6 +2097,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"object", "model"},
             {"owned_by", "anthropic"},
             {"architecture", "Hybrid Wrapper: Anthropic Claude API + Moecher Local Tools & ZDB"},
+            {"is_moe", false},
             {"max_context_length", 200000},
             {"has_vision", true},
             {"has_vision_delegate", false},
@@ -1609,6 +2117,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"object", "model"},
             {"owned_by", "openai"},
             {"architecture", "Hybrid Wrapper: OpenAI Cloud API + Moecher Local Tools & ZDB"},
+            {"is_moe", false},
             {"max_context_length", 128000},
             {"has_vision", true},
             {"has_vision_delegate", false},
@@ -1675,10 +2184,12 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     // Expert Specialization & Profile endpoints
     svr.Get("/v1/experts/profile", [&engine](const httplib::Request&, httplib::Response& res) {
         json profile = engine.generate_expert_profile_json();
+        profile["is_moe"] = !engine.cfg_.is_qwen() && (engine.cfg_.max_n_routed_experts() > 1);
         res.set_content(profile.dump(), "application/json");
     });
     svr.Get("/v1/experts/stats", [&engine](const httplib::Request&, httplib::Response& res) {
         json profile = engine.generate_expert_profile_json();
+        profile["is_moe"] = !engine.cfg_.is_qwen() && (engine.cfg_.max_n_routed_experts() > 1);
         res.set_content(profile.dump(), "application/json");
     });
 
@@ -1941,6 +2452,46 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 }
             }
 
+            const bool disable_security_audit_auto = request.value("disable_security_audit_auto", false);
+            const bool explicit_empty_tools = (request.contains("tools") && request["tools"].is_array() && request["tools"].empty());
+            bool is_security_audit_turn = false;
+
+            if (!disable_security_audit_auto && g_enable_tools && messages.is_array() && !messages.empty()) {
+                auto is_synthetic_helper_msg = [](const std::string& s) -> bool {
+                    return s.rfind("Continue writing your response directly", 0) == 0 ||
+                           s.rfind("Please synthesize and provide your comprehensive findings", 0) == 0 ||
+                           s.rfind("[Citation & Snippet Verification Gate", 0) == 0 ||
+                           s.rfind("[Mandatory Pre-Report Verification", 0) == 0 ||
+                           s.rfind("[Context Window Limit Reached", 0) == 0 ||
+                           s.rfind("[Audit Continuation", 0) == 0 ||
+                           s.rfind("Please provide the answer directly", 0) == 0 ||
+                           s.rfind("Please provide the complete answer", 0) == 0;
+                };
+
+                // Deterministically inject <security_audit_protocol> on V1 security-audit user messages (skip V2 <audit_slice> prompts which carry their own slice protocol)
+                const bool compact_audit_proto = (engine.cfg_.max_seq_len <= 20480);
+                for (size_t mi = 0; mi < messages.size(); ++mi) {
+                    if (messages[mi].value("role", "") != "user") continue;
+                    std::string u_txt = get_message_content_string(messages[mi]);
+                    if (is_synthetic_helper_msg(u_txt)) continue;
+                    if (u_txt.find("<audit_slice") != std::string::npos || u_txt.rfind("[MANDATORY SLICE ", 0) == 0) continue;
+                    if (is_security_audit_intent(u_txt)) {
+                        if (u_txt.find("<security_audit_protocol>") == std::string::npos && messages[mi]["content"].is_string()) {
+                            messages[mi]["content"] = get_security_audit_protocol_prompt(compact_audit_proto) + "\n\nUser Request:\n" + u_txt;
+                        }
+                    }
+                }
+
+                // Check whether the latest real conversational user turn is a security/OPSEC audit
+                for (int mi = (int)messages.size() - 1; mi >= 0; --mi) {
+                    if (messages[mi].value("role", "") != "user") continue;
+                    std::string u_txt = get_message_content_string(messages[mi]);
+                    if (is_synthetic_helper_msg(u_txt)) continue;
+                    is_security_audit_turn = is_security_audit_intent(u_txt);
+                    break;
+                }
+            }
+
             bool enable_intent_gating = g_intent_gating;
             if (request.contains("mode") && request["mode"].is_string()) {
                 enable_intent_gating = (request["mode"].get<std::string>() == "chat");
@@ -1950,21 +2501,70 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 enable_intent_gating = request["intent_gating"].get<bool>();
             }
 
-            bool has_file_intent = false;
-            if (!enable_intent_gating) {
-                // Agentic mode: intent verification is bypassed; tools are unconditionally active
-                has_file_intent = true;
-                LOG_INFO("[Operational Mode: Agentic] Dynamic intent gating bypassed. write_file/edit_file tools active.");
-            } else if (g_enable_tools && tools.is_array() && !tools.empty()) {
-                std::string latest_user_prompt = "";
-                if (messages.is_array()) {
-                    for (int i = (int)messages.size() - 1; i >= 0; --i) {
-                        if (messages[i].value("role", "") == "user") {
-                            latest_user_prompt = get_message_content_string(messages[i]);
-                            break;
-                        }
+            if (is_security_audit_turn && g_enable_tools && !explicit_empty_tools) {
+                // Auto-promote security & OPSEC audits to full Agentic mode so tools are active and match the pinned System KV Snapshot
+                enable_intent_gating = false;
+                if (tools.empty()) {
+                    tools = !g_current_active_tools.empty() ? g_current_active_tools : resolve_canonical_tools("default");
+                }
+            }
+
+            auto extract_raw_user_request = [&](const json& msgs) -> std::string {
+                if (!msgs.is_array()) return "";
+                for (int i = (int)msgs.size() - 1; i >= 0; --i) {
+                    if (msgs[i].value("role", "") != "user") continue;
+                    std::string s = get_message_content_string(msgs[i]);
+                    if (s.rfind("Continue writing your response directly", 0) == 0 ||
+                        s.rfind("Please synthesize and provide your comprehensive findings", 0) == 0 ||
+                        s.rfind("[Citation & Snippet Verification Gate", 0) == 0 ||
+                        s.rfind("[Mandatory Pre-Report Verification", 0) == 0 ||
+                        s.rfind("[Context Window Limit Reached", 0) == 0 ||
+                        s.rfind("[Audit Continuation", 0) == 0 ||
+                        s.rfind("Please provide the answer directly", 0) == 0 ||
+                        s.rfind("Please provide the complete answer", 0) == 0) {
+                        continue;
+                    }
+                    const std::string marker = "\n\nUser Request:\n";
+                    size_t mpos = s.find(marker);
+                    if (mpos != std::string::npos) {
+                        s = s.substr(mpos + marker.size());
+                    }
+                    return s;
+                }
+                return "";
+            };
+
+            bool is_v2_audit_slice_turn = false;
+            if (messages.is_array()) {
+                for (const auto& m : messages) {
+                    if (m.value("role", "") != "user") continue;
+                    std::string ut = get_message_content_string(m);
+                    if (ut.find("<audit_slice") != std::string::npos || ut.rfind("[MANDATORY SLICE ", 0) == 0) {
+                        is_v2_audit_slice_turn = true;
+                        break;
                     }
                 }
+            }
+
+            bool has_file_intent = false;
+            if (!enable_intent_gating) {
+                if (is_v2_audit_slice_turn) {
+                    has_file_intent = false;
+                    LOG_INFO("[Operational Mode: Agentic] V2 Security Audit Slice active (read-only repo guard: explicit_file_write_intent=false).");
+                } else if (is_security_audit_turn) {
+                    // Keep tools schema identical to pinned System KV Snapshot (<0.1ms prefix hit),
+                    // while converting unrequested write_file/edit_file report dumps into chat Markdown!
+                    std::string raw_audit_user_req = extract_raw_user_request(messages);
+                    has_file_intent = user_prompt_requests_filesystem_write(raw_audit_user_req);
+                    LOG_INFO("[Operational Mode: Agentic] Security audit active (explicit_file_write_intent=%s).",
+                             has_file_intent ? "true" : "false");
+                } else {
+                    // Agentic mode: intent verification is bypassed; tools are unconditionally active
+                    has_file_intent = true;
+                    LOG_INFO("[Operational Mode: Agentic] Dynamic intent gating bypassed. write_file/edit_file tools active.");
+                }
+            } else if (g_enable_tools && tools.is_array() && !tools.empty()) {
+                std::string latest_user_prompt = extract_raw_user_request(messages);
                 has_file_intent = user_prompt_requests_filesystem_write(latest_user_prompt);
                 if (!has_file_intent) {
                     json filtered_tools = json::array();
@@ -2177,6 +2777,75 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 tools = json();
             }
 
+            // Multimodal Tool Intent Arbiter: when the active user turn directly attaches an image
+            // and does NOT mention URLs, web search, or workspace files, withhold fetch_url/web_search/fs tools
+            // (in both Chat and Agentic modes) so Vision models never stall on fetch_url("placeholder") or minnie_express("think") preambles.
+            if (!is_security_audit_turn && tools.is_array() && !tools.empty() && messages.is_array()) {
+                bool current_turn_has_image = false;
+                for (int mi = (int)messages.size() - 1; mi >= 0; --mi) {
+                    std::string mrole = messages[mi].value("role", "");
+                    if (mrole == "tool" || mrole == "function") continue;
+                    if (mrole == "assistant" && messages[mi].contains("tool_calls")) continue;
+                    if (mrole == "user") {
+                        std::string mtxt = get_message_content_string(messages[mi]);
+                        current_turn_has_image = message_has_image(messages[mi]) || (mtxt.find("<visual_perception>") != std::string::npos);
+                        break;
+                    }
+                    break;
+                }
+                if (current_turn_has_image) {
+                    std::string raw_up = extract_raw_user_request(messages);
+                    bool explicit_fs_write = user_prompt_requests_filesystem_write(raw_up);
+                    std::string lower_up = raw_up;
+                    for (char& ch : lower_up) ch = (char)std::tolower((unsigned char)ch);
+                    bool wants_url_or_web =
+                        (lower_up.find("http://") != std::string::npos || lower_up.find("https://") != std::string::npos ||
+                         lower_up.find("www.") != std::string::npos || lower_up.find("search") != std::string::npos ||
+                         lower_up.find("google") != std::string::npos || lower_up.find("youtube") != std::string::npos ||
+                         lower_up.find("online") != std::string::npos || lower_up.find("internet") != std::string::npos ||
+                         lower_up.find("cerca") != std::string::npos || lower_up.find("price") != std::string::npos ||
+                         lower_up.find("prezzo") != std::string::npos || lower_up.find("news") != std::string::npos);
+                    bool wants_local_fs =
+                        (explicit_fs_write || lower_up.find("read_file") != std::string::npos ||
+                         lower_up.find("workspace") != std::string::npos || lower_up.find("repository") != std::string::npos ||
+                         lower_up.find("codebase") != std::string::npos || lower_up.find("execute_command") != std::string::npos ||
+                         lower_up.find("terminal") != std::string::npos);
+                    bool wants_3d =
+                        (lower_up.find("3d") != std::string::npos || lower_up.find("three.js") != std::string::npos ||
+                         lower_up.find("threejs") != std::string::npos || lower_up.find("createmodel") != std::string::npos ||
+                         lower_up.find("mesh") != std::string::npos || lower_up.find("gltf") != std::string::npos ||
+                         lower_up.find("glb") != std::string::npos);
+                    if (wants_3d && !wants_url_or_web && !wants_local_fs) {
+                        // Image-to-3D turn (Chat or Agentic): keep ONLY create_3d_model so Round 1 never stops early on minnie_express("think") or fetch_url!
+                        json vision_3d_tools = json::array();
+                        for (const auto& t : tools) {
+                            std::string tname = t.contains("function") ? t["function"].value("name", "") : (t.is_string() ? t.get<std::string>() : t.value("name", ""));
+                            if (tname == "create_3d_model" || tname == "model_3d") {
+                                vision_3d_tools.push_back(t);
+                            }
+                        }
+                        if (vision_3d_tools.size() != tools.size()) {
+                            LOG_INFO("[Tool Intent Arbiter] Multimodal 3D reconstruction turn: focused tools (%zu -> %zu).",
+                                     tools.size(), vision_3d_tools.size());
+                            tools = vision_3d_tools;
+                        }
+                    } else if (enable_intent_gating && !wants_url_or_web && !wants_local_fs) {
+                        json vision_tools = json::array();
+                        for (const auto& t : tools) {
+                            std::string tname = t.contains("function") ? t["function"].value("name", "") : (t.is_string() ? t.get<std::string>() : t.value("name", ""));
+                            if (tname == "minnie_express") {
+                                vision_tools.push_back(t);
+                            }
+                        }
+                        if (vision_tools.size() != tools.size()) {
+                            LOG_INFO("[Tool Intent Arbiter] Multimodal image turn without URL/web/fs intent: pruned external tools (%zu -> %zu).",
+                                     tools.size(), vision_tools.size());
+                            tools = vision_tools;
+                        }
+                    }
+                }
+            }
+
             if (!enable_thinking || reasoning_effort == "none" || max_thinking_tokens <= 0) {
                 enable_thinking = false;
                 max_thinking_tokens = 0;
@@ -2226,6 +2895,65 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 bypass_prefix_cache = request["bypass_prefix_cache"].get<bool>();
             }
 
+            bool synthesis_only = request.value("synthesis_only", false);
+
+            if (synthesis_only) {
+                // On forced synthesis / continuation rounds (after multi-round tool reasoning is already complete),
+                // write the visible response directly without <think> or tool schemas so the model never emits tool calls!
+                enable_thinking = false;
+                reasoning_effort = "none";
+                max_thinking_tokens = 0;
+                tools = json::array();
+                if (!messages.empty() && messages[0].value("role", "") == "system") {
+                    std::string sys_txt = get_message_content_string(messages[0]);
+                    size_t tools_hdr = sys_txt.find("\n\n# Tools\n");
+                    if (tools_hdr == std::string::npos) tools_hdr = sys_txt.find("\n\n## Tools\n");
+                    if (tools_hdr != std::string::npos) {
+                        messages[0]["content"] = sys_txt.substr(0, tools_hdr);
+                    }
+                }
+            }
+
+            std::string req_id = "chatcmpl-moecher-" + std::to_string(++g_request_counter);
+
+            if (is_security_audit_turn && !disable_security_audit_auto) {
+                // Respect the model's native sampling defaults (temperature, repetition_penalty, anti_loop) without tampering!
+                const int auto_audit_rounds = (engine.cfg_.max_seq_len <= 8192) ? 45 : ((engine.cfg_.max_seq_len <= 20480) ? 100 : 140);
+                req_max_tool_rounds = std::max(req_max_tool_rounds, auto_audit_rounds);
+                // Keep thinking active across audit exploration rounds (disabled on synthesis_only so final Markdown never leaks <think> monologue)
+                if (!synthesis_only && !req_has_image) {
+                    enable_thinking = true;
+                    if (reasoning_effort == "none" || reasoning_effort.empty()) {
+                        reasoning_effort = "high";
+                    }
+                    if (max_thinking_tokens <= 0) {
+                        max_thinking_tokens = (default_thinking_budget > 0) ? default_thinking_budget : 4096;
+                    }
+                }
+                if (do_server_exec && !synthesis_only) {
+                    // Headless / CLI audit: run Pass-0 deterministic recon (<1s) and inject recon + record_finding/record_ruled_out tool doc
+                    std::string raw_u = extract_raw_user_request(messages);
+                    auto p0 = moecher::audit::run_pass0_recon("cli_" + req_id, raw_u, authorized_paths);
+                    if (p0.ok) {
+                        for (auto& m : messages) {
+                            if (m.value("role", "") == "user") {
+                                std::string uc = get_message_content_string(m);
+                                if (uc.find("# Pass-0 Deterministic Repository Recon") == std::string::npos) {
+                                    std::string ledger_doc =
+                                        "\n\n### Audit Ledger Tools (`<tool_call>`):\n"
+                                        "- `record_finding`: `{\"name\":\"record_finding\",\"arguments\":{\"file\":\"...\",\"start_line\":1,\"end_line\":10,\"severity\":\"Critical|High|Medium|Low|Info\",\"title\":\"...\",\"applicability\":\"...\",\"caller_trace\":\"...\",\"attack_mechanics\":\"...\",\"remediation\":\"...\"}}`\n"
+                                        "- `record_ruled_out`: `{\"name\":\"record_ruled_out\",\"arguments\":{\"area\":\"...\",\"file\":\"...\",\"reason\":\"...\"}}`\n\n";
+                                    m["content"] = p0.recon_markdown + ledger_doc + uc;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                LOG_INFO("[Security Audit Auto-Router] Active: mode=agentic, temp=%.2f (model default), anti_loop=%s, thinking=%s, max_tool_rounds=%d",
+                         temperature, engine.enable_anti_loop_ ? "enabled" : "disabled", enable_thinking ? "enabled" : "disabled", req_max_tool_rounds);
+            }
+
             LOG_INFO("Provider: %s (%s), Reasoning effort: %s, Thinking: %s, Thinking budget: %d, Tools: %zu, Anti-Loop: %s, Stop-Words: %zu, Server-Exec: %s (client_tool_exec: %s, headless: %s), Max-Tool-Rounds: %d, Timeout: %dms, Bypass-Cache: %s",
                      ext_provider.c_str(), ext_model_id.c_str(),
                      reasoning_effort.c_str(), enable_thinking ? "enabled" : "disabled", max_thinking_tokens,
@@ -2233,7 +2961,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                      (do_server_exec ? "enabled" : "disabled"), client_tool_exec ? "true" : "false", g_headless_browsing ? "true" : "false", req_max_tool_rounds, execution_timeout_ms,
                      bypass_prefix_cache ? "true" : "false");
 
-            std::string req_id = "chatcmpl-moecher-" + std::to_string(++g_request_counter);
             std::string model_id = is_external_provider ? ext_model_id : engine.get_model_id();
 
             // ── Zero Decode Bypass (ZDB) Handling in /v1/chat/completions ───────────
@@ -2382,7 +3109,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 // SSE streaming
                 res.set_chunked_content_provider(
                     "text/event-stream",
-                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, require_external_authorization, workspace_boundary_enforced, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent](size_t offset, httplib::DataSink &sink) {
+                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, require_external_authorization, workspace_boundary_enforced, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn](size_t offset, httplib::DataSink &sink) {
                         if (offset > 0) return false;
                         std::lock_guard<std::mutex> lock(g_engine_mutex);
 
@@ -2410,12 +3137,18 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
                         json current_messages = messages;
                         int max_tool_rounds = (do_server_exec && !tools.empty() && g_enable_tools) ? req_max_tool_rounds : 1;
+                        int server_audit_verify_retries = 0;
                         std::string final_finish_reason = "stop";
                         std::string last_completed_content;
                         std::vector<json> round_new_tool_msgs;
 
-                        // Reserve sufficient completion headroom so long conversations retain generation space
-                        int max_completion_cap = std::min(4096, (std::max)(1024, engine.cfg_.max_seq_len / 4));
+                        // Reserve completion headroom: on <=8K GPUs reserve 2048 during exploration; on 16K GPUs reserve 3584 during exploration (so even unpruned rounds have room for <think> + report/tool calls) and 6144 on synthesis_only!
+                        int default_comp_cap = (engine.cfg_.max_seq_len <= 8192 && !synthesis_only && !tools.empty())
+                                                   ? 2048
+                                                   : ((engine.cfg_.max_seq_len <= 20480 && !synthesis_only && !tools.empty())
+                                                       ? 3584
+                                                       : std::min(synthesis_only ? 6144 : 4096, (std::max)(2048, (engine.cfg_.max_seq_len * 3) / 8)));
+                        int max_completion_cap = default_comp_cap;
                         int completion_reserve = std::min(max_tokens, max_completion_cap);
                         if (completion_reserve < 256) completion_reserve = 256;
                         int max_allowed_prompt = engine.cfg_.max_seq_len - completion_reserve;
@@ -2551,7 +3284,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
                                 if (is_reasoning) {
                                     round_reasoning += text;
-                                    if (g_enable_tools && !tools.empty()) {
+                                    if (g_enable_tools && !tools.empty() && !synthesis_only) {
                                         return reasoning_filter.feed(text, [&](const std::string& safe_text) -> bool {
                                             return emit_buffered_reasoning(safe_text);
                                         });
@@ -2561,7 +3294,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     }
                                 } else {
                                     round_content += text;
-                                    if (g_enable_tools && !tools.empty()) {
+                                    if (g_enable_tools && !tools.empty() && !synthesis_only) {
                                         return content_filter.feed(text, [&](const std::string& safe_text) -> bool {
                                             return emit_buffered_content(safe_text);
                                         });
@@ -2625,8 +3358,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                 }
 
                                 int eff_max_tokens = std::min(max_tokens, (std::max)(1, (int)(engine.cfg_.max_seq_len - prompt.size() - 1)));
+                                engine.disallow_tool_calls_ = synthesis_only || !g_enable_tools || tools.empty();
                                 engine.generate(prompt, eff_max_tokens, temperature, token_stream_cb, repetition_penalty, req_thinking, req_thinking_tokens, top_p, min_p, top_k,
                                    d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words);
+                                engine.disallow_tool_calls_ = false;
 
                                 if (is_tool_handling) {
                                     engine.enable_spec_ = saved_enable_spec;
@@ -2643,7 +3378,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             final_finish_reason = engine.last_finish_reason_.empty() ? "stop" : engine.last_finish_reason_;
                             last_completed_content = round_content;
 
-                            if (g_enable_tools && !tools.empty()) {
+                            if (g_enable_tools && !tools.empty() && !synthesis_only) {
                                 reasoning_filter.flush_remaining([&](const std::string& safe_text) -> bool {
                                     return emit_buffered_reasoning(safe_text);
                                 });
@@ -2654,14 +3389,16 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             emit_buffered_reasoning("", true);
                             emit_buffered_content("", true);
 
-                            if (!g_enable_tools || tools.empty()) {
+                            if (!g_enable_tools || tools.empty() || synthesis_only) {
                                 break;
                             }
 
                             std::string clean_content;
                             std::vector<moecher::tooling::ToolCall> round_tool_calls;
                             moecher::tooling::extract_tool_calls(round_content, clean_content, round_tool_calls);
-                            if (round_tool_calls.empty() && req_thinking && !round_reasoning.empty()) {
+                            if (round_tool_calls.empty() && req_thinking && !round_reasoning.empty() &&
+                                (round_reasoning.find("<tool_call>") != std::string::npos ||
+                                 round_reasoning.find("DSML") != std::string::npos)) {
                                 std::string clean_reasoning;
                                 moecher::tooling::extract_tool_calls(round_reasoning, clean_reasoning, round_tool_calls);
                             }
@@ -2684,6 +3421,14 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             }
 
                             if (round_tool_calls.empty()) {
+                                if (round_content.find("<tool_call>") != std::string::npos || round_content.find("<function=") != std::string::npos) {
+                                    std::string salvaged_md = salvage_truncated_write_tool_call_to_markdown(round_content);
+                                    if (!salvaged_md.empty()) {
+                                        LOG_INFO("[Tool Intent Arbiter] Salvaged %zu bytes of Markdown from truncated/unparsed <tool_call>.", salvaged_md.size());
+                                        if (!clean_content.empty() && clean_content.back() != '\n') clean_content += "\n\n";
+                                        clean_content += salvaged_md;
+                                    }
+                                }
                                 last_completed_content = clean_content;
                                 std::string unstreamed_content = clean_content;
                                 if (!content_filter.streamed_clean_text.empty()) {
@@ -2708,6 +3453,34 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     };
                                     std::string sse_chunk = "data: " + delta_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                                     sink.write(sse_chunk.data(), sse_chunk.size());
+                                }
+                                if (do_server_exec && is_security_audit_turn && !synthesis_only && round > 0 &&
+                                    clean_content.size() > 150 && server_audit_verify_retries < 2)
+                                {
+                                    auto vres = moecher::tooling::verify_audit_citations(clean_content, authorized_paths);
+                                    if (!vres.ok && !vres.errors.empty()) {
+                                        server_audit_verify_retries++;
+                                        LOG_WARN("[Audit Verifier] Server streaming loop caught %zu citation/snippet error(s); running self-correction pass %d/2...",
+                                                 vres.errors.size(), server_audit_verify_retries);
+                                        std::string err_list;
+                                        for (const auto& e : vres.errors) err_list += "- " + e + "\n";
+                                        std::string corr_prompt =
+                                            "[Citation & Snippet Verification Gate Failed]\n"
+                                            "Deterministic repository verification found inaccurate file/line citations or non-verbatim code quotes in your draft report:\n" +
+                                            err_list +
+                                            "\nInstructions:\n"
+                                            "1. Call read_file on the flagged file(s) to verify exact total lines, line numbers, and verbatim source lines.\n"
+                                            "2. Drop any finding that is disproved by the real code, or fix its exact file#Lstart-Lend citation and verbatim code quote.\n"
+                                            "3. Output the corrected complete security report.";
+                                        current_messages.push_back({{"role", "assistant"}, {"content", clean_content}});
+                                        json corr_msg = {{"role", "user"}, {"content", corr_prompt}};
+                                        current_messages.push_back(corr_msg);
+                                        round_new_tool_msgs.push_back(corr_msg);
+                                        if (round + 8 > max_tool_rounds) max_tool_rounds = round + 8;
+                                        send_sse_delta(sink, req_id, model_id, created_time_str, "content",
+                                                       "\n\n---\n> 🔍 *Citation Verification Gate: self-correcting " + std::to_string(vres.errors.size()) + " line/snippet reference(s) against repository...*\n\n");
+                                        continue;
+                                    }
                                 }
                                 break;
                             }
@@ -2741,6 +3514,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
                             if (!do_server_exec) {
                                 final_finish_reason = "tool_calls";
+                                last_completed_content = clean_content;
                                 json tc_arr = json::array();
                                 for (size_t idx = 0; idx < round_tool_calls.size(); idx++) {
                                     const auto& tc = round_tool_calls[idx];
@@ -2751,6 +3525,11 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                         {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}
                                     });
                                 }
+                                json assistant_msg = {{"role", "assistant"}, {"content", clean_content}, {"tool_calls", tc_arr}};
+                                if (!round_reasoning.empty()) {
+                                    assistant_msg["reasoning_content"] = round_reasoning;
+                                }
+                                current_messages.push_back(assistant_msg);
                                 json tc_chunk = {
                                     {"id", req_id},
                                     {"object", "chat.completion.chunk"},
@@ -3023,7 +3802,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                         std::string sse_auth = "data: " + auth_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                                         sink.write(sse_auth.data(), sse_auth.size());
                                     } else {
-                                        exec_output = moecher::tooling::read_file(path, start_line, end_line);
+                                        exec_output = moecher::tooling::read_file(path, start_line, end_line, 65536, "*");
                                     }
 
                                     std::string completed_card =
@@ -3103,7 +3882,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                         std::string sse_auth = "data: " + auth_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                                         sink.write(sse_auth.data(), sse_auth.size());
                                     } else {
-                                        exec_output = moecher::tooling::write_file(path, content, overwrite);
+                                        exec_output = moecher::tooling::write_file(path, content, overwrite, "*");
                                     }
 
                                     std::string completed_card =
@@ -3183,7 +3962,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                         std::string sse_auth = "data: " + auth_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                                         sink.write(sse_auth.data(), sse_auth.size());
                                     } else {
-                                        exec_output = moecher::tooling::edit_file(path, target_content, replacement_content);
+                                        exec_output = moecher::tooling::edit_file(path, target_content, replacement_content, "*");
                                     }
 
                                     std::string completed_card =
@@ -3236,7 +4015,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     sink.write(sse_info.data(), sse_info.size());
 
                                     LOG_INFO("Streaming Tool Exec: execute_command('%s', timeout=%dms)", cmd.c_str(), execution_timeout_ms);
-                                    exec_output = moecher::tooling::execute_system_command(cmd, execution_timeout_ms);
+                                    exec_output = moecher::tooling::execute_system_command(cmd, execution_timeout_ms, 32768, true);
 
                                     std::string completed_card =
                                         "\n\n<div class=\"tool-activity-block completed\" id=\"tool-act-" + tc.id + "\">\n"
@@ -3258,6 +4037,30 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     };
                                     std::string sse_comp = "data: " + comp_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                                     sink.write(sse_comp.data(), sse_comp.size());
+                                } else if (tc.name == "minnie_express") {
+                                    std::string expr = "wink";
+                                    int dur = 6;
+                                    try {
+                                        json args = json::parse(tc.arguments);
+                                        expr = args.value("expression", args.value("emotion", "wink"));
+                                        dur = args.value("duration_sec", 6);
+                                    } catch (...) {}
+
+                                    json expr_chunk = {
+                                        {"id", req_id},
+                                        {"object", "chat.completion.chunk"},
+                                        {"created", std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())},
+                                        {"model", model_id},
+                                        {"choices", {{
+                                            {"index", 0},
+                                            {"delta", {{"minnie_expression", {{"expression", expr}, {"duration_sec", dur}}}}},
+                                            {"finish_reason", nullptr}
+                                        }}}
+                                    };
+                                    std::string sse_expr = "data: " + expr_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
+                                    sink.write(sse_expr.data(), sse_expr.size());
+
+                                    exec_output = "Minnie avatar is now expressing '" + expr + "' in the Web UI.";
                                 } else if (moecher::mcp::MCPManager::instance().has_tool(tc.name)) {
                                     std::string s_id, raw_tname;
                                     moecher::mcp::MCPManager::instance().has_tool(tc.name, &s_id, &raw_tname);
@@ -3307,6 +4110,14 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     };
                                     std::string sse_comp = "data: " + comp_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                                     sink.write(sse_comp.data(), sse_comp.size());
+                                } else if (tc.name == "record_finding") {
+                                    json parsed_args = json::object();
+                                    try { parsed_args = json::parse(tc.arguments); } catch (...) {}
+                                    exec_output = moecher::audit::record_finding_tool(parsed_args, "cli_" + req_id);
+                                } else if (tc.name == "record_ruled_out") {
+                                    json parsed_args = json::object();
+                                    try { parsed_args = json::parse(tc.arguments); } catch (...) {}
+                                    exec_output = moecher::audit::record_ruled_out_tool(parsed_args, "cli_" + req_id);
                                 } else {
                                     can_execute_all = false;
                                     break;
@@ -3428,9 +4239,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 std::vector<json> round_new_tool_msgs;
 
                 int max_tool_rounds = (do_server_exec && !tools.empty() && g_enable_tools) ? req_max_tool_rounds : 1;
+                int nonstream_audit_verify_retries = 0;
 
-                // Reserve sufficient completion headroom so long conversations retain generation space
-                int max_completion_cap = std::min(4096, (std::max)(1024, engine.cfg_.max_seq_len / 4));
+                // Reserve sufficient completion headroom so long conversations retain generation space (at least 3/8 of context window, e.g. 3072 on 8192)
+                int max_completion_cap = std::min(4096, (std::max)(2048, (engine.cfg_.max_seq_len * 3) / 8));
                 int completion_reserve = std::min(max_tokens, max_completion_cap);
                 if (completion_reserve < 256) completion_reserve = 256;
                 int max_allowed_prompt = engine.cfg_.max_seq_len - completion_reserve;
@@ -3559,8 +4371,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             }
 
                             int eff_max_tokens = std::min(max_tokens, (std::max)(1, (int)(engine.cfg_.max_seq_len - prompt.size() - 1)));
+                            engine.disallow_tool_calls_ = synthesis_only || !g_enable_tools || tools.empty();
                             response_text = engine.generate(prompt, eff_max_tokens, temperature, nullptr, repetition_penalty, req_thinking, req_thinking_tokens, top_p, min_p, top_k,
                                                             d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words);
+                            engine.disallow_tool_calls_ = false;
                             finish_reason = engine.last_finish_reason_;
 
                             if (is_tool_handling) {
@@ -3576,7 +4390,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         }
                     }
 
-                    if (!g_enable_tools || tools.empty()) {
+                    if (!g_enable_tools || tools.empty() || synthesis_only) {
                         final_response_text = response_text;
                         break;
                     }
@@ -3584,7 +4398,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     std::string clean_content;
                     std::vector<moecher::tooling::ToolCall> round_tool_calls;
                     moecher::tooling::extract_tool_calls(response_text, clean_content, round_tool_calls);
-                    if (round_tool_calls.empty() && req_thinking && !engine.last_reasoning_text_.empty()) {
+                    if (round_tool_calls.empty() && req_thinking && !engine.last_reasoning_text_.empty() &&
+                        (engine.last_reasoning_text_.find("<tool_call>") != std::string::npos ||
+                         engine.last_reasoning_text_.find("DSML") != std::string::npos)) {
                         std::string clean_reasoning;
                         moecher::tooling::extract_tool_calls(engine.last_reasoning_text_, clean_reasoning, round_tool_calls);
                     }
@@ -3607,6 +4423,39 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     }
 
                     if (round_tool_calls.empty()) {
+                        if (response_text.find("<tool_call>") != std::string::npos || response_text.find("<function=") != std::string::npos) {
+                            std::string salvaged_md = salvage_truncated_write_tool_call_to_markdown(response_text);
+                            if (!salvaged_md.empty()) {
+                                if (!clean_content.empty() && clean_content.back() != '\n') clean_content += "\n\n";
+                                clean_content += salvaged_md;
+                            }
+                        }
+                        if (do_server_exec && is_security_audit_turn && !synthesis_only && round > 0 &&
+                            clean_content.size() > 150 && nonstream_audit_verify_retries < 2)
+                        {
+                            auto vres = moecher::tooling::verify_audit_citations(clean_content, authorized_paths);
+                            if (!vres.ok && !vres.errors.empty()) {
+                                nonstream_audit_verify_retries++;
+                                LOG_WARN("[Audit Verifier] Non-streaming loop caught %zu citation/snippet error(s); running self-correction pass %d/2...",
+                                         vres.errors.size(), nonstream_audit_verify_retries);
+                                std::string err_list;
+                                for (const auto& e : vres.errors) err_list += "- " + e + "\n";
+                                std::string corr_prompt =
+                                    "[Citation & Snippet Verification Gate Failed]\n"
+                                    "Deterministic repository verification found inaccurate file/line citations or non-verbatim code quotes in your draft report:\n" +
+                                    err_list +
+                                    "\nInstructions:\n"
+                                    "1. Call read_file on the flagged file(s) to verify exact total lines, line numbers, and verbatim source lines.\n"
+                                    "2. Drop any finding that is disproved by the real code, or fix its exact file#Lstart-Lend citation and verbatim code quote.\n"
+                                    "3. Output the corrected complete security report.";
+                                current_messages.push_back({{"role", "assistant"}, {"content", clean_content}});
+                                json corr_msg = {{"role", "user"}, {"content", corr_prompt}};
+                                current_messages.push_back(corr_msg);
+                                round_new_tool_msgs.push_back(corr_msg);
+                                if (round + 8 > max_tool_rounds) max_tool_rounds = round + 8;
+                                continue;
+                            }
+                        }
                         final_response_text = clean_content;
                         emitted_tool_calls.clear();
                         break;
@@ -3617,6 +4466,19 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
                     if (!do_server_exec) {
                         finish_reason = "tool_calls";
+                        json tc_json_arr = json::array();
+                        for (const auto& tc : round_tool_calls) {
+                            tc_json_arr.push_back({
+                                {"id", tc.id},
+                                {"type", tc.type},
+                                {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}
+                            });
+                        }
+                        json assistant_msg = {{"role", "assistant"}, {"content", clean_content}, {"tool_calls", tc_json_arr}};
+                        if (!engine.last_reasoning_text_.empty()) {
+                            assistant_msg["reasoning_content"] = engine.last_reasoning_text_;
+                        }
+                        current_messages.push_back(assistant_msg);
                         break;
                     }
 
@@ -3696,7 +4558,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             if (!is_path_authorized(path)) {
                                 exec_output = "[Authorization Required: The path '" + path + "' is outside the current workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization for path: " + path + "]";
                             } else {
-                                exec_output = moecher::tooling::read_file(path, start_line, end_line);
+                                exec_output = moecher::tooling::read_file(path, start_line, end_line, 65536, "*");
                             }
                         } else if (tc.name == "write_file") {
                             std::string path;
@@ -3712,7 +4574,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             if (!is_path_authorized(path)) {
                                 exec_output = "[Authorization Required: The path '" + path + "' is outside the current workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization for path: " + path + "]";
                             } else {
-                                exec_output = moecher::tooling::write_file(path, content, overwrite);
+                                exec_output = moecher::tooling::write_file(path, content, overwrite, "*");
                             }
                         } else if (tc.name == "edit_file") {
                             std::string path;
@@ -3728,7 +4590,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             if (!is_path_authorized(path)) {
                                 exec_output = "[Authorization Required: The path '" + path + "' is outside the current workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization for path: " + path + "]";
                             } else {
-                                exec_output = moecher::tooling::edit_file(path, target_content, replacement_content);
+                                exec_output = moecher::tooling::edit_file(path, target_content, replacement_content, "*");
                             }
                         } else if (tc.name == "execute_command") {
                             std::string cmd;
@@ -3737,7 +4599,14 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                 cmd = args.value("command", "");
                             } catch (...) { cmd = tc.arguments; }
                             LOG_INFO("Executing built-in tool execute_command: %s (timeout=%dms)", cmd.c_str(), execution_timeout_ms);
-                            exec_output = moecher::tooling::execute_system_command(cmd, execution_timeout_ms);
+                            exec_output = moecher::tooling::execute_system_command(cmd, execution_timeout_ms, 32768, true);
+                        } else if (tc.name == "minnie_express") {
+                            std::string expr = "wink";
+                            try {
+                                json args = json::parse(tc.arguments);
+                                expr = args.value("expression", args.value("emotion", "wink"));
+                            } catch (...) {}
+                            exec_output = "Minnie avatar is now expressing '" + expr + "' in the Web UI.";
                         } else if (moecher::mcp::MCPManager::instance().has_tool(tc.name)) {
                             std::string s_id, raw_tname;
                             moecher::mcp::MCPManager::instance().has_tool(tc.name, &s_id, &raw_tname);
@@ -3745,6 +4614,14 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             try { parsed_args = json::parse(tc.arguments); } catch (...) {}
                             LOG_INFO("Executing MCP tool: [%s:%s]", s_id.c_str(), raw_tname.c_str());
                             exec_output = moecher::mcp::MCPManager::instance().call_tool(tc.name, parsed_args, execution_timeout_ms);
+                        } else if (tc.name == "record_finding") {
+                            json parsed_args = json::object();
+                            try { parsed_args = json::parse(tc.arguments); } catch (...) {}
+                            exec_output = moecher::audit::record_finding_tool(parsed_args, "cli_" + req_id);
+                        } else if (tc.name == "record_ruled_out") {
+                            json parsed_args = json::object();
+                            try { parsed_args = json::parse(tc.arguments); } catch (...) {}
+                            exec_output = moecher::audit::record_ruled_out_tool(parsed_args, "cli_" + req_id);
                         } else {
                             can_execute_all = false;
                             break;

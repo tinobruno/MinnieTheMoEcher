@@ -1,4 +1,5 @@
 #include "agentic.hpp"
+#include "audit_v2.hpp"
 #include "logging.hpp"
 #include "tool_exec.hpp"
 #include "mcp_client.hpp"
@@ -14,6 +15,8 @@
 #include <vector>
 #include <unordered_map>
 #include <cctype>
+#include <filesystem>
+#include <mutex>
 
 #if defined(_WIN32) || defined(_WIN64)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -893,19 +896,43 @@ json resolve_canonical_tools(const json& tools_input) {
                     {"type", "object"},
                     {"properties", {
                         {"name", {{"type", "string"}, {"description", "Name of the 3D object or model"}}},
-                        {"code", {{"type", "string"}, {"description", "Three.js JavaScript representation code defining function createModel(scene, THREE) { ... }"}}}
+                        {"code", {{"type", "string"}, {"description", "Three.js JavaScript representation code defining function createModel(scene, THREE, inputImage, helpers) { ... }"}}}
                     }},
                     {"required", json::array({"name", "code"})}
                 }}
             }}
-        }}
+        }},
+        {"minnie_express", {
+            {"type", "function"},
+            {"function", {
+                {"name", "minnie_express"},
+                {"description", "Animate Minnie's live avatar in the upper-left Web UI with an expression or gesture to visually react to the conversation."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"expression", {
+                            {"type", "string"},
+                            {"enum", {"normal", "wink", "nono", "italian", "laugh", "cry", "shock", "love", "think", "fierce", "sleep", "blink"}},
+                            {"description", "Expression to display: 'wink' (playful head-nod & wink), 'nono' (sassy head-shake + wagging finger), 'italian' (skeptical pinched-fingers 🤌 gesture), 'laugh', 'cry', 'shock', 'love' (heart eyes), 'think', 'fierce', 'sleep', 'blink', or 'normal'."}
+                        }},
+                        {"duration_sec", {
+                            {"type", "integer"},
+                            {"description", "Seconds to hold the expression before returning to normal idle (default 6)."}
+                        }}
+                    }},
+                    {"required", json::array({"expression"})}
+                }}
+            }}
+        }},
+        {"record_finding", moecher::audit::get_Canonical_record_finding_schema()},
+        {"record_ruled_out", moecher::audit::get_Canonical_record_ruled_out_schema()}
     };
 
     if (tools_input.is_string()) {
         std::string s = tools_input.get<std::string>();
         if (s == "default" || s == "all") {
             json arr = json::array();
-            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "read_file", "write_file", "edit_file", "execute_command"};
+            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "minnie_express", "read_file", "write_file", "edit_file", "execute_command"};
             for (const auto& name : default_order) {
                 if (name == "execute_command" && (!g_server_exec
 #ifndef ENABLE_UNSAFE_HOST_EXEC
@@ -1012,10 +1039,30 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen)
             "- When asked to create, write, or generate code, models, HTML, or scripts, output the full code directly in your response inside markdown code blocks (e.g. ```html, ```javascript, ```python).\n\n";
     }
 
-    if (has_yt) {
-        prompt +=
-            "## Tool Usage Instructions:\n"
-            "- When the user asks to play music, a song, or a video, invoke `youtube_search` directly. The video will automatically load and play in the user's preview panel with autoplay.\n";
+    bool has_fs_or_exec = false;
+    for (const auto& item : resolved_tools) {
+        std::string n = item.value("function", json::object()).value("name", "");
+        if (n == "read_file" || n == "write_file" || n == "edit_file" || n == "execute_command") {
+            has_fs_or_exec = true;
+            break;
+        }
+    }
+
+    if (has_yt || has_fs_or_exec) {
+        prompt += "## Tool Usage Instructions:\n";
+        if (has_fs_or_exec) {
+            std::string ws_posix = moecher::tooling::get_workspace_directory();
+            for (char& c : ws_posix) {
+                if (c == '\\') c = '/';
+            }
+            prompt +=
+                "- Active Workspace Directory: `" + ws_posix + "` (current working directory `.`).\n"
+                "- All local file tools (`read_file`, `write_file`, `edit_file`) and shell commands (`execute_command`) execute directly inside this workspace directory. Always use relative paths inside `.` (for example, `git clone <url> repo_dir` and `read_file` with `repo_dir/src/...`) rather than `/tmp`.\n";
+        }
+        if (has_yt) {
+            prompt +=
+                "- When the user asks to play music, a song, or a video, invoke `youtube_search` directly. The video will automatically load and play in the user's preview panel with autoplay.\n";
+        }
     }
 
     bool has_3d = false;
@@ -1027,20 +1074,30 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen)
     if (has_3d) {
         prompt +=
             "## High-Fidelity Analytic 3D Modeling Instructions:\n"
-            "- When asked to create, model, or reconstruct in 3D (or reconstruct an object from an image), always output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }` inside a ```javascript code block (never output a full HTML file), adding all meshes to `scene`.\n"
-            "- 1. SEMANTIC PART DECOMPOSITION: Never model an object as a single monolithic mesh. Deconstruct the object into its distinct structural and anatomical parts (e.g. for an apple: body, stem, leaf; for a teapot: vessel body, lid, knob, handle, spout; for vehicles/furniture: body, wheels, windows, panels). Model EVERY part as a separate named `THREE.Mesh` with its own geometry and material (or use `helpers.createPart(name, geometry, material, scene)`).\n"
-            "- 2. PART-SPECIFIC TEXTURES & COLORS (DO NOT NAIVELY APPLY THE ENTIRE PHOTO!):\n"
-            "  * NEVER blindly apply the entire input photo onto the whole model or primary mesh (which stretches background, shadows, and unrelated features across surfaces).\n"
-            "  * For parts requiring surface textures (skin, patterns, labels, dials, leaves): use `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax, options)` to crop clean sub-regions of the photo matching that part (normalized coordinates 0..1).\n"
-            "  * For uniform, solid, or metallic parts (stems, chrome handles, rims, bases): use `helpers.sampleColor(inputImage, u, v)` to sample realistic colors and set physically accurate PBR properties (`roughness`, `metalness`, `clearcoat`).\n"
+            "- When asked to create, model, or reconstruct in 3D (or reconstruct an object from an image), output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }` inside a ```javascript code block (or via `create_3d_model`), adding all meshes to `scene` (never output a full HTML file). Any user-attached image is already directly visible in your vision input and passed as `inputImage` at runtime — NEVER call `fetch_url` on placeholder URLs.\n"
+            "- 1. SEMANTIC PART DECOMPOSITION: Never model an object as a single monolithic mesh. Deconstruct the object into its distinct structural and anatomical parts (e.g. for an apple/banana: body, stem, tip/leaf; for a teapot: vessel body, lid, knob, handle, spout; for vehicles/furniture: body, wheels, windows, panels). Model EVERY part as a separate named `THREE.Mesh` — EITHER call `const mesh = helpers.createPart(name, geometry, material, scene)` (which creates and adds the Mesh) OR construct `new THREE.Mesh(geometry, material)` + `scene.add(mesh)`, NEVER both on the same part! Note that all geometry helpers (`createCappedSweep`, `createCappedTube`, `createWatertightLathe`, `createHollowVessel`) return a `THREE.BufferGeometry` directly (`const geo = helpers.createCappedSweep(...)`). Do NOT add flat backdrop/wall planes behind reconstructed objects unless explicitly requested.\n"
+            "- 2. PART-SPECIFIC TEXTURES & ROBUST COLOR SAMPLING:\n"
+            "  * NEVER blindly stretch the entire input photo across a whole mesh.\n"
+            "  * For surface-textured parts: use `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax, options)` to crop clean sub-regions of the photo matching that part (normalized 0..1).\n"
+            "  * For larger solid regions: use `helpers.sampleRegionColor(inputImage, uMin, vMin, uMax, vMax)` or `helpers.sampleColor(inputImage, u, v)`. NEVER sample `(0.5, 0.5)` for a surface/board (that hits the foreground object — use `helpers.sampleBackgroundColor(inputImage)` or image corners `(0.04, 0.04)`). For tiny/thin parts (<5% of image width like stems, tips, trims, wires) where a guessed `(u, v)` risks hitting background pixels, assign realistic physical PBR hex colors directly.\n"
             "- 3. ACCURATE UV MAPPING:\n"
-            "  * For flat, curved, or extruded parts (leaves, labels, panels, wings): apply planar UVs using `helpers.applyPlanarUV(geometry, 'z')` so cropped sub-textures map cleanly without distortion.\n"
-            "  * For cylindrical or revolved parts: use cylindrical UVs (`helpers.applyCylindricalUV(geometry)` or standard Lathe UVs) with `wrapS: THREE.RepeatWrapping`.\n"
-            "  * For complex multi-sided parts: use `helpers.applyBoxUV(geometry)`.\n"
-            "- 4. WATERTIGHT GEOMETRY & SEAMLESS INTEGRATION:\n"
-            "  * Revolved profiles must start and end at x=0 (use `helpers.createWatertightLathe` or `helpers.createHollowVessel` for vessels with solid wall thickness).\n"
-            "  * Tubes, pipes, stems, and handles must have sealed end caps (use `helpers.createCappedTube`).\n"
-            "  * Attachments (stems, leaves, handles, spouts) must penetrate 5-10% deep into parent meshes to prevent floating seams or gaps.\n";
+            "  * Flat/curved/extruded parts: `helpers.applyPlanarUV(geometry, 'z')`.\n"
+            "  * Cylindrical/revolved/swept parts: `helpers.applyCylindricalUV(geometry)` or built-in Lathe/Sweep UVs with `wrapS: THREE.RepeatWrapping`.\n"
+            "  * Multi-sided parts: `helpers.applyBoxUV(geometry)`.\n"
+            "- 4. WATERTIGHT GEOMETRY, ORGANIC TAPERING & ZERO DOUBLE-TRANSLATION:\n"
+            "  * Revolved profiles must start and end at x=0 (`helpers.createWatertightLathe` or `helpers.createHollowVessel`).\n"
+            "  * Curved/tapered organic shapes (fruits, bananas, horns, limbs, handles): use `helpers.createCappedSweep(pts, { radialSegments: 48 })` where `pts = [{ x, y, z, r }, ...]` tapers smoothly down near ends (e.g. `r -> 0.025` at tip and neck rather than thick flat-sliced cylinder ends), or `helpers.createCappedTube`.\n"
+            "  * CRITICAL POSITIONING RULE (NO FLOATING / DOUBLE-OFFSET PARTS): Geometries built from world-space curve points (`TubeGeometry`, `ExtrudeGeometry`, `helpers.createCappedTube(points, ...)`, `helpers.createCappedSweep(points, ...)`) ALREADY bake those coordinates into their vertices — keep `mesh.position.set(0, 0, 0)` on them (NEVER also set `mesh.position` to the curve endpoint, which doubles the offset and launches parts into mid-air!). Origin-centered primitives (`SphereGeometry`, `CylinderGeometry`, `CapsuleGeometry`, `BoxGeometry`) MUST be positioned at the exact spine endpoint `pts[0]` / `pts[pts.length - 1]`, embedded 5-10% into the parent mesh.\n";
+    }
+
+    bool has_minnie_express = false;
+    for (const auto& item : resolved_tools) {
+        std::string n = item.value("function", json::object()).value("name", "");
+        if (n == "minnie_express") { has_minnie_express = true; break; }
+    }
+    if (has_minnie_express) {
+        prompt +=
+            "- Inline Minnie Expressions: When an expressive visual reaction genuinely fits the moment, embed a single inline tag `[[minnie:<expr>]]` (`wink`, `nono`, `italian`, `laugh`, `cry`, `shock`, `love`, `think`, `fierce`, `sleep`) seamlessly inside your answer text (at the start or right beside the relevant phrase — prefer this inline tag over a separate `minnie_express` tool call). Examples: `[[minnie:nono]] Absolutely not!`, `[[minnie:italian]] Pineapple on carbonara?!`, `All done in one shot [[minnie:wink]]`.\n";
     }
 
     return prompt;
@@ -1076,16 +1133,23 @@ bool user_prompt_requests_filesystem_write(const std::string& prompt) {
         lower.push_back((char)std::tolower((unsigned char)c));
     }
 
-    // 1. Direct workspace or disk filesystem keywords
+    // 1. Direct disk filesystem write targets (note: bare "workspace" is excluded because "checked out in the workspace" is a read-only reference)
     static const std::vector<std::string> fs_targets = {
-        "workspace",
+        "save in workspace",
+        "save to workspace",
+        "save into workspace",
+        "write to workspace",
+        "write in workspace",
+        "write into workspace",
+        "create in workspace",
         "to disk",
         "on disk",
         "in disk",
         "local disk",
         "file system",
         "filesystem",
-        "nel workspace",
+        "salva nel workspace",
+        "scrivi nel workspace",
         "su disco",
         "sul disco"
     };
@@ -1246,6 +1310,196 @@ bool user_prompt_requests_filesystem_write(const std::string& prompt) {
     return false;
 }
 
+bool is_security_audit_intent(const std::string& prompt) {
+    if (prompt.empty()) return false;
+    if (prompt.find("<security_audit_protocol>") != std::string::npos) return true;
+
+    std::string lower;
+    lower.reserve(prompt.size());
+    for (char c : prompt) {
+        lower.push_back((char)std::tolower((unsigned char)c));
+    }
+
+    static const std::vector<std::string> direct_audit_phrases = {
+        "security assessment",
+        "security audit",
+        "security review",
+        "security scan",
+        "security analysis",
+        "security evaluation",
+        "vulnerability assessment",
+        "vulnerability audit",
+        "vulnerability scan",
+        "vulnerability analysis",
+        "find vulnerabilities",
+        "find security",
+        "check for vulnerabilities",
+        "look for vulnerabilities",
+        "search for vulnerabilities",
+        "hunt for vulnerabilities",
+        "code audit",
+        "source code audit",
+        "repo audit",
+        "repository audit",
+        "audit this project",
+        "audit the project",
+        "audit this repo",
+        "audit the repo",
+        "audit this codebase",
+        "audit the codebase",
+        "penetration test",
+        "pentest",
+        "leaked sensitive",
+        "sensitive info",
+        "sensitive data",
+        "leaked secret",
+        "leaked credential",
+        "leaked key",
+        "leaked token",
+        "secret scan",
+        "check for secrets",
+        "check for leaks",
+        "check for leaked",
+        "exposed secrets",
+        "exposed credentials",
+        "opsec",
+        "analisi di sicurezza",
+        "audit di sicurezza",
+        "valutazione di sicurezza",
+        "revisione di sicurezza",
+        "trova vulnerabilit",
+        "cerca vulnerabilit",
+        "controlla vulnerabilit",
+        "informazioni sensibili",
+        "dati sensibili",
+        "segreti esposti",
+        "credenziali esposte"
+    };
+
+    for (const auto& phrase : direct_audit_phrases) {
+        if (lower.find(phrase) != std::string::npos) {
+            return true;
+        }
+    }
+
+    // Contextual combination: security/bug-hunting term + codebase/project/repository target
+    const bool has_sec_term =
+        lower.find("vulnerabilit") != std::string::npos ||
+        lower.find("hardcoded secret") != std::string::npos ||
+        lower.find("hardcoded password") != std::string::npos ||
+        lower.find("hardcoded key") != std::string::npos ||
+        lower.find("security bug") != std::string::npos ||
+        lower.find("security issue") != std::string::npos ||
+        lower.find("security flaw") != std::string::npos;
+
+    const bool has_repo_target =
+        lower.find("project") != std::string::npos ||
+        lower.find("repo") != std::string::npos ||
+        lower.find("codebase") != std::string::npos ||
+        lower.find("workspace") != std::string::npos ||
+        lower.find("github.com") != std::string::npos ||
+        lower.find("gitlab.com") != std::string::npos ||
+        lower.find("bitbucket.org") != std::string::npos ||
+        lower.find("progetto") != std::string::npos ||
+        lower.find("codice") != std::string::npos;
+
+    const bool is_pure_definition_q =
+        lower.rfind("what is ", 0) == 0 ||
+        lower.rfind("what are ", 0) == 0 ||
+        lower.rfind("explain ", 0) == 0 ||
+        lower.rfind("cos'è ", 0) == 0 ||
+        lower.rfind("cosa sono ", 0) == 0;
+
+    if (has_sec_term && has_repo_target && !is_pure_definition_q) {
+        return true;
+    }
+
+    return false;
+}
+
+const std::string& get_security_audit_protocol_prompt(bool compact) {
+    static const std::string kCompactSecurityAuditProtocol = R"AUDIT(<security_audit_protocol>
+Execute a deep, zero-false-positive codebase security & OPSEC audit before writing your report:
+1. **Tool Discipline & `<round_digest>` Memory:** ALWAYS read files via `read_file` (batch 2–4 files per round; use `start_line`/`end_line` if truncated). NEVER use `cat`, `sed`, `awk`, `head`, or `tail` via `execute_command` to read files, and NEVER repeat an identical command/read. Work strictly in `.` (never `/tmp`). On every round after Round 1, right before `<tool_call>`, emit a compact `<round_digest>` (1–3 short bullets, <80 tokens) summarizing verified `File.ext#Lstart-Lend` facts from the previous tool output (e.g. whether a helper verifies JWT signatures vs. only extracts raw Bearer, 0-caller dead code, confirmed flaws, or ruled-out paths) so facts persist cleanly across context compaction.
+2. **Phase 1 (Scope & Boundaries):** List source/config/deploy files, skim `SECURITY.md` in <=2 rounds to record trust boundaries & documented security promises, then move IMMEDIATELY to production code (`src/main/**` or equivalent).
+3. **Phase 2 (Entrypoints & Helper Bodies):** Read EVERY gateway/controller/filter/handler AND trace security calls into helper/provider implementations:
+   - Auth/OIDC/JWT: never assume `process*`/`extract*`/`parse*` verifies signatures or `exp`/`iss`/`aud`—read the helper body! Compare sibling gateways (REST, WS, SSE, gRPC, MCP, WebDAV, BFF) for bypassed auth gates.
+   - Policy/OPA/OpenAPI: check whether raw unverified Base64 JWT payloads reach OPA, compare documented `input` schema vs actual Map/JSON built in code, and check `secured: false` + policy interactions.
+   - Path/Proxy/TLS/SSRF/Helm: compare gate path (`getRequestPath()`) vs forwarded URI (`getRequestURI()`), `;` matrix params, `replaceFirst`, TLS hostname/SAN verification, dynamic SSL/client reload races, and Helm vs `config.yaml` defaults.
+4. **Phase 3 (Git/OPSEC):** If checking leaks/OPSEC, inspect `git log -p --all` (excluding `demo*`) for scrubbed infra IDs (`vpce-*`, ARNs, internal hosts), hardcoded passwords/keys, vs `HEAD`.
+5. **Phase 4 (MANDATORY PRE-REPORT CALLER-TRACE & VERBATIM RE-READ GATE):**
+   - **Mandatory Caller-Trace Rule (`grep` before reporting any helper/service method):** Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across `src/main/` via `execute_command` to list every caller. If `0` callers exist in `src/main/`, DROP it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, `read_file` EVERY caller in `src/main/` to check whether any caller passes unvalidated/unverified input!
+   - **Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code):** Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of each surviving finding and copy-paste the code verbatim — NEVER reconstruct code blocks, method names (e.g. `initialize()`), or statements (e.g. `input.put("path", ...)`) from memory!
+   - **Hostile Maintainer Filter:** Drop any finding disproved by caller hashing (`hashApiKey`) or safe library defaults (Nimbus clock skew, 128-bit `SecureRandom`).
+6. **Phase 5 (Report):** During Phases 1–4, ALWAYS include `<tool_call>` in every response — NEVER output a standalone progress update without `<tool_call>` until your entire audit is complete. Write your final report directly in chat Markdown (NEVER invoke `write_file`/`edit_file` unless the user explicitly asked to save a file). Cite exact `path/to/File.ext#Lstart-Lend` and verbatim code quotes, ordered `Critical` -> `Low` with Summary Matrix and Minimal Remediation.
+</security_audit_protocol>)AUDIT";
+
+    static const std::string kSecurityAuditProtocol = R"AUDIT(<security_audit_protocol>
+When asked to perform a security assessment, vulnerability audit, or sensitive-information / leak check on a codebase, execute ALL applicable phases below autonomously using your file and shell tools BEFORE writing your final report. Never guess what a helper method does from its name, and never stop after reading only a few files.
+
+### Execution & Workspace Rules
+- Work strictly inside the active workspace directory (`.` — NEVER clone or write into `/tmp`). If the target repository is given as a Git URL and not yet in `.`, clone it into `./<repo-name>` first.
+- ALWAYS use `read_file` (batching 3–6 files per round, using `start_line`/`end_line` if truncated) to read source and documentation files. NEVER use `cat`, `sed`, `awk`, `head`, or `tail` via `execute_command` to read files, and NEVER repeat an identical command.
+- Spend at most 1–2 rounds on `SECURITY.md` / docs, then move immediately into reading production source files (`src/main/**` or equivalent).
+- Every `read_file` response begins with `File: <path> (Showing lines X-Y of TOTAL)` and `{line_no}: ` prefixes. Use ONLY those exact file paths and verified line numbers.
+- During Phases 1–4, right before `<tool_call>` on each round after Round 1, emit a compact `<round_digest>...</round_digest>` block (1–3 short bullets, <90 tokens) recording verified `path/to/File.ext#Lstart-Lend` facts from the previous tool output (e.g., which helper verifies signatures vs. only strips `"Bearer "`, 0-caller dead code, confirmed vulnerabilities, or disproved hypotheses). ALWAYS attach `<tool_call>` in that same message — NEVER stop mid-audit with a text-only progress update before inspecting all entrypoints, callers, and verbatim snippets.
+
+### Phase 1 — Scope, Trust Boundaries & Documented Guarantees
+1. List all production source files, configuration files, deployment manifests (Docker, Helm, K8s, CI/CD workflows), and security/architecture docs (`SECURITY.md`, `README.md`, `docs/**`).
+2. Read `SECURITY.md` and security/auth documentation FIRST. Record:
+   - Which listeners/endpoints face untrusted networks vs. trusted internal networks.
+   - What security invariants the documentation promises to operators (e.g., token validation rules, policy input schemas, path blocking, TLS verification, signing modes).
+
+### Phase 2 — Full Entrypoint & Call-Graph Tracing (Read Actual Helper Implementations!)
+Read EVERY network entrypoint / controller / gateway / filter / RPC handler and trace each security-critical call all the way into its underlying utility/provider implementation:
+1. **Authentication & Token Verification:**
+   - Do NOT assume a method named `processToken`, `extractToken`, `parseJwt`, or `getAuth` verifies cryptographic signatures or `exp`/`iss`/`aud`! Read the exact method body in the helper class.
+   - Compare sibling entrypoints/gateways against each other: if Gateway A, B, and C use a centralized `AccessGate` / auth filter, check whether Gateway D or E (especially newly added AI/MCP, WebSocket, WebDAV, gRPC, BFF, or Token-Exchange endpoints) bypassed or partially re-implemented it.
+   - For OAuth2 / OIDC / Federation / BFF services: trace signature verification, `alg` pinning, `iss`/`aud` validation, RFC 8693 token-exchange confused-deputy boundaries, `redirect_uri` / `state` / PKCE binding, cookie stripping before upstream proxying, and session/ticket lifecycle vs. token `exp`.
+2. **Authorization & Policy Engines (OPA / RBAC / ABAC / OpenAPI):**
+   - Verify that ONLY cryptographically verified claims reach the policy engine (check whether the policy evaluator re-decodes raw Base64 JWT payloads without verifying signatures).
+   - Compare the documented policy input schema (`docs/*.md`) line-by-line against the actual JSON/Map constructed in code (check missing `method`/`path` fields or root-level claim flattening where user claims can overwrite request metadata).
+   - Check fail-open vs. fail-closed behavior when `secured: false` is combined with a policy/OpenAPI spec, or when the policy engine is disabled/unreachable.
+3. **Path, URL & Proxy Desynchronization:**
+   - Compare the exact string representation inspected by security gates (e.g., percent-decoded `getRequestPath()`) against the string forwarded to backends (e.g., raw `getRequestURI()`).
+   - Check URL matrix parameters (`;param`, `%3B`), dot-segments (`..`, `%2e%2e`), unanchored regex replacements (`replaceFirst` / `replaceAll` instead of literal prefix slicing), and secondary path headers (`Destination`, `X-Original-URL`, `X-Forwarded-*`).
+4. **Outbound Connections, SSRF & TLS:**
+   - Check every `SSLContext` / `SSLEngine` / `XnioSsl` / `HttpClient` / `TrustManager` instantiation: verify BOTH certificate-chain validation AND hostname/SAN verification (`ENDPOINT_IDENTIFICATION_ALGORITHM = "HTTPS"` or `X509ExtendedTrustManager`).
+   - Check dynamic reload callbacks (truststore/keystore/JWKS rotation): verify whether rebuilding/shutting down a shared client leaves other components holding a closed or stale client.
+   - Check SSRF guards for multi-A-record DNS (`getAllByName` vs `getByName`), redirects, and unbounded response body buffering.
+5. **Packaging, Clustering & Deployment Defaults:**
+   - Compare standalone `config.yaml` defaults against Helm charts (`values.yaml`, `templates/configmap.yaml`, `secret.yaml`, `service.yaml`, `NetworkPolicy`) to spot security flags silently dropped in Kubernetes templates.
+   - Check distributed caches (Hazelcast/Redis) for raw credential storage, multicast defaults, and deserialization filters.
+
+### Phase 3 — Full Git History & OPSEC Forensics (When Checking Leaks or Repo Exposure)
+When checking for leaked secrets, internal infrastructure identifiers, or institutional fingerprints (or during a full repository audit):
+1. Ensure full Git history is present (`git fetch --unshallow` if shallow; inspect `git tag`, `git branch -a`, and deleted files via `git log --all --diff-filter=D --summary`).
+2. Exclude obvious local demo fixtures (`demo/`, `demo-e2e/`), and search the entire commit history (`git log -p --all`) across `src/**` and `config/**` for:
+   - Real cloud infrastructure identifiers that were later scrubbed without rewriting history (AWS `vpce-*`, internal ARNs, internal hostnames/IPs, internal service names, internal tenant/trace prefixes).
+   - Hardcoded keystore/truststore passwords, tokens, keys, `.jks`/`.p12`/`.pem` files, developer local paths, and uncleaned internal comments/acronyms in `HEAD`.
+3. Clearly separate **(A) items exposed in Git commit history (scrubbed from `HEAD` but still in `.git`)**, **(B) operational fingerprints still in `HEAD`**, and **(C) verified clean checks** (what was checked and confirmed absent).
+
+### Phase 4 — Mandatory "Hostile Maintainer" Self-Disproof & Pre-Report Verification Gate (ZERO FALSE POSITIVES)
+Before including ANY vulnerability in your final report, execute ALL checks below using your tools:
+1. **Mandatory Caller-Trace Rule (`grep` before reporting any helper/service method):** Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across `src/main/` via `execute_command` to list every caller. If `0` callers exist in `src/main/`, DROP it as dead code (never invent headers like `X-Forwarded-Target` or hypothetical callers). If multiple callers exist, call `read_file` on EVERY caller in `src/main/` to check whether any caller passes unvalidated or unverified input!
+2. **Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code):** Right before writing the final report (after earlier tool outputs may have been compacted), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — NEVER reconstruct code blocks, method names (e.g., `initialize()`), or statements (e.g., `input.put("path", ...)`) from memory!
+3. **Trace callers & callees for upstream sanitization:** Could the input already be SHA-256 hashed, normalized, or validated one layer up (e.g., API keys hashed via `hashApiKey` before map lookup)? If yes, DROP the finding.
+4. **Check library defaults:** Does the underlying library already enforce a safe default (e.g., Nimbus `DefaultJWTClaimsVerifier` already enforcing 60s clock skew; `SecureRandom` 16 bytes = 128-bit entropy)? Do NOT pad the report with textbook filler ("use 256 bits instead of 128 bits", generic "add rate limiting", or theoretical timing attacks on hashed lookups).
+5. **Verify exact file & line numbers:** Every finding MUST reference exact files (`path/to/File.ext#Lstart-Lend`) and verified line ranges from `read_file` output, and any quoted existing code MUST exist verbatim in that file.
+6. **Respect `SECURITY.md` deployment boundaries:** Explicitly state applicability conditions (which config flag or listener must be enabled) and distinguish data-plane exposures from internal defense-in-depth / packaging gaps.
+
+### Phase 5 — Report Structure
+Write your complete report directly as chat Markdown (NEVER invoke `write_file` or `edit_file` or wrap the report inside `<tool_call>` unless the user explicitly asked to create/save a file). Present confirmed findings only, ordered by real-world impact (`Critical` -> `High` -> `Medium` -> `Low`):
+- **Executive Summary & Summary Matrix** (`ID`, `Severity`, `Title`, `Applicability Condition`, `Primary Files`).
+- **Detailed Technical Analysis per Finding:**
+  - *Affected Locations* (exact file paths + `#Lstart-Lend` + method names)
+  - *Technical Mechanics* (numbered step-by-step trace through actual verbatim code quotes)
+  - *Minimal, Backward-Compatible Remediation*
+- **Prioritized Remediation Plan** (Phase 1: zero-downtime perimeter/config checks; Phase 2: code patches; Phase 3: repo/governance hygiene).
+</security_audit_protocol>)AUDIT";
+    return compact ? kCompactSecurityAuditProtocol : kSecurityAuditProtocol;
+}
+
 void register_agentic_routes(httplib::Server& svr) {
     svr.Get("/proxy.pac", [](const httplib::Request& req, httplib::Response& res) {
         std::string host_header = req.get_header_value("Host");
@@ -1391,7 +1645,8 @@ void register_agentic_routes(httplib::Server& svr) {
             return;
         }
 
-        if (tool_name.rfind("mcp__", 0) != 0 && tool_name.rfind("tinobruno-", 0) != 0) {
+        if (tool_name.rfind("mcp__", 0) != 0 && tool_name.rfind("tinobruno-", 0) != 0 &&
+            tool_name != "record_finding" && tool_name != "record_ruled_out") {
             bool is_active = false;
             for (const auto& t : g_current_active_tools) {
                 if (t.contains("function") && t["function"].value("name", "") == tool_name) {
@@ -1407,10 +1662,57 @@ void register_agentic_routes(httplib::Server& svr) {
             }
         }
 
-        if (tool_name == "read_file") {
+        if (tool_name == "record_finding") {
+            std::string sid = req_data.value("session_id", "");
+            std::string slice = req_data.value("slice", "");
+            output = moecher::audit::record_finding_tool(args, sid, slice);
+        } else if (tool_name == "record_ruled_out") {
+            std::string sid = req_data.value("session_id", "");
+            output = moecher::audit::record_ruled_out_tool(args, sid);
+        } else if (tool_name == "read_file") {
             std::string path = args.value("path", "");
             int start_line = args.value("start_line", 1);
             int end_line = args.value("end_line", -1);
+            size_t req_max_bytes = 64000;
+            if (args.contains("max_bytes") && args["max_bytes"].is_number_integer()) {
+                int mb = args["max_bytes"].get<int>();
+                req_max_bytes = (size_t)std::clamp(mb, 4000, 65536);
+            }
+            if (!path.empty() && !moecher::audit::get_active_audit_session_id().empty()) {
+                std::string active_repo = moecher::audit::get_active_audit_repo_abs();
+                if (!active_repo.empty() && is_path_authorized(active_repo)) {
+                    namespace fs = std::filesystem;
+                    std::error_code rp_ec;
+                    fs::path req_p(path);
+                    if (req_p.is_relative()) {
+                        fs::path direct_cand = fs::path(active_repo) / req_p;
+                        if (fs::exists(direct_cand, rp_ec) && fs::is_regular_file(direct_cand, rp_ec)) {
+                            path = direct_cand.generic_string();
+                        } else if (req_p == req_p.filename() && !req_p.filename().empty()) {
+                            std::string fname = req_p.filename().string();
+                            fs::path found_in_active;
+                            int match_cnt = 0;
+                            fs::recursive_directory_iterator rit(fs::path(active_repo), fs::directory_options::skip_permission_denied, rp_ec), rend;
+                            for (; rit != rend; rit.increment(rp_ec)) {
+                                if (rp_ec) { rp_ec.clear(); continue; }
+                                if (rit.depth() > 10) { rit.disable_recursion_pending(); continue; }
+                                std::string dn = rit->path().filename().string();
+                                if (rit->is_directory(rp_ec)) {
+                                    if (dn == ".git" || dn == "node_modules" || dn == "target" || dn == "build") rit.disable_recursion_pending();
+                                    continue;
+                                }
+                                if (dn == fname) {
+                                    found_in_active = rit->path();
+                                    if (++match_cnt > 1) break;
+                                }
+                            }
+                            if (match_cnt == 1) {
+                                path = found_in_active.generic_string();
+                            }
+                        }
+                    }
+                }
+            }
             if (!is_path_authorized(path)) {
                 resp_data["authorization_required"] = {
                     {"tool", "read_file"},
@@ -1418,7 +1720,7 @@ void register_agentic_routes(httplib::Server& svr) {
                 };
                 output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
             } else {
-                output = moecher::tooling::read_file(path, start_line, end_line);
+                output = moecher::tooling::read_file(path, start_line, end_line, req_max_bytes, "*");
             }
         } else if (tool_name == "write_file") {
             std::string path = args.value("path", "");
@@ -1431,7 +1733,7 @@ void register_agentic_routes(httplib::Server& svr) {
                 };
                 output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
             } else {
-                output = moecher::tooling::write_file(path, content, overwrite);
+                output = moecher::tooling::write_file(path, content, overwrite, "*");
             }
         } else if (tool_name == "edit_file") {
             std::string path = args.value("path", "");
@@ -1444,11 +1746,16 @@ void register_agentic_routes(httplib::Server& svr) {
                 };
                 output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
             } else {
-                output = moecher::tooling::edit_file(path, target_content, replacement_content);
+                output = moecher::tooling::edit_file(path, target_content, replacement_content, "*");
             }
         } else if (tool_name == "execute_command") {
             std::string cmd = args.value("command", "");
-            output = moecher::tooling::execute_system_command(cmd, timeout_ms);
+            output = moecher::tooling::execute_system_command(cmd, timeout_ms, 32768, /*use_workspace_cwd=*/true);
+        } else if (tool_name == "minnie_express") {
+            std::string expr = args.value("expression", args.value("emotion", "wink"));
+            int dur = args.value("duration_sec", 6);
+            resp_data["minnie_expression"] = {{"expression", expr}, {"duration_sec", dur}};
+            output = "Minnie avatar is now expressing '" + expr + "' in the Web UI.";
         } else if (tool_name == "youtube_search") {
             std::string query = args.value("query", "");
             int num_results = args.value("num_results", 3);
@@ -1512,11 +1819,210 @@ void register_agentic_routes(httplib::Server& svr) {
         }
 
         resp_data["output"] = output;
-        res.set_content(resp_data.dump(), "application/json");
+        res.set_content(resp_data.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     });
     svr.Options("/api/tool/execute", [](const httplib::Request&, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "*");
+        res.status = 204;
+    });
+
+    svr.Post("/api/audit/verify", [](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "*");
+
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"ok\":false,\"error\":\"Invalid JSON\"}", "application/json");
+            return;
+        }
+
+        std::string markdown = body.value("markdown", "");
+        std::vector<std::string> authorized_paths;
+        if (body.contains("authorized_paths") && body["authorized_paths"].is_array()) {
+            for (const auto& ap : body["authorized_paths"]) {
+                if (ap.is_string()) authorized_paths.push_back(ap.get<std::string>());
+            }
+        }
+
+        auto vres = moecher::tooling::verify_audit_citations(markdown, authorized_paths);
+        LOG_INFO("[Audit Verifier] Checked %d citation(s), %d code quote(s) -> ok=%s, errors=%zu, skipped_no_repo=%s",
+                 vres.checked_citations, vres.checked_snippets,
+                 vres.ok ? "true" : "false", vres.errors.size(),
+                 vres.skipped_no_local_repo ? "true" : "false");
+
+        json resp = {
+            {"ok", vres.ok},
+            {"skipped_no_local_repo", vres.skipped_no_local_repo},
+            {"checked_citations", vres.checked_citations},
+            {"checked_snippets", vres.checked_snippets},
+            {"errors", vres.errors}
+        };
+        res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
+    });
+    svr.Options("/api/audit/verify", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "*");
+        res.status = 204;
+    });
+
+    // ── Persistent On-Disk Conversation & Agentic Checkpoint Store (sessions/<id>.json) ──
+    static std::mutex s_sessions_mutex;
+    auto get_sessions_dir = []() -> std::filesystem::path {
+        std::error_code ec;
+        std::filesystem::path p("sessions");
+        if (!std::filesystem::exists(p, ec)) {
+            std::filesystem::create_directories(p, ec);
+        }
+        return p;
+    };
+
+    svr.Get("/api/sessions", [get_sessions_dir](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        std::lock_guard<std::mutex> lock(s_sessions_mutex);
+        std::filesystem::path dir = get_sessions_dir();
+        std::error_code ec;
+        struct SessionMetaItem {
+            int64_t updated_at = 0;
+            json meta;
+        };
+        std::vector<SessionMetaItem> items;
+        if (std::filesystem::exists(dir, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                auto p = entry.path();
+                if (p.extension() != ".json") continue;
+                std::ifstream in(p, std::ios::binary);
+                if (!in.is_open()) continue;
+                try {
+                    json doc = json::parse(in, nullptr, true, true);
+                    if (!doc.is_object()) continue;
+                    std::string id = doc.value("id", p.stem().string());
+                    int64_t updated_at = doc.value("updated_at", (int64_t)0);
+                    int64_t created_at = doc.value("created_at", updated_at);
+                    std::string status = doc.value("status", "completed");
+                    json meta = {
+                        {"id", id},
+                        {"title", doc.value("title", "Untitled Session")},
+                        {"status", status},
+                        {"model", doc.value("model", "")},
+                        {"created_at", created_at},
+                        {"updated_at", updated_at},
+                        {"round", doc.value("round", 0)},
+                        {"max_rounds", doc.value("max_rounds", 0)},
+                        {"tool_calls_count", doc.value("tool_calls_count", 0)},
+                        {"files_inspected_count", doc.value("files_inspected_count", 0)},
+                        {"fact_ledger_count", doc.contains("fact_ledger") && doc["fact_ledger"].is_array() ? (int)doc["fact_ledger"].size() : 0},
+                        {"is_security_audit", doc.value("is_security_audit", false)},
+                        {"can_resume", doc.value("can_resume", status == "in_progress" || status == "interrupted")}
+                    };
+                    items.push_back({updated_at, std::move(meta)});
+                } catch (...) {}
+            }
+        }
+        std::sort(items.begin(), items.end(), [](const SessionMetaItem& a, const SessionMetaItem& b) {
+            return a.updated_at > b.updated_at;
+        });
+        json arr = json::array();
+        for (auto& it : items) arr.push_back(std::move(it.meta));
+        json resp = {{"ok", true}, {"sessions", std::move(arr)}};
+        res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
+    });
+
+    svr.Options("/api/sessions", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "*");
+        res.status = 204;
+    });
+
+    svr.Get(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [get_sessions_dir](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        std::string sid = req.matches[1].str();
+        std::lock_guard<std::mutex> lock(s_sessions_mutex);
+        std::filesystem::path file_path = get_sessions_dir() / (sid + ".json");
+        std::error_code ec;
+        if (!std::filesystem::exists(file_path, ec)) {
+            res.status = 404;
+            res.set_content("{\"ok\":false,\"error\":\"Session not found\"}", "application/json");
+            return;
+        }
+        std::ifstream in(file_path, std::ios::binary);
+        if (!in.is_open()) {
+            res.status = 500;
+            res.set_content("{\"ok\":false,\"error\":\"Unable to open session file\"}", "application/json");
+            return;
+        }
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        res.set_content(content, "application/json");
+    });
+
+    svr.Post(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [get_sessions_dir](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        std::string sid = req.matches[1].str();
+        json doc;
+        try {
+            doc = json::parse(req.body);
+            if (!doc.is_object()) throw std::runtime_error("Expected JSON object");
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"ok\":false,\"error\":\"Invalid session JSON\"}", "application/json");
+            return;
+        }
+        doc["id"] = sid;
+        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!doc.contains("created_at") || !doc["created_at"].is_number_integer()) {
+            doc["created_at"] = now_ms;
+        }
+        doc["updated_at"] = now_ms;
+
+        std::string serialized = doc.dump(-1, ' ', false, json::error_handler_t::replace);
+        std::lock_guard<std::mutex> lock(s_sessions_mutex);
+        std::filesystem::path dir = get_sessions_dir();
+        std::filesystem::path tmp_path = dir / (sid + ".json.tmp");
+        std::filesystem::path dst_path = dir / (sid + ".json");
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) {
+                res.status = 500;
+                res.set_content("{\"ok\":false,\"error\":\"Failed to write session checkpoint\"}", "application/json");
+                return;
+            }
+            out.write(serialized.data(), (std::streamsize)serialized.size());
+            out.flush();
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, dst_path, ec);
+        if (ec) {
+            std::filesystem::copy_file(tmp_path, dst_path, std::filesystem::copy_options::overwrite_existing, ec);
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+        }
+        json resp = {{"ok", true}, {"id", sid}, {"updated_at", now_ms}};
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    svr.Delete(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [get_sessions_dir](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        std::string sid = req.matches[1].str();
+        std::lock_guard<std::mutex> lock(s_sessions_mutex);
+        std::filesystem::path file_path = get_sessions_dir() / (sid + ".json");
+        std::error_code ec;
+        bool existed = std::filesystem::remove(file_path, ec);
+        json resp = {{"ok", true}, {"deleted", existed}};
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    svr.Options(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
@@ -1927,6 +2433,9 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
+
+    // V2 Security Audit Engine Endpoints (/api/audit/pass0, /api/audit/ledger/*, /api/audit/dedup, /api/audit/critic-*, /api/audit/poc-*, /api/audit/render, /api/audit/export/*)
+    moecher::audit::register_audit_v2_routes(svr);
 }
 
 } // namespace moecher::agentic

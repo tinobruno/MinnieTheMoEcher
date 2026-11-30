@@ -664,15 +664,15 @@
 
     <!-- Top Navigation Bar -->
     <nav class="top-nav">
-        <a href="#" class="nav-brand">
+        <a href="https://github.com/tinobruno/MinnieTheMoEcher" class="nav-brand" target="_blank">
             <span class="badge">Minnie v2.09</span>
-            <span>Qwen3.8-Flash-Next (54.4 GiB) vs. Strata • LinkedIn Article & Post Hub</span>
+            <span>Qwen3.8-Flash-Next (54.4 GiB) vs. Strata • Bare-Metal Engineering Benchmark</span>
         </a>
         <div class="nav-actions">
-            <a href="../benchmarks/BENCHMARK_MINNIE_VS_STRATA.md" class="nav-btn" target="_blank">📄 Raw Markdown (.md)</a>
+            <a href="https://github.com/tinobruno/MinnieTheMoEcher/blob/master/Articles/ARTICLE_MINNIE_VS_STRATA_QWEN38_FLASH_NEXT.md" class="nav-btn" target="_blank">📄 GitHub Markdown</a>
+            <a href="https://huggingface.co/TinoBruno/moecher-qwen-3.8-flash-next" class="nav-btn purple" target="_blank">🤗 Hugging Face Model</a>
+            <a href="https://github.com/tinobruno/MinnieTheMoEcher" class="nav-btn primary" target="_blank">⭐ GitHub Repo</a>
             <button class="nav-btn" onclick="toggleTheme()">🌓 Theme</button>
-            <button class="nav-btn purple" onclick="copyFullArticleMarkdown()">📋 Copy Article Markdown</button>
-            <button class="nav-btn primary" onclick="copyLinkedInFeedPost()">⚡ Copy LinkedIn Post (1-Click)</button>
         </div>
     </nav>
 
@@ -977,12 +977,31 @@ if (bytes > budget) return false; // Refuses to use RAM and falls back to SSD mm
             "Even with lock-free work-unit completion counters, zero-copy mapped output fusion, and surgical tail-only scheduling (2.1% of experts computed on CPU), CPU expert decoding only adds +0.68 tok/s (20.06 → 20.74 tok/s, a ~3.4% decode improvement). Meanwhile, pure GPU mode (--no-cpu-experts at 20.06 tok/s) achieves 97% of the speed without spinning up 10 AVX2 worker threads—preserving full system responsiveness."
         </blockquote>
 
-        <!-- LinkedIn Feed Post Copy & Preview Hub -->
-        <section class="linkedin-hub">
-            <h2>5. Ready-to-Publish LinkedIn Feed Post (1-Click Unicode Bold)</h2>
-            <p>
-                Use the button below to copy the formatted LinkedIn feed post with automatic Unicode bold headers, or click <strong>Copy Article Markdown</strong> in the top bar for LinkedIn Articles.
-            </p>
+        <h2>5. Summary &amp; How to Run It Yourself</h2>
+        <ol>
+            <li><strong>MinnieTheMoEcher is the clear winner on Windows:</strong>
+                <ul>
+                    <li><strong>6.0× faster than stock Strata</strong> (<code>20.74 tok/s</code> vs. <code>3.42 tok/s</code>).</li>
+                    <li><strong>2.4× faster than env-tuned Strata</strong> (<code>20.74 tok/s</code> vs. <code>8.59 tok/s</code>).</li>
+                    <li><strong>Faster than even externally-hacked Strata</strong> (<code>20.74 tok/s</code> vs. <code>20.26 tok/s</code>), with <strong>4.2× faster startup</strong> (<code>18s</code> vs. <code>76s</code>) and zero OS pagefile tricks required.</li>
+                </ul>
+            </li>
+            <li><strong>Dynamic L1 VRAM Caching Beats Brute-Force CPU Compute:</strong>
+                <ul>
+                    <li>Strata relies on heavy CPU expert evaluation (<code>16.5 ms/token</code> of continuous multi-core CPU math) because its VRAM cache is static during decode (<code>0</code> dynamic admissions).</li>
+                    <li><code>MinnieTheMoEcher</code>'s <strong>Static Hot L1 + Dynamic LRU L1 VRAM cache</strong> serves nearly <strong>80% of all routed experts at <code>896 GB/s</code> GDDR7 speed</strong>, making heavy CPU compute completely unnecessary.</li>
+                </ul>
+            </li>
+            <li><strong>Run Qwen 3.8 Flash-Next in 1 Click:</strong>
+                <ul>
+                    <li>Clone &amp; build <a href="https://github.com/tinobruno/MinnieTheMoEcher" target="_blank" style="color: var(--accent-cyan);">MinnieTheMoEcher on GitHub</a> (<code>.\install.ps1</code> on Windows or <code>./install.sh</code> on Linux), launch <code>.\moecher.exe</code>, and select <strong><code>[4] Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M)</code></strong> from the interactive downloader menu — or download the pre-packed tier weights directly from <a href="https://huggingface.co/TinoBruno/moecher-qwen-3.8-flash-next" target="_blank" style="color: var(--accent-cyan);">Hugging Face (<code>TinoBruno/moecher-qwen-3.8-flash-next</code>)</a>.</li>
+                </ul>
+            </li>
+        </ol>
+
+        <!-- Collapsible Author Social Sharing Drawer -->
+        <details class="linkedin-hub" style="cursor: pointer;">
+            <summary style="font-weight: 700; font-size: 0.95rem; color: var(--text-secondary);">📤 Share / Copy Formatted Social Summary (LinkedIn &amp; Markdown)</summary>
 
             <div class="hub-grid">
                 <div class="post-editor-box">
@@ -1060,7 +1079,7 @@ Do you prefer squeezing out an extra ~3% with hybrid CPU threads, or running 100
                     </div>
                 </div>
             </div>
-        </section>
+        </details>
 
     </article>
 

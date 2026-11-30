@@ -1274,8 +1274,8 @@
         return {
             {"temperature", 0.7f},
             {"repetition_penalty", 1.05f},
-            {"reasoning_effort", "none"},
-            {"thinking_budget", 0},
+            {"reasoning_effort", "high"},
+            {"thinking_budget", 4096},
             {"anti_loop", false}
         };
     }
@@ -1287,6 +1287,7 @@
         const nlohmann::json& tools = nlohmann::json(),
         bool model_has_vision = false) const
     {
+        (void)reasoning_effort;
         MultimodalPrompt out;
         std::vector<int> result;
 
@@ -1296,15 +1297,20 @@
         int IM_END = tokenizer_.get_token_id("<|im_end|>");
         if (IM_END < 0) IM_END = 151645;
 
-        bool has_system = (!messages.empty() && messages[0].value("role", "") == "system");
-        std::string sys_content = has_system ? get_message_content_string(messages[0]) : "You are a helpful assistant.";
-
-        std::string tools_prompt = "";
-        if (!tools.is_null() && !tools.empty()) {
-            tools_prompt = "\n# Tools\nYou have access to the following tools:\n" + tools.dump() + "\n";
+        nlohmann::json resolved_tools = tools;
+        if (!resolved_tools.is_null() && !resolved_tools.empty()) {
+            resolved_tools = moecher::agentic::resolve_canonical_tools(resolved_tools);
         }
+        bool has_tools = (!resolved_tools.is_null() && resolved_tools.is_array() && !resolved_tools.empty());
+        std::string tools_system_prompt = has_tools ? moecher::agentic::build_dynamic_tools_prompt(resolved_tools, /*is_qwen=*/true) : "";
+        has_tools = !tools_system_prompt.empty();
 
-        std::string full_sys = sys_content + tools_prompt;
+        bool has_system = (!messages.empty() && messages[0].value("role", "") == "system");
+        std::string sys_content = has_system
+            ? get_message_content_string(messages[0])
+            : (moecher::agentic::g_base_system_prompt.empty() ? "You are a helpful assistant." : moecher::agentic::g_base_system_prompt);
+
+        std::string full_sys = moecher::agentic::update_system_prompt_with_tools(sys_content, tools_system_prompt, has_tools);
         if (!full_sys.empty()) {
             result.push_back(IM_START);
             auto sys_role = tokenizer_.encode("system\n" + full_sys);
@@ -1352,11 +1358,25 @@
 
             std::string body = content;
             if (role == "assistant") {
+                if (messages[i].contains("tool_calls") && messages[i]["tool_calls"].is_array() &&
+                    body.find("<tool_call>") == std::string::npos) {
+                    for (const auto& tc : messages[i]["tool_calls"]) {
+                        std::string fn_name = tc.value("function", nlohmann::json::object()).value("name", tc.value("name", ""));
+                        nlohmann::json fn_args = tc.value("function", nlohmann::json::object()).value("arguments", tc.value("arguments", nlohmann::json::object()));
+                        std::string args_str = fn_args.is_string() ? fn_args.get<std::string>() : fn_args.dump();
+                        if (!body.empty() && body.back() != '\n') body += "\n";
+                        body += "<tool_call>\n{\"name\": \"" + fn_name + "\", \"arguments\": " + args_str + "}\n</tool_call>";
+                    }
+                }
                 if (messages[i].contains("reasoning_content") && messages[i]["reasoning_content"].is_string()) {
                     std::string r_content = messages[i]["reasoning_content"].get<std::string>();
                     if (!r_content.empty()) {
                         body = "<think>\n" + r_content + "\n</think>\n" + body;
+                    } else if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
+                        body = "<think>\n\n</think>\n" + body;
                     }
+                } else if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
+                    body = "<think>\n\n</think>\n" + body;
                 }
             }
 

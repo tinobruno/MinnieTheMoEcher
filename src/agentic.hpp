@@ -28,6 +28,8 @@ namespace moecher::agentic {
     std::string build_dynamic_tools_prompt(const nlohmann::json& resolved_tools, bool is_qwen = false);
     std::string update_system_prompt_with_tools(const std::string& original_content, const std::string& tools_system_prompt, bool has_tools);
     bool user_prompt_requests_filesystem_write(const std::string& prompt);
+    bool is_security_audit_intent(const std::string& prompt);
+    const std::string& get_security_audit_protocol_prompt(bool compact = false);
 
     void register_agentic_routes(httplib::Server& svr);
 }
@@ -37,6 +39,8 @@ using moecher::agentic::resolve_canonical_tools;
 using moecher::agentic::build_dynamic_tools_prompt;
 using moecher::agentic::update_system_prompt_with_tools;
 using moecher::agentic::user_prompt_requests_filesystem_write;
+using moecher::agentic::is_security_audit_intent;
+using moecher::agentic::get_security_audit_protocol_prompt;
 using moecher::agentic::g_base_system_prompt;
 using moecher::agentic::g_current_system_prompt;
 using moecher::agentic::g_current_active_tools;

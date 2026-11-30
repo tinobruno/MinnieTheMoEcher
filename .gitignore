@@ -30,6 +30,7 @@ manifest_bck/
 offload/
 scratch/
 workspace/
+sessions/
 dump*
 
 # Log files & debug dumps

@@ -281,7 +281,12 @@ try {
     if (savedBudget && thinkingBudget) {
         thinkingBudget.value = savedBudget;
     }
-    // Initial sync
+    // Initial sync (upgrade legacy 4096 cap when High effort was selected without a manual override)
+    if (reasoningEffort && thinkingBudget && reasoningEffort.value === 'high' &&
+        !localStorage.getItem('moecher_thinking_budget_manual') && Number(thinkingBudget.value) === 4096) {
+        thinkingBudget.value = '8192';
+        localStorage.setItem('moecher_thinking_budget', '8192');
+    }
     if (thinkingEnabled && reasoningEffort) {
         if (!thinkingEnabled.checked && reasoningEffort.value !== 'none') {
             reasoningEffort.dataset.prevEffort = reasoningEffort.value;
@@ -324,6 +329,14 @@ if (reasoningEffort) {
                 thinkingEnabled.checked = true;
                 localStorage.setItem('moecher_thinking_enabled', 'true');
             }
+            if (thinkingBudget) {
+                const presetMap = { low: '1024', medium: '4096', high: '8192' };
+                if (presetMap[val]) {
+                    thinkingBudget.value = presetMap[val];
+                    localStorage.setItem('moecher_thinking_budget', presetMap[val]);
+                    localStorage.removeItem('moecher_thinking_budget_manual');
+                }
+            }
         }
     });
 }
@@ -331,6 +344,7 @@ if (reasoningEffort) {
 if (thinkingBudget) {
     thinkingBudget.addEventListener('input', (e) => {
         localStorage.setItem('moecher_thinking_budget', e.target.value);
+        localStorage.setItem('moecher_thinking_budget_manual', '1');
     });
 }
 
@@ -398,8 +412,850 @@ sendBtn.addEventListener('click', () => {
     }
 });
 
+// ════════════════════════════════════════════════════════════════════════════════
+//  Persistent Session Store, Collapsible Process Timeline & Fact Ledger Memory
+// ════════════════════════════════════════════════════════════════════════════════
+
+let currentSessionId = null;
+let currentSessionCreatedAt = 0;
+let currentSessionTitle = '';
+let currentSessionTurnsUI = [];
+let loadedResumableSession = null;
+
+let activeTurnCompactionState = {
+    active: false,
+    turnStartIdx: 0,
+    compactedUpToIdx: 0,
+    compactedUpToRound: 0,
+    frozenLedgerText: '',
+    factLedger: []
+};
+
+function generateSessionId() {
+    return 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+}
+
+function formatRelativeTimeShort(tsMs) {
+    if (!tsMs) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+    if (diffSec < 60) return 'just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function extractExplicitRoundDigestTag(text) {
+    if (!text || typeof text !== 'string') return '';
+    const m = text.match(/<\s*round_digest\s*>([\s\S]*?)(?:<\/\s*round_digest\s*>|$)/i);
+    return (m && m[1]) ? m[1].trim() : '';
+}
+
+function buildRoundDigestEntry(roundNum, rawRoundText, roundReasoning, toolSummaries) {
+    const explicitTag = extractExplicitRoundDigestTag(rawRoundText) || extractExplicitRoundDigestTag(roundReasoning);
+    const toolHdr = (toolSummaries && toolSummaries.length > 0)
+        ? toolSummaries.map(t => `${t.name}(${t.shortTarget || ''})`).join(', ')
+        : 'synthesis';
+    if (explicitTag && explicitTag.length > 5) {
+        const compact = explicitTag.replace(/\s*\n\s*/g, ' | ').slice(0, 300);
+        return { round: roundNum, tools: toolHdr, digest: compact, explicit: true };
+    }
+    const parts = [];
+    if (toolSummaries && toolSummaries.length > 0) {
+        for (const ts of toolSummaries) {
+            if (ts.outputHeader) parts.push(ts.outputHeader.slice(0, 140));
+        }
+    }
+    // Only record visible assistant text (never unverified <think> planning tails like "Let me read JwtProcessor.java")
+    if (rawRoundText && rawRoundText.trim().length >= 15) {
+        const cleanVisible = stripToolCallsFromText(rawRoundText).replace(/<\s*round_digest\s*>[\s\S]*?(?:<\/\s*round_digest\s*>|$)/gi, '').replace(/\s+/g, ' ').trim();
+        if (cleanVisible.length >= 15) {
+            parts.push(cleanVisible.slice(0, 130));
+        }
+    }
+    return {
+        round: roundNum,
+        tools: toolHdr,
+        digest: parts.join(' — ').slice(0, 220) || `Executed ${toolHdr}`,
+        explicit: false
+    };
+}
+
+function buildFactLedgerMessageText(factLedger, upToRound) {
+    if (!Array.isArray(factLedger) || factLedger.length === 0) return '';
+    const eligible = factLedger.filter(e => e && (!upToRound || e.round <= upToRound));
+    if (eligible.length === 0) return '';
+    // Deduplicate identical consecutive/repeated file reads while always preserving explicit <round_digest> findings
+    const deduped = [];
+    const seenAutoKeys = new Set();
+    for (let i = eligible.length - 1; i >= 0; i--) {
+        const e = eligible[i];
+        const key = `${e.tools}::${e.digest}`;
+        if (!e.explicit && seenAutoKeys.has(key)) continue;
+        if (!e.explicit) seenAutoKeys.add(key);
+        deduped.push(e);
+    }
+    deduped.reverse();
+
+    // Enforce a strict ~8,000-char (~2,000-token) cap: keep all explicit digests + newest auto entries that fit
+    const MAX_LEDGER_CHARS = 8000;
+    const selected = new Array(deduped.length).fill(false);
+    let usedChars = 96;
+    for (let i = deduped.length - 1; i >= 0; i--) {
+        if (deduped[i].explicit) {
+            const lineLen = (`• R${deduped[i].round} [${deduped[i].tools}]: ${deduped[i].digest}\n`).length;
+            if (usedChars + lineLen <= MAX_LEDGER_CHARS) {
+                selected[i] = true;
+                usedChars += lineLen;
+            }
+        }
+    }
+    for (let i = deduped.length - 1; i >= 0; i--) {
+        if (selected[i]) continue;
+        const lineLen = (`• R${deduped[i].round} [${deduped[i].tools}]: ${deduped[i].digest}\n`).length;
+        if (usedChars + lineLen > MAX_LEDGER_CHARS) break;
+        selected[i] = true;
+        usedChars += lineLen;
+    }
+    const finalEntries = deduped.filter((_, idx) => selected[idx]);
+    if (finalEntries.length === 0) return '';
+    const lines = finalEntries.map(e => `• R${e.round} [${e.tools}]: ${e.digest}`);
+    return `[Session Fact Ledger — Compacted Working Memory (Rounds 1..${finalEntries[finalEntries.length - 1].round}):\n${lines.join('\n')}\n]`;
+}
+
+function formatElapsedDuration(sec) {
+    const s = Number(sec);
+    if (!Number.isFinite(s) || s < 0) return '0.0s';
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const totalSec = Math.round(s);
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const remSec = totalSec % 60;
+    if (hrs > 0) return `${hrs}h ${mins}m ${remSec}s`;
+    return `${mins}m ${remSec}s`;
+}
+
+function createAgenticTimelineDOM(assistantMsgDiv, initialOpen = true, uiMode = 'agentic') {
+    const isChatUi = (uiMode === 'chat');
+    const contentWrapper = assistantMsgDiv.querySelector('.msg-content');
+    const details = document.createElement('details');
+    details.className = isChatUi
+        ? 'agentic-process-timeline chat-thought-drawer'
+        : 'agentic-process-timeline';
+    details.open = isChatUi ? false : !!initialOpen;
+    details.style.display = 'none';
+
+    const summary = document.createElement('summary');
+    summary.className = 'agentic-timeline-summary';
+    if (isChatUi) {
+        summary.innerHTML = `
+            <div class="timeline-summary-left">
+                <svg class="chat-thought-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                <span class="thinking-spinner timeline-status-icon" style="font-size:13px;">progress_activity</span>
+                <span class="timeline-summary-label">Thinking...</span>
+            </div>
+        `;
+    } else {
+        summary.innerHTML = `
+            <div class="timeline-summary-left">
+                <svg class="agentic-head-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                <span class="thinking-spinner timeline-status-icon" style="font-size:13px;">progress_activity</span>
+                <span class="timeline-summary-label">Running · Round 1...</span>
+            </div>
+            <div class="timeline-summary-actions" style="display:none;">
+                <button type="button" class="timeline-mini-btn" data-action="expand-all" title="Expand all rounds">Expand all</button>
+                <span class="timeline-actions-sep">&middot;</span>
+                <button type="button" class="timeline-mini-btn" data-action="collapse-all" title="Collapse all rounds">Collapse all</button>
+            </div>
+        `;
+    }
+
+    const roundsList = document.createElement('div');
+    roundsList.className = 'agentic-rounds-list';
+
+    const actionsWrap = summary.querySelector('.timeline-summary-actions');
+    summary.querySelectorAll('.timeline-mini-btn').forEach(btn => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const openAll = btn.dataset.action === 'expand-all';
+            details.open = true;
+            roundsList.querySelectorAll('details.agentic-round-card').forEach(rc => {
+                rc.open = openAll;
+                rc.dataset.userPinned = openAll ? 'true' : '';
+            });
+        });
+    });
+
+    details.appendChild(summary);
+    details.appendChild(roundsList);
+    contentWrapper.appendChild(details);
+
+    const hideRedundantLiveBadges = () => {
+        const liveEl = assistantMsgDiv.querySelector('#live-status-indicator');
+        if (liveEl && liveEl.parentElement) liveEl.remove();
+        if (isChatUi) {
+            const procEl = assistantMsgDiv.querySelector('#tool-proc-indicator');
+            if (procEl && procEl.parentElement) procEl.remove();
+        }
+    };
+
+    return {
+        uiMode,
+        isChatUi,
+        hasThinking: false,
+        substantiveToolsCount: 0,
+        lastChatActivity: '',
+        details,
+        summary,
+        actionsWrap,
+        statusIconEl: summary.querySelector('.timeline-status-icon'),
+        labelEl: summary.querySelector('.timeline-summary-label'),
+        roundsList,
+        show() {
+            if (details.style.display === 'none') details.style.display = '';
+            hideRedundantLiveBadges();
+        },
+        syncActionsVisibility() {
+            if (!this.actionsWrap) return;
+            const nCards = roundsList.querySelectorAll('details.agentic-round-card').length;
+            this.actionsWrap.style.display = nCards >= 2 ? 'inline-flex' : 'none';
+        },
+        markThinking() {
+            this.hasThinking = true;
+            this.show();
+            if (this.isChatUi && !this.lastChatActivity) {
+                if (this.statusIconEl) this.statusIconEl.style.display = '';
+                this.labelEl.textContent = 'Thinking...';
+            }
+        },
+        markToolActivity(toolName, actionLabel, targetStr) {
+            const isMinnie = (toolName === 'minnie_express' || toolName === 'set_expression' || toolName === 'avatar_expression' || toolName === 'express_emotion' || toolName === 'minnie_emotion');
+            if (isMinnie) return;
+            this.substantiveToolsCount++;
+            this.show();
+            if (this.isChatUi) {
+                const shortTgt = String(targetStr || '').trim();
+                const clipped = shortTgt.length > 54 ? (shortTgt.slice(0, 54) + '...') : shortTgt;
+                if (toolName === 'web_search' || toolName === 'google_search' || toolName === 'youtube_search') {
+                    this.lastChatActivity = clipped ? `Searching for "${clipped}"...` : 'Searching the web...';
+                } else if (toolName === 'fetch_url') {
+                    this.lastChatActivity = clipped ? `Reading ${clipped}...` : 'Reading web page...';
+                } else if (toolName === 'read_file') {
+                    this.lastChatActivity = clipped ? `Reading ${clipped}...` : 'Reading file...';
+                } else {
+                    this.lastChatActivity = clipped ? `${actionLabel}: ${clipped}` : `${actionLabel}...`;
+                }
+                if (this.statusIconEl) this.statusIconEl.style.display = '';
+                this.labelEl.textContent = this.lastChatActivity;
+            }
+        },
+        updateHeader({ state, round, filesCount, toolCalls, elapsedSec }) {
+            this.syncActionsVisibility();
+            if (this.isChatUi) {
+                if (state === 'running') {
+                    if (!this.hasThinking && this.substantiveToolsCount === 0) return;
+                    this.show();
+                    if (this.statusIconEl) {
+                        this.statusIconEl.style.display = '';
+                        this.statusIconEl.className = 'thinking-spinner timeline-status-icon';
+                        this.statusIconEl.textContent = 'progress_activity';
+                    }
+                    this.labelEl.textContent = this.lastChatActivity || 'Thinking...';
+                    return;
+                }
+                if (!this.hasThinking && this.substantiveToolsCount === 0) {
+                    details.style.display = 'none';
+                    return;
+                }
+                this.show();
+                if (this.statusIconEl) {
+                    this.statusIconEl.style.display = 'none';
+                }
+                const dur = elapsedSec !== undefined ? formatElapsedDuration(elapsedSec) : '';
+                const srcPart = this.substantiveToolsCount > 0
+                    ? `Checked ${this.substantiveToolsCount} source${this.substantiveToolsCount === 1 ? '' : 's'}`
+                    : '';
+                if (state === 'interrupted') {
+                    this.labelEl.textContent = `Stopped${dur ? ' after ' + dur : ''}`;
+                } else if (this.hasThinking && srcPart) {
+                    this.labelEl.textContent = `Thought${dur ? ' for ' + dur : ''} · ${srcPart}`;
+                } else if (this.hasThinking) {
+                    this.labelEl.textContent = `Thought${dur ? ' for ' + dur : ''}`;
+                } else {
+                    this.labelEl.textContent = `${srcPart}${dur ? ' · ' + dur : ''}`;
+                }
+                return;
+            }
+
+            this.show();
+            const dur = elapsedSec !== undefined ? ` · ${formatElapsedDuration(elapsedSec)}` : '';
+            const filesPart = filesCount > 0 ? ` · ${filesCount} file${filesCount === 1 ? '' : 's'} read` : '';
+            const toolsPart = toolCalls > 0 ? ` · ${toolCalls} tool call${toolCalls === 1 ? '' : 's'}` : '';
+            if (state === 'running') {
+                this.statusIconEl.style.display = '';
+                this.statusIconEl.className = 'thinking-spinner timeline-status-icon';
+                this.statusIconEl.style.color = '';
+                this.statusIconEl.style.fontSize = '13px';
+                this.statusIconEl.textContent = 'progress_activity';
+                this.labelEl.textContent = `Running · Round ${round}${filesPart}${toolsPart}${dur}`;
+            } else if (state === 'interrupted') {
+                this.statusIconEl.style.display = 'none';
+                this.labelEl.textContent = `Paused at Round ${round}${filesPart}${toolsPart}${dur}`;
+            } else {
+                this.statusIconEl.style.display = 'none';
+                this.labelEl.textContent = `Completed ${round} round${round === 1 ? '' : 's'}${filesPart}${toolsPart}${dur}`;
+            }
+        }
+    };
+}
+
+function createRoundCardDOM(timelineObj, roundNum, initialTitle = 'Reasoning & planning...') {
+    if (!timelineObj) return null;
+    const rl = timelineObj.roundsList;
+    const isChatUi = !!timelineObj.isChatUi;
+    const wasNearBottom = (rl.scrollHeight - rl.scrollTop - rl.clientHeight) < 120;
+    if (!isChatUi) {
+        // Auto-collapse previous unpinned round cards in Agentic mode so the view stays clean while keeping every round expandable!
+        rl.querySelectorAll('details.agentic-round-card[open]').forEach(prev => {
+            prev.classList.remove('active-round');
+            if (!prev.dataset.userPinned) {
+                prev.open = false;
+            }
+        });
+    }
+
+    const card = document.createElement('details');
+    card.className = isChatUi ? 'agentic-round-card chat-flat-step' : 'agentic-round-card active-round';
+    card.open = true;
+
+    const summary = document.createElement('summary');
+    summary.className = 'round-card-summary';
+    summary.innerHTML = `
+        <div class="round-summary-left">
+            <svg class="round-row-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            <span class="thinking-spinner round-state-icon" style="font-size:12.5px;">progress_activity</span>
+            <span class="round-step-badge">Round ${roundNum}</span>
+            <span class="round-summary-title">${escapeHtml(initialTitle)}</span>
+        </div>
+        <span class="round-duration-badge"></span>
+    `;
+    summary.addEventListener('click', () => {
+        setTimeout(() => {
+            card.dataset.userPinned = card.open ? 'true' : '';
+        }, 0);
+    });
+
+    const body = document.createElement('div');
+    body.className = 'round-card-body';
+
+    const digestBox = document.createElement('div');
+    digestBox.className = 'round-digest-box';
+    digestBox.style.display = 'none';
+
+    const thinkingBox = document.createElement('div');
+    thinkingBox.className = 'round-thinking-box reasoning-content';
+    thinkingBox.style.display = 'none';
+
+    const noteBox = document.createElement('div');
+    noteBox.className = 'round-note-box';
+    noteBox.style.display = 'none';
+
+    const toolsBox = document.createElement('div');
+    toolsBox.className = 'round-tools-box';
+
+    body.appendChild(digestBox);
+    body.appendChild(thinkingBox);
+    body.appendChild(noteBox);
+    body.appendChild(toolsBox);
+
+    card.appendChild(summary);
+    card.appendChild(body);
+    rl.appendChild(card);
+    if (typeof timelineObj.syncActionsVisibility === 'function') {
+        timelineObj.syncActionsVisibility();
+    }
+    if (wasNearBottom) {
+        requestAnimationFrame(() => { rl.scrollTop = rl.scrollHeight; });
+    }
+
+    return {
+        card,
+        summary,
+        iconEl: summary.querySelector('.round-state-icon'),
+        titleEl: summary.querySelector('.round-summary-title'),
+        durEl: summary.querySelector('.round-duration-badge'),
+        digestBox,
+        thinkingBox,
+        noteBox,
+        toolsBox,
+        setTitle(text) {
+            if (text) this.titleEl.textContent = text;
+        },
+        setDigest(digestText) {
+            if (isChatUi || !digestText || !digestText.trim()) return;
+            this.digestBox.style.display = '';
+            this.digestBox.innerHTML = `<div class="round-digest-title"><span class="material-symbols-outlined" style="font-size:13px;">bookmark_added</span>Round Digest</div><div>${escapeHtml(digestText)}</div>`;
+        },
+        setThinking(markdownStr) {
+            if (!markdownStr || !markdownStr.trim()) return;
+            if (typeof timelineObj.markThinking === 'function') timelineObj.markThinking();
+            else timelineObj.show();
+            const nearBottom = (rl.scrollHeight - rl.scrollTop - rl.clientHeight) < 120;
+            this.thinkingBox.style.display = '';
+            this.thinkingBox.innerHTML = marked.parse(stripToolCallsFromText(markdownStr));
+            this.thinkingBox.scrollTop = this.thinkingBox.scrollHeight;
+            if (nearBottom) rl.scrollTop = rl.scrollHeight;
+        },
+        setNote(markdownStr) {
+            if (!markdownStr || !markdownStr.trim()) {
+                this.noteBox.style.display = 'none';
+                this.noteBox.innerHTML = '';
+                return;
+            }
+            if (!isChatUi) timelineObj.show();
+            this.noteBox.style.display = '';
+            renderMarkdownContent(markdownStr, this.noteBox);
+        },
+        appendToolOutputPreview(label, outputStr) {
+            if (typeof outputStr !== 'string' || outputStr.length === 0) return;
+            const linesCount = outputStr.split('\n').length;
+            const previewSlice = outputStr.length > 6000
+                ? (outputStr.slice(0, 6000) + `\n... [${outputStr.length - 6000} more chars]`)
+                : outputStr;
+            const shouldHighlight = (typeof MoecherSyntax !== 'undefined') &&
+                (/^(?:read_file|write_file|edit_file)\b/i.test(label || '') || /^(?:diff --git |@@\s+-\d+|\s*\d+:\s+\S)/m.test(previewSlice));
+            const renderedPreview = shouldHighlight
+                ? MoecherSyntax.highlight(previewSlice, '')
+                : escapeHtml(previewSlice);
+            const outDetails = document.createElement('details');
+            outDetails.className = 'round-tool-output-details';
+            outDetails.innerHTML = `
+                <summary>
+                    <span class="material-symbols-outlined" style="font-size:14px;">terminal</span>
+                    <span>${escapeHtml(label)} (${linesCount} line${linesCount === 1 ? '' : 's'}, ${outputStr.length.toLocaleString()} chars)</span>
+                </summary>
+                <pre class="round-tool-output-pre">${renderedPreview}</pre>
+            `;
+            this.toolsBox.appendChild(outDetails);
+        },
+        complete(status, titleText, durationMs) {
+            this.card.classList.remove('active-round');
+            if (titleText) {
+                this.titleEl.innerHTML = formatTimelineSemanticHtml(titleText);
+            }
+            if (durationMs !== undefined && durationMs > 0) {
+                this.durEl.textContent = `${(durationMs / 1000).toFixed(1)}s`;
+            } else {
+                this.durEl.textContent = '';
+            }
+            if (this.iconEl) {
+                this.iconEl.style.display = 'none';
+            }
+        }
+    };
+}
+
+function classifySecurityAccentClass(rawText) {
+    if (!rawText || typeof rawText !== 'string') return '';
+    const s = rawText.trim();
+    if (!s) return '';
+    if (/\b(?:Ruled\s+Out|Verified\s+Safe|Confirmed\s+Safe|PoC\s+PASSING|Critic\s*→\s*DISPROVE|Greenlight)\b/i.test(s) || /^✓/.test(s)) {
+        return 'sev-fg-safe';
+    }
+    if (/\bLocked\s+Finding\s*\(\s*Critical\s*\)|\[Critical\]|\(\s*Critical\s*\)/i.test(s)) {
+        return 'sev-fg-critical';
+    }
+    if (/\bLocked\s+Finding\s*\(\s*High\s*\)|\[High\]|\(\s*High\s*\)/i.test(s)) {
+        return 'sev-fg-high';
+    }
+    if (/\bLocked\s+Finding\s*\(\s*Medium\s*\)|\[Medium\]|\(\s*Medium\s*\)/i.test(s)) {
+        return 'sev-fg-medium';
+    }
+    if (/\bLocked\s+Finding\b/i.test(s)) {
+        return 'sev-fg-high';
+    }
+    return '';
+}
+
+function formatTimelineSemanticHtml(rawText) {
+    if (!rawText || typeof rawText !== 'string') return '';
+    const tokenRe = /(\[(?:PoC\s+PASSING|Critic\s*→\s*DISPROVE)\]|\bRuled\s+Out\s*\(Safe\)|\bVerified\s+Safe\b)|(\bLocked\s+Finding\s*\(\s*Critical\s*\)|\[Critical\])|(\bLocked\s+Finding\s*\(\s*High\s*\)|\[Critic\s*→\s*(?:KEEP|REFINE|MODIFY)\]|\[High\])|(\bLocked\s+Finding\s*\(\s*Medium\s*\)|\[Medium\])|(\bLocked\s+Finding(?:\s*\([^)]*\))?)/gi;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(rawText)) !== null) {
+        if (m.index > last) out += escapeHtml(rawText.slice(last, m.index));
+        const cls = m[1] ? 'sev-fg-safe'
+            : m[2] ? 'sev-fg-critical'
+            : m[3] ? 'sev-fg-high'
+            : m[4] ? 'sev-fg-medium'
+            : 'sev-fg-high';
+        out += `<span class="${cls}">${escapeHtml(m[0])}</span>`;
+        last = tokenRe.lastIndex;
+    }
+    if (last < rawText.length) out += escapeHtml(rawText.slice(last));
+    return out;
+}
+
+async function fetchSessionsList(event) {
+    if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+    }
+    try {
+        const res = await fetch(`${getApiBase()}/api/sessions`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && Array.isArray(data.sessions)) {
+            renderSessionsListUI(data.sessions);
+        }
+    } catch (_) {}
+}
+
+function renderSessionsListUI(sessions) {
+    const container = document.getElementById('sessions-list-container');
+    if (!container) return;
+    if (!sessions || sessions.length === 0) {
+        container.innerHTML = '<div class="sessions-empty-hint">No saved sessions yet.</div>';
+        return;
+    }
+    container.innerHTML = '';
+    for (const s of sessions) {
+        let effectiveStatus = s.status || 'completed';
+        if (effectiveStatus === 'in_progress' && (!isGenerating || s.id !== currentSessionId)) {
+            effectiveStatus = 'interrupted';
+        }
+        const item = document.createElement('div');
+        item.className = 'session-item' + (s.id === currentSessionId ? ' active' : '');
+        const roundInfo = s.round > 0 ? `Round ${s.round}` : '1 turn';
+        const statusLabel = effectiveStatus === 'in_progress'
+            ? 'Running'
+            : (effectiveStatus === 'interrupted' ? `Paused (${roundInfo})` : roundInfo);
+        const relTime = formatRelativeTimeShort(s.updated_at);
+        item.innerHTML = `
+            <div class="session-item-main" title="${escapeHtml(s.title || 'Session')}">
+                <div class="session-item-title-row">
+                    <span class="session-status-dot ${escapeHtml(effectiveStatus)}"></span>
+                    <span class="session-item-title">${escapeHtml(s.title || 'Untitled Session')}</span>
+                </div>
+                <div class="session-item-meta">${escapeHtml(statusLabel)}${s.files_inspected_count > 0 ? ` • ${s.files_inspected_count} files` : ''}${relTime ? ` • ${escapeHtml(relTime)}` : ''}</div>
+            </div>
+            <button type="button" class="session-delete-btn" title="Delete saved session">
+                <span class="material-symbols-outlined" style="font-size:15px;">close</span>
+            </button>
+        `;
+        item.addEventListener('click', () => {
+            if (isGenerating && s.id === currentSessionId) return;
+            loadSavedSession(s.id);
+        });
+        const delBtn = item.querySelector('.session-delete-btn');
+        if (delBtn) {
+            delBtn.addEventListener('click', (ev) => deleteSavedSession(s.id, ev));
+        }
+        container.appendChild(item);
+    }
+}
+
+async function saveSessionCheckpoint(extra = {}) {
+    if (!currentSessionId) {
+        currentSessionId = generateSessionId();
+        currentSessionCreatedAt = Date.now();
+    }
+    const payload = Object.assign({
+        id: currentSessionId,
+        title: currentSessionTitle || 'Chat Session',
+        created_at: currentSessionCreatedAt || Date.now(),
+        model: currentModelName || currentModelId || '',
+        llm_provider: currentLlmProvider || 'local',
+        chat_history: chatHistory,
+        turns_ui: currentSessionTurnsUI,
+        session_stats: sessionStats,
+        fact_ledger: activeTurnCompactionState.factLedger || [],
+        compaction_state: {
+            turnStartIdx: activeTurnCompactionState.turnStartIdx || 0,
+            compactedUpToIdx: activeTurnCompactionState.compactedUpToIdx || 0,
+            compactedUpToRound: activeTurnCompactionState.compactedUpToRound || 0,
+            frozenLedgerText: activeTurnCompactionState.frozenLedgerText || ''
+        }
+    }, extra);
+
+    try {
+        await fetch(`${getApiBase()}/api/sessions/${encodeURIComponent(currentSessionId)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        fetchSessionsList();
+    } catch (e) {
+        console.warn('[Session Store] Checkpoint save failed:', e);
+    }
+}
+
+async function deleteSavedSession(sessionId, event) {
+    if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+    }
+    try {
+        await fetch(`${getApiBase()}/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+        if (sessionId === currentSessionId && !isGenerating) {
+            startNewChatSession();
+        } else {
+            fetchSessionsList();
+        }
+    } catch (_) {}
+}
+
+function appendAuditExportBarDOM(parentEl, sessionId) {
+    if (!parentEl || !sessionId) return;
+    const prev = parentEl.querySelector('.audit-export-bar');
+    if (prev) prev.remove();
+    const base = `${getApiBase()}/api/audit/export/${encodeURIComponent(sessionId)}`;
+    const bar = document.createElement('div');
+    bar.className = 'audit-export-bar';
+    bar.innerHTML = `
+        <span class="audit-export-label">Export report:</span>
+        <a class="audit-export-btn" href="${base}/md" download="security_audit_${escapeHtml(sessionId)}.md">Markdown (.md)</a>
+        <a class="audit-export-btn" href="${base}/sarif" download="security_audit_${escapeHtml(sessionId)}.sarif">SARIF (.sarif)</a>
+        <a class="audit-export-btn" href="${base}/html" download="security_audit_${escapeHtml(sessionId)}.html">HTML</a>
+        <a class="audit-export-btn" href="${base}/pdf" target="_blank" rel="noopener">PDF</a>
+    `;
+    parentEl.appendChild(bar);
+}
+
+function appendAuditStageDividerDOM(timelineObj, stageLabel, rightBadgeText = '') {
+    if (!timelineObj || !timelineObj.roundsList) return null;
+    timelineObj.show();
+    const div = document.createElement('div');
+    div.className = 'audit-stage-divider';
+    div.innerHTML = `
+        <span class="audit-stage-divider-left">${escapeHtml(stageLabel)}</span>
+        ${rightBadgeText ? `<span class="audit-finding-pill">${escapeHtml(rightBadgeText)}</span>` : ''}
+    `;
+    timelineObj.roundsList.appendChild(div);
+    return div;
+}
+
+function appendResumeBannerDOM(parentEl, doc) {
+    const existing = document.getElementById('active-session-resume-banner');
+    if (existing) existing.remove();
+    const banner = document.createElement('div');
+    banner.className = 'session-resume-banner';
+    banner.id = 'active-session-resume-banner';
+    const nextRound = (doc.round || 0) + 1;
+    const filesInfo = doc.files_inspected_count > 0 ? `, ${doc.files_inspected_count} files inspected` : '';
+    const ledgerCount = Array.isArray(doc.fact_ledger) ? doc.fact_ledger.length : 0;
+    const ledgerInfo = ledgerCount > 0 ? `, ${ledgerCount} round digests saved` : '';
+    banner.innerHTML = `
+        <div class="session-resume-info">
+            <span class="material-symbols-outlined">pause_circle</span>
+            <span><b>Session paused at Step ${doc.round || 1}</b> (${doc.tool_calls_count || 0} tool calls${filesInfo}${ledgerInfo}). Ready to continue where it left off.</span>
+        </div>
+        <button type="button" class="session-resume-btn">
+            <span class="material-symbols-outlined" style="font-size:17px;">play_arrow</span>
+            <span>Resume from Step ${nextRound}</span>
+        </button>
+    `;
+    banner.querySelector('.session-resume-btn').addEventListener('click', () => {
+        if (isGenerating) return;
+        sendMessage({ resumeCheckpoint: doc });
+    });
+    parentEl.appendChild(banner);
+}
+
+async function loadSavedSession(sessionId) {
+    if (isGenerating) {
+        stopGeneration();
+    }
+    try {
+        const res = await fetch(`${getApiBase()}/api/sessions/${encodeURIComponent(sessionId)}`);
+        if (!res.ok) {
+            showToast('Unable to load saved session.', 'warn');
+            return;
+        }
+        const doc = await res.json();
+        currentSessionId = doc.id || sessionId;
+        currentSessionCreatedAt = doc.created_at || Date.now();
+        currentSessionTitle = doc.title || 'Chat Session';
+        chatHistory = Array.isArray(doc.chat_history) ? doc.chat_history : [];
+        currentSessionTurnsUI = Array.isArray(doc.turns_ui) ? doc.turns_ui : [];
+        if (doc.session_stats && typeof doc.session_stats === 'object') {
+            sessionStats = Object.assign(sessionStats, doc.session_stats);
+            updateStatsUI(null);
+        }
+        const cs = doc.compaction_state || {};
+        activeTurnCompactionState = {
+            active: false,
+            turnStartIdx: cs.turnStartIdx || 0,
+            compactedUpToIdx: cs.compactedUpToIdx || 0,
+            compactedUpToRound: cs.compactedUpToRound || 0,
+            frozenLedgerText: cs.frozenLedgerText || '',
+            factLedger: Array.isArray(doc.fact_ledger) ? doc.fact_ledger : []
+        };
+
+        messagesContainer.innerHTML = '';
+        if (welcomeScreen) {
+            welcomeScreen.style.display = 'none';
+            messagesContainer.appendChild(welcomeScreen);
+        }
+
+        let lastAssistantDiv = null;
+        if (currentSessionTurnsUI.length > 0) {
+            // Pair saved user turns with any image_url payloads stored in chatHistory
+            const savedUserImages = [];
+            for (const m of chatHistory) {
+                if (!m || m.role !== 'user') continue;
+                let foundDataUrl = '';
+                if (Array.isArray(m.content)) {
+                    for (const part of m.content) {
+                        if (part && part.type === 'image_url' && part.image_url && part.image_url.url) {
+                            foundDataUrl = part.image_url.url;
+                            break;
+                        }
+                    }
+                }
+                savedUserImages.push(foundDataUrl);
+            }
+            for (let ti = 0; ti < currentSessionTurnsUI.length; ti++) {
+                const t = currentSessionTurnsUI[ti];
+                const restoredUrl = savedUserImages[ti] || '';
+                const restoredImg = restoredUrl
+                    ? {
+                        dataUrl: restoredUrl,
+                        filename: (t.imageMeta && t.imageMeta.filename) || 'image.png',
+                        filesize: (t.imageMeta && t.imageMeta.filesize) || ''
+                    }
+                    : null;
+                appendMessage('user', t.userText || '', restoredImg, !!t.wasVoice);
+                const aDiv = createMessageContainer('assistant');
+                messagesContainer.appendChild(aDiv);
+                lastAssistantDiv = aDiv;
+                const roundsArr = (t.assistant && Array.isArray(t.assistant.rounds)) ? t.assistant.rounds : [];
+                const finalTxt = (t.assistant && t.assistant.finalContent) ? t.assistant.finalContent : '';
+                const isInterruptedLast = (ti === currentSessionTurnsUI.length - 1) &&
+                                          (doc.status === 'in_progress' || doc.status === 'interrupted');
+                const savedTurnMode = (doc.is_security_audit || (t.assistant && t.assistant.mode === 'agentic')) ? 'agentic' : 'chat';
+                const tl = createAgenticTimelineDOM(aDiv, isInterruptedLast || !finalTxt, savedTurnMode);
+                if (roundsArr.length > 0) {
+                    for (const rItem of roundsArr) {
+                        const rTools = Array.isArray(rItem.tools) ? rItem.tools : [];
+                        const nonMinnieTools = rTools.filter(tr => {
+                            const tn = tr && tr.name ? tr.name : '';
+                            return tn !== 'minnie_express' && tn !== 'set_expression' && tn !== 'avatar_expression' && tn !== 'express_emotion' && tn !== 'minnie_emotion';
+                        });
+                        if (savedTurnMode === 'chat' && !rItem.thinking && !rItem.note && nonMinnieTools.length === 0) {
+                            continue;
+                        }
+                        const rc = createRoundCardDOM(tl, rItem.round || 1, rItem.title || `Round ${rItem.round || 1}`);
+                        if (rItem.digest) rc.setDigest(rItem.digest);
+                        if (rItem.thinking) rc.setThinking(rItem.thinking);
+                        if (rItem.note) rc.setNote(rItem.note);
+                        const toolsToRender = savedTurnMode === 'chat' ? nonMinnieTools : rTools;
+                        for (const toolRec of toolsToRender) {
+                            if (typeof tl.markToolActivity === 'function') {
+                                tl.markToolActivity(toolRec.name || '', toolRec.label || 'Completed', toolRec.target || '');
+                            }
+                            const recLbl = toolRec.label || 'Completed';
+                            const recSecCls = classifySecurityAccentClass(recLbl);
+                            rc.toolsBox.insertAdjacentHTML('beforeend', `
+                                <div class="tool-activity-block completed">
+                                    <span class="material-symbols-outlined tool-done-icon">${escapeHtml(toolRec.icon || 'done')}</span>
+                                    <span class="tool-action-label${recSecCls ? ' ' + recSecCls : ''}">${escapeHtml(recLbl)}</span>
+                                    <span class="tool-target-subtle">${formatToolTargetHtml(toolRec.target || '')}</span>
+                                </div>
+                            `);
+                            if (toolRec.outputPreview) {
+                                rc.appendToolOutputPreview(`${toolRec.name || 'tool'} output`, toolRec.outputPreview);
+                            }
+                        }
+                        rc.complete(rItem.status || 'done', rItem.title || `Round ${rItem.round || 1}`, rItem.durationMs || 0);
+                        rc.card.open = savedTurnMode === 'chat';
+                    }
+                    tl.updateHeader({
+                        state: isInterruptedLast ? 'interrupted' : 'completed',
+                        round: roundsArr.length,
+                        filesCount: doc.files_inspected_count || 0,
+                        toolCalls: doc.tool_calls_count || 0,
+                        elapsedSec: (t.assistant && t.assistant.elapsedSec) ? t.assistant.elapsedSec : undefined
+                    });
+                }
+                const mainEl = document.createElement('div');
+                mainEl.className = 'final-response-container';
+                aDiv.querySelector('.msg-content').appendChild(mainEl);
+                if (finalTxt) {
+                    renderMarkdownContent(finalTxt, mainEl);
+                    if (doc.is_security_audit && doc.has_audit_exports) {
+                        appendAuditExportBarDOM(mainEl, currentSessionId);
+                    }
+                    const fallbackInfMeta = (t.assistant && t.assistant.inferenceMeta) ? t.assistant.inferenceMeta : {
+                        backend: (doc.llm_provider && doc.llm_provider !== 'local') ? `Hybrid Cloud (${doc.llm_provider})` : 'Local GPU',
+                        isCloud: !!(doc.llm_provider && doc.llm_provider !== 'local'),
+                        provider: doc.llm_provider || 'local',
+                        modelName: doc.model || currentModelName || 'Local Model',
+                        mode: savedTurnMode === 'agentic' ? (doc.is_security_audit ? 'Agentic (Security Audit)' : 'Agentic') : 'Chat',
+                        elapsedSec: (t.assistant && t.assistant.elapsedSec) ? Number(Number(t.assistant.elapsedSec).toFixed(2)) : undefined
+                    };
+                    attachAssistantMessageActions(aDiv, finalTxt, fallbackInfMeta);
+                }
+            }
+        } else {
+            // Fallback reconstruction directly from chatHistory
+            for (const m of chatHistory) {
+                if (m.role === 'user' && typeof m.content === 'string' && !m.content.startsWith('[') && !m.content.startsWith('Continue writing')) {
+                    appendMessage('user', m.content);
+                } else if (m.role === 'assistant' && m.content && !m.tool_calls) {
+                    appendMessage('assistant', m.content);
+                }
+            }
+        }
+
+        const canResumeNow = (doc.status === 'in_progress' || doc.status === 'interrupted' || doc.can_resume);
+        if (canResumeNow) {
+            loadedResumableSession = doc;
+            appendResumeBannerDOM(lastAssistantDiv ? lastAssistantDiv.querySelector('.msg-content') : messagesContainer, doc);
+        } else {
+            loadedResumableSession = null;
+        }
+        fetchSessionsList();
+        messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+    } catch (e) {
+        console.error('[Session Store] Failed to load session:', e);
+    }
+}
+
+function startNewChatSession() {
+    currentSessionId = null;
+    currentSessionCreatedAt = 0;
+    currentSessionTitle = '';
+    currentSessionTurnsUI = [];
+    loadedResumableSession = null;
+    activeTurnCompactionState = {
+        active: false,
+        turnStartIdx: 0,
+        compactedUpToIdx: 0,
+        compactedUpToRound: 0,
+        frozenLedgerText: '',
+        factLedger: []
+    };
+    clearChat();
+    fetchSessionsList();
+}
+
 function clearChat() {
     stopGeneration();
+    currentSessionId = null;
+    currentSessionCreatedAt = 0;
+    currentSessionTitle = '';
+    currentSessionTurnsUI = [];
+    loadedResumableSession = null;
+    activeTurnCompactionState = {
+        active: false,
+        turnStartIdx: 0,
+        compactedUpToIdx: 0,
+        compactedUpToRound: 0,
+        frozenLedgerText: '',
+        factLedger: []
+    };
     const apiBase = getApiBase();
     fetch(`${apiBase}/api/kv/reset`, { method: 'POST' })
         .then(r => r.ok ? r.json() : null)
@@ -491,7 +1347,14 @@ const previewToggleBtn = document.getElementById('preview-toggle-btn');
 const previewIframe = document.getElementById('preview-iframe');
 const previewEmptyState = document.getElementById('preview-empty-state');
 const previewCodeEditor = document.getElementById('preview-code-editor');
+const editorHighlightLayer = document.getElementById('editor-highlight-layer');
+const editorHighlightCode = document.getElementById('editor-highlight-code');
+const editorActiveLineBand = document.getElementById('editor-active-line-band');
+const editorFileBadge = document.getElementById('editor-file-badge');
 const editorLineNumbers = document.getElementById('editor-line-numbers');
+
+let editorActiveLang = '';
+let editorHighlightRange = null; // { startLine: number, endLine: number } | null
 const editorDocSize = document.getElementById('editor-doc-size');
 const docStatusBadge = document.getElementById('doc-status-badge');
 const consoleOutput = document.getElementById('console-output');
@@ -786,7 +1649,23 @@ function togglePreviewBg() {
 }
 
 function loadHtmlIntoPreview(htmlCode, autoSwitchTab = true) {
-    currentHtmlCode = htmlCode || '';
+    let incoming = htmlCode || '';
+    if (typeof incoming === 'string' && (/<!doctype\s+html/i.test(incoming) || /<html[\s>]/i.test(incoming))) {
+        incoming = sanitizePreviewPayload(incoming);
+    } else if (typeof incoming === 'string') {
+        incoming = incoming.replace(/"\s*\}\s*\}\s*(?:\{\s*"(?:name|tool|function)"[\s\S]*)?$/, '').replace(/"\s*\}\s*$/, '');
+    }
+    currentHtmlCode = incoming;
+    editorActiveLang = 'html';
+    editorHighlightRange = null;
+    if (editorFileBadge) {
+        editorFileBadge.textContent = '';
+        editorFileBadge.classList.add('hidden');
+    }
+    const pTitleEl = previewPanel ? previewPanel.querySelector('.preview-title') : null;
+    if (pTitleEl) pTitleEl.textContent = 'Live Preview';
+    const pLogoEl = previewPanel ? previewPanel.querySelector('.preview-logo-icon') : null;
+    if (pLogoEl) pLogoEl.textContent = 'web_asset';
     if (!isPreviewOpen) openPreviewPanel();
 
     if (previewCodeEditor) {
@@ -981,6 +1860,96 @@ function previewLatestHtmlSnippet() {
     }
 }
 
+function sanitizePreviewPayload(rawInput) {
+    if (!rawInput || typeof rawInput !== 'string') return '';
+    let s = rawInput.trim();
+    if (!s) return '';
+
+    // 1. If payload contains a full HTML document (even preceded by stray JS/JSON tool fragments like `..."}} {"name":"write_file"...`),
+    //    isolate ONLY the HTML document from `<!DOCTYPE html` (or `<html`) through `</html>` so raw code never renders above the scene!
+    const docIdx = s.search(/<!doctype\s+html/i);
+    const htmlTagIdx = s.search(/<html[\s>]/i);
+    const startIdx = (docIdx !== -1 && (htmlTagIdx === -1 || docIdx <= htmlTagIdx)) ? docIdx : htmlTagIdx;
+    if (startIdx !== -1) {
+        let htmlPart = s.slice(startIdx);
+        // Unescape if the HTML slice came out of a JSON-escaped string (`\"`, `\n`)
+        if (htmlPart.includes('\\"') && !/<html[^>]*="/i.test(htmlPart)) {
+            htmlPart = htmlPart
+                .replace(/\\n/g, '\n')
+                .replace(/\\r/g, '\r')
+                .replace(/\\t/g, '\t')
+                .replace(/\\"/g, '"')
+                .replace(/\\\\/g, '\\');
+        }
+        const closeHtmlMatch = htmlPart.match(/<\/html\s*>/gi);
+        if (closeHtmlMatch) {
+            const lastClose = htmlPart.toLowerCase().lastIndexOf('</html>');
+            if (lastClose !== -1) {
+                htmlPart = htmlPart.slice(0, lastClose + 7);
+            }
+        } else {
+            // Strip any trailing JSON closing tokens (`"}}`) on truncated streams
+            htmlPart = htmlPart.replace(/"\s*\}\s*\}?\s*$/, '');
+        }
+        return htmlPart.trim();
+    }
+
+    // 2. If payload is pure Three.js `createModel(...)` / `THREE.*` code without HTML markup,
+    //    wrap it in a clean full-bleed WebGL canvas runner so Live Preview shows ONLY the 3D scene (never raw JS text)!
+    const strippedJs = s.replace(/"\s*\}\s*\}\s*(?:\{\s*"(?:name|tool|function)"[\s\S]*)?$/, '').replace(/"\s*\}\s*$/, '').trim();
+    if (!/<(?:body|div|canvas|svg|main|section|table|form|h[1-6])\b/i.test(strippedJs) && is3DContent(strippedJs)) {
+        const b64Js = btoa(unescape(encodeURIComponent(strippedJs)));
+        return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0b1017}canvas{display:block;width:100%;height:100%}</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"><\/script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"><\/script>
+</head>
+<body>
+<script>
+(function(){
+  const THREE = window.THREE || (window.parent && window.parent.THREE);
+  if (!THREE) return;
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0f1722);
+  const camera = new THREE.PerspectiveCamera(50, innerWidth / (innerHeight || 1), 0.1, 20000);
+  camera.position.set(0, 8, 26);
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  document.body.appendChild(renderer.domElement);
+  const controls = THREE.OrbitControls ? new THREE.OrbitControls(camera, renderer.domElement) : null;
+  if (controls) { controls.enableDamping = true; controls.dampingFactor = 0.05; }
+  const helpers = {
+    createPart(name, geo, mat, parent) { const m = new THREE.Mesh(geo, mat); m.name = name || 'part'; (parent || scene).add(m); return m; }
+  };
+  try {
+    const src = decodeURIComponent(escape(atob('${b64Js}')));
+    const fn = new Function('scene', 'THREE', 'inputImage', 'helpers', src + '\\nif (typeof createModel === "function") return createModel(scene, THREE, inputImage, helpers);');
+    fn(scene, THREE, null, helpers);
+  } catch (e) { console.error(e); }
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / (innerHeight || 1);
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+  (function loop(){
+    requestAnimationFrame(loop);
+    if (scene.userData && typeof scene.userData.animate === 'function') { try { scene.userData.animate(); } catch (_) {} }
+    if (controls) controls.update();
+    renderer.render(scene, camera);
+  })();
+})();
+<\/script>
+</body>
+</html>`;
+    }
+
+    return s;
+}
+
 function renderPreviewIframe(htmlCode) {
     if (!previewIframe) return;
 
@@ -1042,12 +2011,12 @@ function renderPreviewIframe(htmlCode) {
 </script>
 `;
 
-    let finalHtml = htmlCode;
+    let finalHtml = sanitizePreviewPayload(htmlCode);
     const injectContent = consoleBridge + (!finalHtml.includes('type="importmap"') && !finalHtml.includes("type='importmap'") ? importMap : '');
-    if (finalHtml.includes('<head>')) {
-        finalHtml = finalHtml.replace('<head>', '<head>' + injectContent);
-    } else if (finalHtml.includes('<html>')) {
-        finalHtml = finalHtml.replace('<html>', '<html><head>' + injectContent + '</head>');
+    if (/<head[\s>]/i.test(finalHtml)) {
+        finalHtml = finalHtml.replace(/<head([^>]*)>/i, '<head$1>' + injectContent);
+    } else if (/<html[\s>]/i.test(finalHtml)) {
+        finalHtml = finalHtml.replace(/<html([^>]*)>/i, '<html$1><head>' + injectContent + '</head>');
     } else {
         finalHtml = injectContent + finalHtml;
     }
@@ -1092,6 +2061,9 @@ function setupCodeEditor() {
     if (!previewCodeEditor) return;
 
     previewCodeEditor.addEventListener('input', () => {
+        if (editorHighlightRange) {
+            editorHighlightRange = null;
+        }
         updateEditorLineNumbers();
         if (docStatusBadge) {
             docStatusBadge.textContent = 'Modified';
@@ -1102,6 +2074,10 @@ function setupCodeEditor() {
     previewCodeEditor.addEventListener('scroll', () => {
         if (editorLineNumbers) {
             editorLineNumbers.scrollTop = previewCodeEditor.scrollTop;
+        }
+        if (editorHighlightLayer) {
+            editorHighlightLayer.scrollTop = previewCodeEditor.scrollTop;
+            editorHighlightLayer.scrollLeft = previewCodeEditor.scrollLeft;
         }
     });
 
@@ -1116,19 +2092,104 @@ function setupCodeEditor() {
             updateEditorLineNumbers();
         }
     });
+
+    updateEditorLineNumbers();
+}
+
+function syncEditorHighlightBand(lineCount) {
+    if (!editorActiveLineBand || !previewCodeEditor) return;
+    if (!editorHighlightRange || !editorHighlightRange.startLine || editorHighlightRange.startLine < 1 || lineCount < 1) {
+        editorActiveLineBand.classList.add('hidden');
+        return;
+    }
+    const sL = Math.max(1, Math.min(editorHighlightRange.startLine, lineCount));
+    const eL = Math.max(sL, Math.min(editorHighlightRange.endLine || sL, lineCount));
+    const cs = window.getComputedStyle(previewCodeEditor);
+    const lh = parseFloat(cs.lineHeight) || 20.4;
+    const padTop = parseFloat(cs.paddingTop) || 12;
+    editorActiveLineBand.style.top = `${padTop + (sL - 1) * lh}px`;
+    editorActiveLineBand.style.height = `${Math.max(1, eL - sL + 1) * lh}px`;
+    if (editorHighlightLayer) {
+        const w = Math.max(editorHighlightLayer.scrollWidth || 0, editorHighlightLayer.clientWidth || 0);
+        editorActiveLineBand.style.width = w > 0 ? `${w}px` : '100%';
+    }
+    editorActiveLineBand.classList.remove('hidden');
+}
+
+function scrollEditorToLineRange(startLine, endLine) {
+    if (!previewCodeEditor || !startLine || startLine < 1) return;
+    const val = previewCodeEditor.value || '';
+    const lines = val.split('\n');
+    const total = Math.max(1, lines.length);
+    const sL = Math.max(1, Math.min(startLine, total));
+    const eL = Math.max(sL, Math.min(endLine || sL, total));
+
+    // Place textarea caret at beginning of startLine without obscuring syntax colors
+    let charOffset = 0;
+    for (let i = 0; i < sL - 1 && i < lines.length; i++) {
+        charOffset += lines[i].length + 1;
+    }
+    try {
+        previewCodeEditor.setSelectionRange(charOffset, charOffset);
+    } catch (_) {}
+
+    const cs = window.getComputedStyle(previewCodeEditor);
+    const lh = parseFloat(cs.lineHeight) || 20.4;
+    const padTop = parseFloat(cs.paddingTop) || 12;
+    const rangeHeight = Math.max(1, eL - sL + 1) * lh;
+    const viewportH = previewCodeEditor.clientHeight || 420;
+    const leadOffset = Math.max(36, Math.min(140, (viewportH - Math.min(rangeHeight, viewportH * 0.65)) * 0.28));
+    const targetTop = Math.max(0, padTop + (sL - 1) * lh - leadOffset);
+
+    previewCodeEditor.scrollTop = targetTop;
+    previewCodeEditor.scrollLeft = 0;
+    if (editorLineNumbers) editorLineNumbers.scrollTop = previewCodeEditor.scrollTop;
+    if (editorHighlightLayer) {
+        editorHighlightLayer.scrollTop = previewCodeEditor.scrollTop;
+        editorHighlightLayer.scrollLeft = 0;
+    }
+    syncEditorHighlightBand(total);
 }
 
 function updateEditorLineNumbers() {
     if (!previewCodeEditor || !editorLineNumbers) return;
-    const lines = previewCodeEditor.value.split('\n');
+    const val = previewCodeEditor.value || '';
+    const lines = val.split('\n');
     const lineCount = lines.length;
-    let numbersText = '';
-    for (let i = 1; i <= lineCount; i++) {
-        numbersText += i + '\n';
+    if (editorHighlightRange && editorHighlightRange.startLine >= 1) {
+        const sL = Math.max(1, Math.min(editorHighlightRange.startLine, lineCount));
+        const eL = Math.max(sL, Math.min(editorHighlightRange.endLine || sL, lineCount));
+        let htmlNums = '';
+        for (let i = 1; i <= lineCount; i++) {
+            if (i >= sL && i <= eL) {
+                htmlNums += `<span class="ln-active">${i}</span>\n`;
+            } else {
+                htmlNums += i + '\n';
+            }
+        }
+        editorLineNumbers.innerHTML = htmlNums;
+    } else {
+        let numbersText = '';
+        for (let i = 1; i <= lineCount; i++) {
+            numbersText += i + '\n';
+        }
+        editorLineNumbers.textContent = numbersText;
     }
-    editorLineNumbers.textContent = numbersText;
+    if (editorHighlightCode && typeof MoecherSyntax !== 'undefined') {
+        if (!val) {
+            editorHighlightCode.innerHTML = '';
+        } else {
+            const edLang = editorActiveLang || MoecherSyntax.detectLang(val) || 'html';
+            editorHighlightCode.innerHTML = MoecherSyntax.highlight(val, edLang) + (val.endsWith('\n') ? ' ' : '');
+        }
+        if (editorHighlightLayer) {
+            editorHighlightLayer.scrollTop = previewCodeEditor.scrollTop;
+            editorHighlightLayer.scrollLeft = previewCodeEditor.scrollLeft;
+        }
+    }
+    syncEditorHighlightBand(lineCount);
     if (editorDocSize) {
-        editorDocSize.textContent = `${lineCount} lines (${(previewCodeEditor.value.length / 1024).toFixed(1)} KB)`;
+        editorDocSize.textContent = `${lineCount} lines (${(val.length / 1024).toFixed(1)} KB)`;
     }
 }
 
@@ -1169,6 +2230,12 @@ function copyEditorCode() {
 
 function clearEditorCode() {
     if (!previewCodeEditor) return;
+    editorActiveLang = '';
+    editorHighlightRange = null;
+    if (editorFileBadge) {
+        editorFileBadge.textContent = '';
+        editorFileBadge.classList.add('hidden');
+    }
     previewCodeEditor.value = '';
     updateEditorLineNumbers();
     currentHtmlCode = '';
@@ -1547,11 +2614,732 @@ function createYouTubePlayerHtml(videoId, title = 'YouTube Video') {
 </html>`;
 }
 
+// Zero-dependency single-pass lexical syntax highlighter (Chat Code Blocks, Tool Previews & Code Editor)
+const MoecherSyntax = (function() {
+    const CLIKE_KEYWORDS = new Set([
+        'abstract', 'as', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'constexpr',
+        'continue', 'debugger', 'default', 'defer', 'delete', 'do', 'dyn', 'else', 'enum', 'export',
+        'extends', 'extern', 'fallthrough', 'final', 'finally', 'fn', 'for', 'friend', 'from', 'func',
+        'function', 'go', 'goto', 'if', 'impl', 'implements', 'import', 'in', 'inline', 'instanceof',
+        'interface', 'internal', 'let', 'loop', 'match', 'mod', 'move', 'mut', 'namespace', 'native',
+        'new', 'noexcept', 'of', 'operator', 'override', 'package', 'private', 'protected', 'pub',
+        'public', 'readonly', 'record', 'ref', 'register', 'return', 'sealed', 'select', 'self',
+        'sizeof', 'static', 'static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast', 'struct',
+        'super', 'switch', 'synchronized', 'template', 'this', 'throw', 'throws', 'trait', 'transient',
+        'try', 'type', 'typedef', 'typeof', 'typename', 'unsafe', 'use', 'using', 'val', 'var',
+        'virtual', 'volatile', 'where', 'while', 'yield', '__global__', '__device__', '__host__', '__shared__'
+    ]);
+    const CLIKE_LITERALS = new Set([
+        'true', 'false', 'null', 'undefined', 'nullptr', 'nil', 'NaN', 'Infinity', 'None', 'True', 'False'
+    ]);
+    const CLIKE_TYPES = new Set([
+        'int', 'long', 'double', 'float', 'bool', 'boolean', 'char', 'void', 'byte', 'short', 'auto',
+        'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t', 'uint8_t', 'uint16_t', 'uint32_t',
+        'uint64_t', 'int8_t', 'int16_t', 'int32_t', 'int64_t', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize',
+        'i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'f16', 'f32', 'f64', 'str', 'string', 'String',
+        'Object', 'Number', 'Boolean', 'Symbol', 'BigInt', 'Map', 'Set', 'List', 'Array', 'Optional',
+        'Promise', 'Error', 'Exception', 'RuntimeException', 'Result', 'Option', 'Vec', 'Box', 'Arc',
+        'Rc', 'Mutex', 'any', 'unknown', 'never', 'std', 'cudaError_t', 'cudaStream_t', 'half', '__nv_bfloat16'
+    ]);
+    const HASH_KEYWORDS = new Set([
+        'and', 'as', 'assert', 'async', 'await', 'begin', 'break', 'case', 'class', 'continue', 'def',
+        'del', 'do', 'done', 'elif', 'else', 'elsif', 'end', 'ensure', 'except', 'export', 'fi',
+        'finally', 'for', 'from', 'function', 'global', 'if', 'import', 'in', 'is', 'lambda', 'local',
+        'match', 'module', 'next', 'nonlocal', 'not', 'or', 'pass', 'raise', 'redo', 'rescue', 'retry',
+        'return', 'select', 'then', 'try', 'unless', 'until', 'when', 'while', 'with', 'yield',
+        'FROM', 'RUN', 'CMD', 'ENTRYPOINT', 'COPY', 'ADD', 'ENV', 'ARG', 'WORKDIR', 'EXPOSE', 'USER', 'VOLUME'
+    ]);
+    const HASH_TYPES = new Set([
+        'int', 'float', 'str', 'bool', 'bytes', 'list', 'dict', 'set', 'tuple', 'object', 'type',
+        'Any', 'Dict', 'List', 'Optional', 'Set', 'Tuple', 'Union', 'Callable', 'Path', 'Exception'
+    ]);
+    const SQL_KEYWORDS = new Set([
+        'SELECT', 'FROM', 'WHERE', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE',
+        'ALTER', 'DROP', 'TABLE', 'INDEX', 'VIEW', 'DATABASE', 'SCHEMA', 'JOIN', 'INNER', 'LEFT',
+        'RIGHT', 'FULL', 'OUTER', 'CROSS', 'ON', 'AS', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'LIKE',
+        'ILIKE', 'BETWEEN', 'EXISTS', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'GROUP', 'BY', 'ORDER',
+        'ASC', 'DESC', 'HAVING', 'LIMIT', 'OFFSET', 'UNION', 'ALL', 'DISTINCT', 'PRIMARY', 'KEY',
+        'FOREIGN', 'REFERENCES', 'DEFAULT', 'CONSTRAINT', 'UNIQUE', 'CHECK', 'BEGIN', 'COMMIT',
+        'ROLLBACK', 'TRANSACTION', 'WITH', 'RETURNING', 'GRANT', 'REVOKE', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX'
+    ]);
+
+    function span(cls, raw) {
+        return `<span class="${cls}">${escapeHtml(raw)}</span>`;
+    }
+
+    function replaceWithEscape(str, regex, fn) {
+        let out = '';
+        let lastIdx = 0;
+        regex.lastIndex = 0;
+        let m;
+        while ((m = regex.exec(str)) !== null) {
+            if (m.index > lastIdx) {
+                out += escapeHtml(str.slice(lastIdx, m.index));
+            }
+            out += fn(m, str);
+            lastIdx = regex.lastIndex;
+            if (m[0].length === 0) {
+                regex.lastIndex++;
+            }
+        }
+        if (lastIdx < str.length) {
+            out += escapeHtml(str.slice(lastIdx));
+        }
+        return out;
+    }
+
+    function normalizeLang(rawLang) {
+        const l = String(rawLang || '').trim().toLowerCase();
+        if (!l) return '';
+        if (/^(?:js|javascript|mjs|cjs|jsx|ts|typescript|tsx|java|c|cpp|c\+\+|cc|cxx|h|hpp|cu|cuda|cs|csharp|c#|go|golang|rs|rust|kt|kotlin|swift|scala|groovy|gradle|php|dart|proto|solidity)$/.test(l)) {
+            return 'clike';
+        }
+        if (/^(?:py|python|rb|ruby|sh|bash|zsh|shell|console|ps1|powershell|pwsh|r|perl|dockerfile|docker|makefile|cmake|toml|ini|conf|env|nginx)$/.test(l)) {
+            return 'hash';
+        }
+        if (/^(?:yaml|yml)$/.test(l)) return 'yaml';
+        if (/^(?:json|jsonc|jsonl)$/.test(l)) return 'json';
+        if (/^(?:html|htm|xml|svg|vue|svelte|xhtml|jsp|pom)$/.test(l)) return 'html';
+        if (/^(?:css|scss|less)$/.test(l)) return 'css';
+        if (/^(?:sql|mysql|pgsql|postgres|sqlite|plsql)$/.test(l)) return 'sql';
+        if (/^(?:diff|patch)$/.test(l)) return 'diff';
+        if (/^(?:md|markdown|txt|text|plaintext)$/.test(l)) return 'plain';
+        return '';
+    }
+
+    function detectLang(code) {
+        if (!code || typeof code !== 'string') return '';
+        const sample = code.slice(0, 2400).replace(/^\s*\d+:\s/gm, '');
+        if (/^(?:diff --git |---\s+\S|\+\+\+\s+\S|@@\s+-\d+|commit [0-9a-f]{12,40}\b)/m.test(sample)) return 'diff';
+        if (/^\s*(?:<!DOCTYPE\s+html|<\?xml|<(?:html|head|body|div|section|script|style|svg|template|table|form|main|header|nav|project|beans|configuration)\b)/i.test(sample)) return 'html';
+        if (/^\s*[\[{][\s\S]*?"[^"\r\n]+"\s*:/.test(sample)) return 'json';
+        if (/^(?:apiVersion|kind|metadata|spec|services|version|jobs|steps|replicaCount|image|ingress):\s/m.test(sample)) return 'yaml';
+        if (/\b(?:SELECT\s+[\w*]|INSERT\s+INTO|UPDATE\s+\w+\s+SET|CREATE\s+TABLE|ALTER\s+TABLE)\b/i.test(sample)) return 'sql';
+        if (/\b(?:def\s+\w+\s*\(|elif\s+|from\s+[\w.]+\s+import\s+|import\s+(?:os|sys|re|json|typing|pathlib|torch|numpy|pytest))\b/.test(sample)) return 'hash';
+        if (/^\s*(?:#!\/bin\/(?:ba|z)?sh|apt-get\b|curl\s+-|docker\s+(?:run|build)|kubectl\s+)/m.test(sample)) return 'hash';
+        if (/^\s*[.#@]?[a-zA-Z_-][\w-]*\s*\{[^}]*\b(?:color|background|display|margin|padding|border|font-size|width|height)\s*:/m.test(sample)) return 'css';
+        if (/[{};]|\b(?:public|private|protected|class|function|const|let|var|import|package|return|void|int|struct|fn|func)\b/.test(sample)) return 'clike';
+        if (/^[ \t-]*[A-Za-z0-9_.-]+:\s+\S/m.test(sample)) return 'yaml';
+        return 'clike';
+    }
+
+    function highlightDiff(code) {
+        return code.split('\n').map(line => {
+            if (/^(?:diff --git |index [0-9a-f]+\.\.|---\s|\+\+\+\s|commit [0-9a-f]{7,40}|Author:|Date:)/.test(line)) {
+                return span('tok-meta', line);
+            }
+            if (/^@@\s.*@@/.test(line)) {
+                return span('tok-kw', line);
+            }
+            if (line.startsWith('+') && !line.startsWith('+++')) {
+                return span('tok-add', line);
+            }
+            if (line.startsWith('-') && !line.startsWith('---')) {
+                return span('tok-del', line);
+            }
+            return escapeHtml(line);
+        }).join('\n');
+    }
+
+    function highlightJson(code) {
+        const re = /(^\s*\d+:\s)|(\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:\\.|[^"\\\r\n])*")(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/gm;
+        return replaceWithEscape(code, re, (m) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) {
+                if (m[4]) return span('tok-attr', m[3]) + escapeHtml(m[4]);
+                return span('tok-str', m[3]);
+            }
+            if (m[5]) return span('tok-kw', m[5]);
+            if (m[6]) return span('tok-num', m[6]);
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightYaml(code) {
+        const re = /(^\s*\d+:\s)|(#[^\r\n]*)|("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(^[ \t-]*[A-Za-z0-9_./-]+)(?=\s*:)|\b(true|false|null|yes|no|on|off)\b|(-?\b\d+(?:\.\d+)?\b)/gim;
+        return replaceWithEscape(code, re, (m) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) return span('tok-str', m[3]);
+            if (m[4]) {
+                const dashMatch = /^([ \t-]*)([\s\S]*)$/.exec(m[4]);
+                if (dashMatch) return escapeHtml(dashMatch[1]) + span('tok-attr', dashMatch[2]);
+                return span('tok-attr', m[4]);
+            }
+            if (m[5]) return span('tok-kw', m[5]);
+            if (m[6]) return span('tok-num', m[6]);
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightCss(code) {
+        const re = /(^\s*\d+:\s)|(\/\*[\s\S]*?(?:\*\/|$))|("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(@[a-zA-Z_-][\w-]*)|(\b[a-zA-Z-]+)(?=\s*:)|(#[0-9a-fA-F]{3,8}\b|-?\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms|deg|fr)?\b)|(!important\b)/gm;
+        return replaceWithEscape(code, re, (m) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) return span('tok-str', m[3]);
+            if (m[4]) return span('tok-kw', m[4]);
+            if (m[5]) return span('tok-attr', m[5]);
+            if (m[6]) return span('tok-num', m[6]);
+            if (m[7]) return span('tok-kw', m[7]);
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightClike(code) {
+        const re = /(^\s*\d+:\s)|(\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*)|(`(?:\\[\s\S]|[^\\`])*`|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(^\s*#\s*[a-zA-Z_]\w*|@[a-zA-Z_][\w.]*)|\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?[fFdDlLuU]*)\b|\b([A-Za-z_$][\w$]*)\b/gm;
+        return replaceWithEscape(code, re, (m, src) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) return span('tok-str', m[3]);
+            if (m[4]) return m[4].trim().startsWith('#') ? span('tok-meta', m[4]) : span('tok-type', m[4]);
+            if (m[5]) return span('tok-num', m[5]);
+            if (m[6]) {
+                const id = m[6];
+                if (CLIKE_KEYWORDS.has(id)) return span('tok-kw', id);
+                if (CLIKE_LITERALS.has(id)) return span('tok-num', id);
+                if (CLIKE_TYPES.has(id)) return span('tok-type', id);
+                if (/^[A-Z][A-Z0-9_]{2,}$/.test(id)) return span('tok-num', id);
+                if (/^[A-Z][A-Za-z0-9_]*$/.test(id)) return span('tok-type', id);
+                const after = src.slice(m.index + m[0].length, m.index + m[0].length + 6);
+                if (/^\s*\(/.test(after)) return span('tok-fn', id);
+                return escapeHtml(id);
+            }
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightHash(code) {
+        const re = /(^\s*\d+:\s)|(#[^\r\n]*)|("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(@[a-zA-Z_][\w.]*|\$\{?[A-Za-z_]\w*\}?)|\b(0[xX][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)\b|\b([A-Za-z_]\w*)\b/gm;
+        return replaceWithEscape(code, re, (m, src) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) return span('tok-str', m[3]);
+            if (m[4]) return m[4].startsWith('@') ? span('tok-type', m[4]) : span('tok-attr', m[4]);
+            if (m[5]) return span('tok-num', m[5]);
+            if (m[6]) {
+                const id = m[6];
+                if (HASH_KEYWORDS.has(id)) return span('tok-kw', id);
+                if (CLIKE_LITERALS.has(id)) return span('tok-num', id);
+                if (HASH_TYPES.has(id) || /^[A-Z][A-Za-z0-9_]*$/.test(id)) return span('tok-type', id);
+                const after = src.slice(m.index + m[0].length, m.index + m[0].length + 6);
+                if (/^\s*\(/.test(after)) return span('tok-fn', id);
+                return escapeHtml(id);
+            }
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightSql(code) {
+        const re = /(^\s*\d+:\s)|(--[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:''|\\.|[^'\r\n])*'|"(?:\\.|[^"\r\n])*")|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_]\w*)\b/gm;
+        return replaceWithEscape(code, re, (m, src) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) return span('tok-str', m[3]);
+            if (m[4]) return span('tok-num', m[4]);
+            if (m[5]) {
+                const up = m[5].toUpperCase();
+                if (SQL_KEYWORDS.has(up)) return span('tok-kw', m[5]);
+                const after = src.slice(m.index + m[0].length, m.index + m[0].length + 6);
+                if (/^\s*\(/.test(after)) return span('tok-fn', m[5]);
+                return escapeHtml(m[5]);
+            }
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightHtmlTagAttrs(attrStr) {
+        const attrRe = /([a-zA-Z_:][\w:.-]*)(\s*=\s*)("(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s"'=<>`]+)|([a-zA-Z_:][\w:.-]*)|("(?:\\.|[^"])*"|'(?:\\.|[^'])*')/g;
+        return replaceWithEscape(attrStr, attrRe, (m) => {
+            if (m[1]) {
+                const v = m[3] || '';
+                const vHtml = (v.startsWith('"') || v.startsWith("'")) ? span('tok-str', v) : span('tok-num', v);
+                return span('tok-attr', m[1]) + escapeHtml(m[2]) + vHtml;
+            }
+            if (m[4]) return span('tok-attr', m[4]);
+            if (m[5]) return span('tok-str', m[5]);
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightHtmlMarkup(chunk) {
+        const markupRe = /(^\s*\d+:\s)|(<!--[\s\S]*?(?:-->|$))|(<!DOCTYPE[\s\S]*?(?:>|$)|<\?xml[\s\S]*?(?:\?>|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$))|(<\/?[a-zA-Z][\w:-]*)([\s\S]*?)(\/?>)/gim;
+        return replaceWithEscape(chunk, markupRe, (m) => {
+            if (m[1]) return span('tok-ln', m[1]);
+            if (m[2]) return span('tok-cmt', m[2]);
+            if (m[3]) return span('tok-meta', m[3]);
+            if (m[4]) {
+                return span('tok-tag', m[4]) + highlightHtmlTagAttrs(m[5] || '') + span('tok-tag', m[6] || '');
+            }
+            return escapeHtml(m[0]);
+        });
+    }
+
+    function highlightHtml(code) {
+        const blockRe = /(<style\b[^>]*>)([\s\S]*?)(<\/style>|$)|(<script\b[^>]*>)([\s\S]*?)(<\/script>|$)/gi;
+        let out = '';
+        let lastIdx = 0;
+        let m;
+        while ((m = blockRe.exec(code)) !== null) {
+            if (m.index > lastIdx) {
+                out += highlightHtmlMarkup(code.slice(lastIdx, m.index));
+            }
+            if (m[1]) {
+                out += highlightHtmlMarkup(m[1]) + highlightCss(m[2] || '') + (m[3] ? highlightHtmlMarkup(m[3]) : '');
+            } else if (m[4]) {
+                out += highlightHtmlMarkup(m[4]) + highlightClike(m[5] || '') + (m[6] ? highlightHtmlMarkup(m[6]) : '');
+            }
+            lastIdx = blockRe.lastIndex;
+            if (m[0].length === 0) blockRe.lastIndex++;
+        }
+        if (lastIdx < code.length) {
+            out += highlightHtmlMarkup(code.slice(lastIdx));
+        }
+        return out;
+    }
+
+    function highlight(code, rawLang) {
+        if (!code || typeof code !== 'string') return '';
+        if (code.length > 120000) return escapeHtml(code);
+        const family = normalizeLang(rawLang) || detectLang(code);
+        switch (family) {
+            case 'diff': return highlightDiff(code);
+            case 'json': return highlightJson(code);
+            case 'yaml': return highlightYaml(code);
+            case 'css':  return highlightCss(code);
+            case 'html': return highlightHtml(code);
+            case 'hash': return highlightHash(code);
+            case 'sql':  return highlightSql(code);
+            case 'plain': return escapeHtml(code);
+            case 'clike':
+            default:
+                return highlightClike(code);
+        }
+    }
+
+    return { highlight, detectLang, normalizeLang };
+})();
+
+function decorateSecuritySemantics(containerElement) {
+    if (!containerElement) return;
+
+    // 1. Summary Matrix & Security Table Severity / Greenlight Cells
+    containerElement.querySelectorAll('td').forEach(td => {
+        td.querySelectorAll('strong, b, code').forEach(el => {
+            if (/^\[PoC\]$/i.test((el.textContent || '').trim())) {
+                el.classList.add('sev-fg-safe');
+            }
+        });
+        const raw = (td.textContent || '').trim();
+        if (!raw || raw.length > 44) return;
+        let cls = '';
+        if (/^(?:\[?\s*)?Critical(?:\s*\]?)$/i.test(raw)) cls = 'sev-fg-critical';
+        else if (/^(?:\[?\s*)?High(?:\s*\]?)$/i.test(raw)) cls = 'sev-fg-high';
+        else if (/^(?:\[?\s*)?Medium(?:\s*\]?)$/i.test(raw)) cls = 'sev-fg-medium';
+        else if (/^(?:\[?\s*)?(?:Safe|Verified\s+Safe|Confirmed\s+Safe|Ruled\s+Out|Pass|Passed|Mitigated|Clean|Greenlight)(?:\s*\]?)$/i.test(raw)) cls = 'sev-fg-safe';
+        if (cls) {
+            td.classList.add(cls);
+            td.querySelectorAll('strong, b').forEach(b => b.classList.add(cls));
+        }
+    });
+
+    // 2. Headings: Finding Severity Tags & Verified-Safe / Greenlight Sections
+    containerElement.querySelectorAll('h2, h3, h4').forEach(hd => {
+        const hText = (hd.textContent || '').trim();
+        if (/(?:Verified\s+Safe\s+Controls|Ruled-Out\s+Hypotheses|Greenlight\s+Controls)/i.test(hText)) {
+            const nextEl = hd.nextElementSibling;
+            if (nextEl && nextEl.tagName === 'UL') {
+                nextEl.querySelectorAll(':scope > li > strong:first-child, :scope > li > b:first-child').forEach(st => {
+                    st.classList.add('sev-fg-safe');
+                });
+            }
+            return;
+        }
+        hd.querySelectorAll('code').forEach(c => {
+            if (/(?:PoC\s+PASSING|VERIFIED\s+SAFE|CONFIRMED\s+SAFE|GREENLIGHT)/i.test(c.textContent || '')) {
+                c.classList.add('sev-fg-safe');
+            }
+        });
+        Array.from(hd.childNodes).forEach(node => {
+            if (node.nodeType !== Node.TEXT_NODE) return;
+            const val = node.nodeValue || '';
+            const tagRe = /(\[\s*Critical\s*\]|\(\s*Critical\s*\))|(\[\s*High\s*\]|\(\s*High\s*\))|(\[\s*Medium\s*\]|\(\s*Medium\s*\))|(\[\s*(?:Safe|Verified\s+Safe|PASS|Greenlight)\s*\])/gi;
+            if (!tagRe.test(val)) return;
+            tagRe.lastIndex = 0;
+            const frag = document.createDocumentFragment();
+            let last = 0;
+            let m;
+            while ((m = tagRe.exec(val)) !== null) {
+                if (m.index > last) frag.appendChild(document.createTextNode(val.slice(last, m.index)));
+                const sp = document.createElement('span');
+                sp.className = m[1] ? 'sev-fg-critical' : m[2] ? 'sev-fg-high' : m[3] ? 'sev-fg-medium' : 'sev-fg-safe';
+                sp.textContent = m[0];
+                frag.appendChild(sp);
+                last = tagRe.lastIndex;
+            }
+            if (last < val.length) frag.appendChild(document.createTextNode(val.slice(last)));
+            hd.replaceChild(frag, node);
+        });
+    });
+
+    // 3. Inline Bold Severity & Greenlight Labels in Lists / Paragraphs
+    containerElement.querySelectorAll('strong, b').forEach(st => {
+        if (st.closest('pre, code, td, h1, h2, h3, h4')) return;
+        const txt = (st.textContent || '').trim();
+        if (!txt || txt.length > 48) return;
+        if (/^(?:\[?\s*)?Critical(?:\s+(?:Severity|Vulnerability|Risk|Finding))?(?:\s*\]?):?$/i.test(txt)) {
+            st.classList.add('sev-fg-critical');
+        } else if (/^(?:\[?\s*)?High(?:\s+(?:Severity|Vulnerability|Risk|Finding))?(?:\s*\]?):?$/i.test(txt)) {
+            st.classList.add('sev-fg-high');
+        } else if (/^(?:\[?\s*)?Medium(?:\s+(?:Severity|Risk|Finding))?(?:\s*\]?):?$/i.test(txt)) {
+            st.classList.add('sev-fg-medium');
+        } else if (/^(?:\[?\s*)?(?:Verified\s+Safe|Confirmed\s+Safe|Verified\s+Ruled-Out\s*\/\s*Safe\s+Controls|Ruled\s+Out(?:\s*\(Safe\))?|Greenlight|PASS|PASSED|Mitigated|Safe\s+Control)(?:\s*\]?):?$/i.test(txt)) {
+            st.classList.add('sev-fg-safe');
+        }
+    });
+
+    // 4. Audit Header Count Summary (`2` Critical, `3` High) — only color non-zero Critical/High counts
+    containerElement.querySelectorAll('li').forEach(li => {
+        if (!/Confirmed\s+Findings:/i.test(li.textContent || '')) return;
+        Array.from(li.childNodes).forEach(node => {
+            if (node.nodeType !== Node.TEXT_NODE) return;
+            const prevCode = node.previousSibling && node.previousSibling.nodeType === Node.ELEMENT_NODE && node.previousSibling.tagName === 'CODE'
+                ? (node.previousSibling.textContent || '').trim()
+                : '';
+            if (!prevCode || prevCode === '0') return;
+            const val = node.nodeValue || '';
+            const m = /^(\s*)(Critical|High|Medium)\b([\s\S]*)$/i.exec(val);
+            if (!m) return;
+            const sevWord = m[2];
+            const cls = /^critical$/i.test(sevWord) ? 'sev-fg-critical'
+                : /^high$/i.test(sevWord) ? 'sev-fg-high'
+                : 'sev-fg-medium';
+            node.previousSibling.classList.add(cls);
+            const frag = document.createDocumentFragment();
+            if (m[1]) frag.appendChild(document.createTextNode(m[1]));
+            const sp = document.createElement('span');
+            sp.className = cls;
+            sp.textContent = sevWord;
+            frag.appendChild(sp);
+            if (m[3]) frag.appendChild(document.createTextNode(m[3]));
+            li.replaceChild(frag, node);
+        });
+    });
+}
+
+// ── Source File & Line-Range Reference Parser + Click-to-Open in Code Editor ──
+function parseSourceFileReference(rawText, surroundingText = '') {
+    if (!rawText || typeof rawText !== 'string') return null;
+    let s = rawText.trim();
+    if (!s || s.length > 260) return null;
+
+    // 1. Audit Summary Matrix Git commit format: "Commit a1b2c3d4 (application.yaml)"
+    const gitCommitCell = /^Commit\s+([0-9a-f]{4,40})\s*\(\s*([^)\s]+)\s*\)$/i.exec(s);
+    if (gitCommitCell) {
+        return {
+            path: gitCommitCell[2].replace(/\\/g, '/'),
+            startLine: 0,
+            endLine: 0,
+            commitSha: gitCommitCell[1]
+        };
+    }
+
+    // Reject code expressions, URLs, flags, or multi-word prose
+    if (/[\s(){}\[\];=<>|"'`]/.test(s)) return null;
+    if (/^(?:https?:|mailto:|javascript:|data:|--|-)/i.test(s)) return null;
+
+    s = s.replace(/\\/g, '/');
+    if (/^file:\/\/\//i.test(s)) {
+        s = s.replace(/^file:\/\/\/?/i, '');
+        if (!/^[A-Za-z]:\//.test(s)) s = '/' + s;
+    }
+    s = s.replace(/^\.\//, '');
+
+    let startLine = 0;
+    let endLine = 0;
+    let basePath = s;
+
+    // 2. Extract #L420-L448 or #L420 anchor
+    const hashMatch = /^([\s\S]+?)#L?(\d+)(?:\s*[-–:]\s*L?(\d+))?$/i.exec(basePath);
+    if (hashMatch) {
+        basePath = hashMatch[1];
+        startLine = parseInt(hashMatch[2], 10) || 0;
+        endLine = hashMatch[3] ? (parseInt(hashMatch[3], 10) || startLine) : startLine;
+    } else {
+        // Extract :420-448, :420-end, or :420:12 (skipping Windows drive prefix C:/)
+        const drivePrefix = /^[A-Za-z]:\//.test(basePath) ? basePath.slice(0, 2) : '';
+        const rest = drivePrefix ? basePath.slice(2) : basePath;
+        const colonMatch = /^([^:]+):(\d+)(?:\s*[-–]\s*(?:L?(\d+)|end)|:\d+)?$/i.exec(rest);
+        if (colonMatch) {
+            const candidateBase = drivePrefix + colonMatch[1];
+            if (!/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(candidateBase)) {
+                basePath = candidateBase;
+                startLine = parseInt(colonMatch[2], 10) || 0;
+                endLine = colonMatch[3] ? (parseInt(colonMatch[3], 10) || startLine) : startLine;
+            }
+        }
+    }
+
+    if (!basePath || basePath.endsWith('/') || basePath.includes('..')) return null;
+
+    const hasKnownExt = /\.(?:java|kt|kts|groovy|gradle|scala|py|pyi|js|mjs|cjs|jsx|ts|tsx|vue|svelte|html|htm|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|inl|cu|cuh|rs|go|cs|fs|swift|m|mm|php|rb|pl|lua|r|sh|bash|zsh|ps1|bat|cmd|sql|graphql|gql|proto|yaml|yml|json|jsonc|jsonl|xml|pom|xsd|xsl|svg|toml|ini|cfg|conf|properties|env|md|rst|txt|rego|tf|hcl|dockerfile|cmake|mk|lock)$/i.test(basePath);
+    const hasExactSpecialName = /(?:^|\/)(?:Dockerfile(?:\.[\w.-]+)?|Makefile|CMakeLists\.txt|Jenkinsfile|Vagrantfile|Procfile|\.gitignore|\.dockerignore|\.env(?:\.[\w.-]+)?)$/i.test(basePath);
+
+    if (!hasKnownExt && !hasExactSpecialName) return null;
+
+    // Exclude standalone framework names like "Node.js", "Three.js", "React.js" when no directory or line number is given
+    if (!basePath.includes('/') && startLine === 0 && /^(?:node|three|vue|next|nuxt|react|angular|express|ember|backbone|d3|chart|p5|babylon|pixi|electron|bun|deno)\.js$/i.test(basePath)) {
+        return null;
+    }
+
+    let commitSha = '';
+    if (surroundingText && typeof surroundingText === 'string') {
+        const cm = /\bcommit\s+`?([0-9a-f]{6,40})\b/i.exec(surroundingText);
+        if (cm && cm[1]) commitSha = cm[1];
+    }
+
+    return {
+        path: basePath,
+        startLine,
+        endLine: endLine >= startLine ? endLine : startLine,
+        commitSha
+    };
+}
+
+function formatToolTargetHtml(targetStr) {
+    if (!targetStr || typeof targetStr !== 'string') return '';
+    const candRe = /([A-Za-z]:[\\/][^\s()—]+|[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+(?:#L?\d+(?:[-–:]L?\d+)?|:\d+(?:[-–](?:L?\d+|end)|:\d+)?)?|\b[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,12}(?:#L?\d+(?:[-–:]L?\d+)?|:\d+(?:[-–](?:L?\d+|end)|:\d+)?)?)/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = candRe.exec(targetStr)) !== null) {
+        const cand = m[1];
+        const ref = parseSourceFileReference(cand, targetStr);
+        if (!ref) continue;
+        if (m.index > last) out += escapeHtml(targetStr.slice(last, m.index));
+        const tip = ref.startLine > 0
+            ? `Open ${ref.path} (line${ref.endLine > ref.startLine ? 's ' + ref.startLine + '–' + ref.endLine : ' ' + ref.startLine}) in Code Editor`
+            : `Open ${ref.path} in Code Editor`;
+        out += `<span class="tool-file-ref" data-file-path="${escapeHtml(ref.path)}"${ref.startLine > 0 ? ` data-start-line="${ref.startLine}" data-end-line="${ref.endLine}"` : ''}${ref.commitSha ? ` data-commit-sha="${escapeHtml(ref.commitSha)}"` : ''} title="${escapeHtml(tip)}">${escapeHtml(cand)}</span>`;
+        last = m.index + cand.length;
+    }
+    if (last < targetStr.length) out += escapeHtml(targetStr.slice(last));
+    return out;
+}
+
+function decorateSourceFileLinks(containerElement) {
+    if (!containerElement) return;
+
+    // 1. Inline <code> chips referencing files & optional #Lstart-Lend / :line anchors
+    containerElement.querySelectorAll(':not(pre) > code').forEach(codeEl => {
+        if (codeEl.closest('a')) return;
+        const rawTxt = (codeEl.textContent || '').trim();
+        const parentTxt = codeEl.parentElement ? (codeEl.parentElement.textContent || '').slice(0, 260) : '';
+        const ref = parseSourceFileReference(rawTxt, parentTxt);
+        if (!ref) return;
+        codeEl.classList.add('code-file-ref');
+        codeEl.dataset.filePath = ref.path;
+        if (ref.startLine > 0) {
+            codeEl.dataset.startLine = String(ref.startLine);
+            codeEl.dataset.endLine = String(ref.endLine || ref.startLine);
+        }
+        if (ref.commitSha) {
+            codeEl.dataset.commitSha = ref.commitSha;
+        }
+        codeEl.title = ref.startLine > 0
+            ? `Open ${ref.path} (line${ref.endLine > ref.startLine ? 's ' + ref.startLine + '–' + ref.endLine : ' ' + ref.startLine}) in Code Editor`
+            : `Open ${ref.path} in Code Editor`;
+    });
+
+    // 2. Markdown <a href="file://..."> or relative source links
+    containerElement.querySelectorAll('a[href]').forEach(aEl => {
+        const href = (aEl.getAttribute('href') || '').trim();
+        if (!href || /^(?:https?:|mailto:|tel:|javascript:|#)/i.test(href)) return;
+        let decoded = href;
+        try { decoded = decodeURIComponent(href); } catch (_) {}
+        const parentTxt = aEl.parentElement ? (aEl.parentElement.textContent || '').slice(0, 260) : '';
+        const ref = parseSourceFileReference(decoded, parentTxt);
+        if (!ref) return;
+        aEl.classList.add('md-file-ref-link');
+        aEl.dataset.filePath = ref.path;
+        if (ref.startLine > 0) {
+            aEl.dataset.startLine = String(ref.startLine);
+            aEl.dataset.endLine = String(ref.endLine || ref.startLine);
+        }
+        if (ref.commitSha) {
+            aEl.dataset.commitSha = ref.commitSha;
+        }
+        aEl.title = ref.startLine > 0
+            ? `Open ${ref.path} (line${ref.endLine > ref.startLine ? 's ' + ref.startLine + '–' + ref.endLine : ' ' + ref.startLine}) in Code Editor`
+            : `Open ${ref.path} in Code Editor`;
+    });
+}
+
+function compactEditorBadgePath(p) {
+    if (!p || p.length <= 32) return p;
+    const parts = p.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length <= 2) return p;
+    return `…/${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+async function openWorkspaceFileInEditor(fileRef) {
+    if (!fileRef || !fileRef.path) return;
+    if (!isPreviewOpen) openPreviewPanel();
+    switchPreviewTab('tab-code');
+
+    const reqStart = parseInt(fileRef.startLine, 10) || 0;
+    const reqEnd = parseInt(fileRef.endLine, 10) || reqStart;
+    const rangeSuffix = reqStart > 0 ? ` · L${reqStart}${reqEnd > reqStart ? '–L' + reqEnd : ''}` : '';
+
+    if (editorFileBadge) {
+        editorFileBadge.textContent = `${compactEditorBadgePath(fileRef.path)}${rangeSuffix}`;
+        editorFileBadge.title = `${fileRef.path}${rangeSuffix}`;
+        editorFileBadge.classList.remove('hidden');
+    }
+    if (docStatusBadge) {
+        docStatusBadge.textContent = 'Loading...';
+        docStatusBadge.classList.remove('modified');
+    }
+
+    try {
+        const res = await fetch(`${getApiBase()}/api/workspace/open-file`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                path: fileRef.path,
+                session_id: (typeof currentSessionId === 'string' && currentSessionId) ? currentSessionId : '',
+                commit_sha: fileRef.commitSha || '',
+                authorized_paths: (typeof agenticSettings === 'object' && agenticSettings && Array.isArray(agenticSettings.authorizedPaths))
+                    ? agenticSettings.authorizedPaths
+                    : []
+            })
+        });
+        const data = await res.json();
+        if (!res.ok || !data || !data.ok) {
+            const errMsg = (data && data.error) ? data.error : `Could not open ${fileRef.path}`;
+            if (editorFileBadge) {
+                editorFileBadge.textContent = errMsg;
+                editorFileBadge.classList.remove('hidden');
+            }
+            if (docStatusBadge) docStatusBadge.textContent = 'Not Found';
+            return;
+        }
+
+        editorActiveLang = data.language || '';
+        const totalLines = data.total_lines || 1;
+        if (reqStart > 0) {
+            const clampedS = Math.max(1, Math.min(reqStart, totalLines));
+            const clampedE = Math.max(clampedS, Math.min(reqEnd || clampedS, totalLines));
+            editorHighlightRange = { startLine: clampedS, endLine: clampedE };
+        } else {
+            editorHighlightRange = null;
+        }
+
+        if (previewCodeEditor) {
+            previewCodeEditor.value = data.content || '';
+            updateEditorLineNumbers();
+        }
+
+        const dispPath = data.display_path || fileRef.path;
+        const baseName = dispPath.replace(/\\/g, '/').split('/').pop() || dispPath;
+        const pTitleEl = previewPanel ? previewPanel.querySelector('.preview-title') : null;
+        if (pTitleEl) pTitleEl.textContent = baseName;
+        const pLogoEl = previewPanel ? previewPanel.querySelector('.preview-logo-icon') : null;
+        if (pLogoEl) pLogoEl.textContent = data.language === 'html' ? 'html' : 'code';
+
+        const finalRangeSuffix = editorHighlightRange
+            ? ` · L${editorHighlightRange.startLine}${editorHighlightRange.endLine > editorHighlightRange.startLine ? '–L' + editorHighlightRange.endLine : ''}`
+            : '';
+        if (editorFileBadge) {
+            editorFileBadge.textContent = `${compactEditorBadgePath(dispPath)}${finalRangeSuffix}`;
+            editorFileBadge.title = data.abs_path ? `${data.abs_path}${finalRangeSuffix}` : `${dispPath}${finalRangeSuffix}`;
+            editorFileBadge.classList.remove('hidden');
+        }
+        if (docStatusBadge) {
+            docStatusBadge.textContent = (data.language || 'Source').toUpperCase();
+            docStatusBadge.classList.remove('modified');
+        }
+
+        if (data.language === 'html') {
+            currentHtmlCode = data.content || '';
+            renderPreviewIframe(currentHtmlCode);
+            if (previewEmptyState && currentHtmlCode.trim().length > 0) {
+                previewEmptyState.classList.add('hidden');
+            }
+        }
+
+        if (editorHighlightRange) {
+            const sL = editorHighlightRange.startLine;
+            const eL = editorHighlightRange.endLine;
+            scrollEditorToLineRange(sL, eL);
+            requestAnimationFrame(() => scrollEditorToLineRange(sL, eL));
+            setTimeout(() => scrollEditorToLineRange(sL, eL), 65);
+        } else if (previewCodeEditor) {
+            previewCodeEditor.scrollTop = 0;
+            previewCodeEditor.scrollLeft = 0;
+            if (editorLineNumbers) editorLineNumbers.scrollTop = 0;
+            if (editorHighlightLayer) {
+                editorHighlightLayer.scrollTop = 0;
+                editorHighlightLayer.scrollLeft = 0;
+            }
+        }
+    } catch (err) {
+        console.warn('[openWorkspaceFileInEditor] Failed to open file:', err);
+        if (docStatusBadge) docStatusBadge.textContent = 'Error';
+    }
+}
+
+document.addEventListener('click', (ev) => {
+    const refEl = ev.target && ev.target.closest ? ev.target.closest('.code-file-ref, .md-file-ref-link, .tool-file-ref') : null;
+    if (!refEl) return;
+    // Allow drag-selecting text without hijacking copy selection
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed && String(sel.toString()).trim().length > 0) return;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+    openWorkspaceFileInEditor({
+        path: refEl.dataset.filePath || '',
+        startLine: parseInt(refEl.dataset.startLine || '0', 10) || 0,
+        endLine: parseInt(refEl.dataset.endLine || '0', 10) || 0,
+        commitSha: refEl.dataset.commitSha || ''
+    });
+});
+
 // Markdown rendering and code-block post-processing
 function renderMarkdownContent(rawText, containerElement) {
-    containerElement.innerHTML = marked.parse(rawText);
+    const mdSource = (window.MinnieAvatar && typeof window.MinnieAvatar.prepareMarkdownWithSlots === 'function')
+        ? window.MinnieAvatar.prepareMarkdownWithSlots(rawText)
+        : rawText;
+    containerElement.innerHTML = marked.parse(mdSource);
+    if (window.MinnieAvatar && typeof window.MinnieAvatar.hydrateInlineSlots === 'function') {
+        window.MinnieAvatar.hydrateInlineSlots(containerElement);
+    }
 
-    // Decorate code blocks
+    // Wrap rendered Markdown tables in a bounded, responsive card container so wide columns/code paths
+    // wrap cleanly and never overflow the chat message width
+    containerElement.querySelectorAll('table').forEach(tableEl => {
+        if (tableEl.parentElement && tableEl.parentElement.classList.contains('md-table-wrapper')) return;
+        tableEl.querySelectorAll('td code, th code').forEach(codeSpan => {
+            const txt = codeSpan.textContent || '';
+            if (txt.length > 26 && /[/._-]/.test(txt)) {
+                codeSpan.innerHTML = escapeHtml(txt).replace(/([/._-])/g, '$1<wbr>');
+            }
+        });
+        const tblWrap = document.createElement('div');
+        tblWrap.className = 'md-table-wrapper';
+        tableEl.parentNode.insertBefore(tblWrap, tableEl);
+        tblWrap.appendChild(tableEl);
+    });
+
+    // Apply semantic red/orange/green foreground accents for Security Assessments & Greenlights
+    decorateSecuritySemantics(containerElement);
+
+    // Turn source file & #Lstart-Lend references into click-to-open Code Editor links
+    decorateSourceFileLinks(containerElement);
+
+    // Decorate & syntax-highlight code blocks
     const codeBlocks = containerElement.querySelectorAll('pre > code');
     let hasPreviewableHtml = false;
 
@@ -1559,8 +3347,11 @@ function renderMarkdownContent(rawText, containerElement) {
         const preEl = codeEl.parentElement;
         const codeContent = codeEl.textContent || '';
         const rawClass = codeEl.className || '';
-        const match = /language-(\w+)/.exec(rawClass);
+        const match = /language-([a-zA-Z0-9_+#-]+)/.exec(rawClass);
         const lang = match ? match[1] : '';
+
+        // Apply zero-dependency lexical syntax highlighting (codeContent remains raw for Copy & Preview)
+        codeEl.innerHTML = MoecherSyntax.highlight(codeContent, lang);
 
         const isHtmlCandidate = isHtmlContent(codeContent, lang);
         if (isHtmlCandidate) {
@@ -1575,7 +3366,8 @@ function renderMarkdownContent(rawText, containerElement) {
 
         const langDiv = document.createElement('div');
         langDiv.className = 'code-block-lang';
-        langDiv.textContent = (lang || 'code').toUpperCase();
+        const displayLang = lang || MoecherSyntax.detectLang(codeContent) || 'code';
+        langDiv.textContent = (displayLang === 'clike' ? 'code' : displayLang === 'hash' ? 'script' : displayLang).toUpperCase();
 
         const is3dCandidate = is3DContent(codeContent, lang);
 
@@ -1766,13 +3558,15 @@ function renderRetrievedDocsList() {
     if (retrievedDocuments.length === 0) {
         container.innerHTML = `
             <div class="retrieved-empty-state" id="retrieved-empty-state">
-                <span class="material-symbols-outlined empty-icon">travel_explore</span>
-                <h3>No Documents Retrieved</h3>
-                <p>Web pages and search results retrieved during chat turns will appear here as live interactive thumbnails.</p>
+                <div class="empty-icon-tile">
+                    <span class="material-symbols-outlined empty-icon">travel_explore</span>
+                </div>
+                <h3>No Sources Retrieved</h3>
+                <p>Web pages and search documents fetched during chat turns appear here as live previews.</p>
             </div>
         `;
         if (badge) { badge.style.display = 'none'; badge.textContent = '0'; }
-        if (countLabel) countLabel.textContent = '0 Documents Retrieved';
+        if (countLabel) countLabel.textContent = '0 Sources Retrieved';
         return;
     }
 
@@ -1781,7 +3575,7 @@ function renderRetrievedDocsList() {
         badge.textContent = String(retrievedDocuments.length);
     }
     if (countLabel) {
-        countLabel.textContent = `${retrievedDocuments.length} Document${retrievedDocuments.length > 1 ? 's' : ''} Retrieved`;
+        countLabel.textContent = `${retrievedDocuments.length} Source${retrievedDocuments.length > 1 ? 's' : ''} Retrieved`;
     }
 
     let html = '';
@@ -1960,7 +3754,9 @@ let agenticSettings = {
         web_search: true,
         youtube_search: true,
         google_search: true,
-        fetch_url: true
+        fetch_url: true,
+        create_3d_model: true,
+        minnie_express: true
     },
     workspaceDir: ''
 };
@@ -2273,29 +4069,19 @@ function getUserMessageText(m) {
 function isMediaSearchQuery(query) {
     if (!query) return false;
     const q = query.toLowerCase();
-    const kw = [
-        "youtube", "youtu.be", "video", "videos", "song", "songs", "music", "play", "listen",
-        "track", "tracks", "album", "clip", "clips", "audio", "soundtrack", "ost", "theme",
-        "canto", "canzone", "canzoni", "musica", "suona", "ascolta", "videoclip", "trailer",
-        "teaser", "movie", "podcast", "live", "concert", "concerto", "remix", "cover", "lyrics",
-        "testo", "band", "singer", "artist", "cantante", "cantautore", "orchestra", "symphony",
-        "instrumental", "acoustic", "stream", "show", "performance", "discography", "chords",
-        "tab", "vlog", "gameplay", "tutorial", "walkthrough", "scene", "highlight", "highlights",
-        "documentary", "short", "shorts", "official video", "music video", "ep", "lp", "single"
-    ];
-    if (kw.some(k => q.includes(k))) return true;
+    // Use word-boundary matching and unambiguous media keywords so technical terms
+    // ("deprecated" -> "ep", "ObjectInputStream" -> "stream", "table" -> "tab") never trigger YouTube playback.
+    const mediaRe = /\b(?:youtube|youtu\.be|videos?|songs?|music|listen|soundtrack|canto|canzone|canzoni|musica|suona|ascolta|videoclip|trailer|teaser|movie|podcast|concert|concerto|remix|lyrics|cantante|cantautore|orchestra|symphony|discography|chords|vlog|gameplay|music\s+video|official\s+video|play\s+song|play\s+music|play\s+video)\b/i;
+    if (mediaRe.test(q)) return true;
 
-    // Check if user requested media playback in chat history
+    // Check if user explicitly requested media playback in the latest user message
     if (Array.isArray(chatHistory) && chatHistory.length > 0) {
         for (let i = chatHistory.length - 1; i >= 0; i--) {
             const msg = chatHistory[i];
             if (msg.role === 'user') {
                 const uContent = getUserMessageText(msg).toLowerCase();
-                const mediaTriggers = [
-                    "play", "suona", "canzone", "song", "music", "musica", "listen", "ascolta",
-                    "fammi sentire", "fammi ascoltare", "metti la canzone", "metti il pezzo", "video", "youtube", "metti"
-                ];
-                if (mediaTriggers.some(t => uContent.includes(t))) {
+                const userMediaRe = /\b(?:suona|canzone|songs?|music|musica|listen\s+to|ascolta|fammi\s+sentire|fammi\s+ascoltare|metti\s+la\s+canzone|metti\s+il\s+pezzo|youtube|play\s+(?:a\s+)?(?:song|music|video|track))\b/i;
+                if (userMediaRe.test(uContent)) {
                     return true;
                 }
                 break;
@@ -2633,7 +4419,7 @@ function saveSearchProviderSettingsUI() {
     });
 }
 
-const webToolNames = ['web_search', 'youtube_search', 'fetch_url', 'google_search', 'create_3d_model'];
+const webToolNames = ['web_search', 'youtube_search', 'fetch_url', 'google_search', 'create_3d_model', 'minnie_express'];
 const localToolNames = ['read_file', 'write_file', 'edit_file', 'execute_command'];
 
 function syncMasterCheckboxes() {
@@ -2816,9 +4602,9 @@ function initAgenticSettingsUI() {
 
     const updateMaxToolRoundsUI = (val) => {
         agenticSettings.maxToolRounds = val;
-        if (maxRoundsSlider) maxRoundsSlider.value = Math.min(val, 50);
+        if (maxRoundsSlider) maxRoundsSlider.value = Math.min(val, 150);
         if (maxRoundsInput) maxRoundsInput.value = val;
-        if (sideMaxRoundsSlider) sideMaxRoundsSlider.value = Math.min(val, 50);
+        if (sideMaxRoundsSlider) sideMaxRoundsSlider.value = Math.min(val, 150);
         if (sideMaxRoundsVal) sideMaxRoundsVal.textContent = val;
         saveAgenticSettings();
     };
@@ -2832,7 +4618,7 @@ function initAgenticSettingsUI() {
         maxRoundsInput.addEventListener('input', (e) => {
             let val = parseInt(e.target.value, 10);
             if (isNaN(val) || val < 1) val = 1;
-            if (val > 100) val = 100;
+            if (val > 200) val = 200;
             updateMaxToolRoundsUI(val);
         });
     }
@@ -2907,6 +4693,15 @@ function initAgenticSettingsUI() {
         });
     }
 
+    const verifyPocToggle = document.getElementById('agentic-verify-poc');
+    if (verifyPocToggle) {
+        verifyPocToggle.checked = !!agenticSettings.verifyPoc;
+        verifyPocToggle.addEventListener('change', (e) => {
+            agenticSettings.verifyPoc = e.target.checked;
+            saveAgenticSettings();
+        });
+    }
+
     // Tool Checkboxes and Master Toggles
     const masterWebToggle = document.getElementById('tool-master-web');
     const masterLocalToggle = document.getElementById('tool-master-local');
@@ -2920,7 +4715,8 @@ function initAgenticSettingsUI() {
         youtube_search: document.getElementById('tool-enable-youtube-search'),
         google_search: document.getElementById('tool-enable-google-search'),
         fetch_url: document.getElementById('tool-enable-fetch'),
-        create_3d_model: document.getElementById('tool-enable-3d-model')
+        create_3d_model: document.getElementById('tool-enable-3d-model'),
+        minnie_express: document.getElementById('tool-enable-minnie-express')
     };
 
     if (masterWebToggle) {
@@ -3100,7 +4896,7 @@ function removeAuthorizedPath(idx) {
 function getActiveToolsPayload() {
     if (window.serverToolsDisabled) return [];
     const isWebRetrieval = webRetrievalEnabled ? webRetrievalEnabled.checked : true;
-    const knownTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'read_file', 'write_file', 'edit_file', 'execute_command'];
+    const knownTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'write_file', 'edit_file', 'execute_command'];
 
     const activeList = knownTools.filter(name => {
         if ((name === 'web_search' || name === 'youtube_search' || name === 'google_search' || name === 'fetch_url') && !isWebRetrieval) {
@@ -3396,7 +5192,7 @@ async function initSystemPromptSync() {
 
     if (!window.serverToolsDisabled) {
         const activeTools = getActiveToolsPayload();
-        const allTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'read_file', 'write_file', 'edit_file', 'execute_command'];
+        const allTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'write_file', 'edit_file', 'execute_command'];
         const hasCustomToolConfig = (activeTools.length !== allTools.length);
         if (hasCustomToolConfig) {
             syncToolSettingsWithBackend();
@@ -3407,8 +5203,8 @@ async function initSystemPromptSync() {
 }
 
 // Authorization Modal Prompt
-function showAuthPrompt(tool, path, id) {
-    currentPendingAuth = { tool, path, id };
+function showAuthPrompt(tool, path, id, originalPrompt = null) {
+    currentPendingAuth = { tool, path, id, originalPrompt };
     const modal = document.getElementById('agentic-auth-modal');
     const toolEl = document.getElementById('auth-modal-tool');
     const pathEl = document.getElementById('auth-modal-path');
@@ -3426,7 +5222,7 @@ function resolveAuthPrompt(allow, always = false) {
     if (modal) modal.style.display = 'none';
 
     if (!currentPendingAuth) return;
-    const { tool, path } = currentPendingAuth;
+    const { tool, path, originalPrompt } = currentPendingAuth;
 
     if (allow) {
         if (!agenticSettings.authorizedPaths.includes(path)) {
@@ -3437,11 +5233,13 @@ function resolveAuthPrompt(allow, always = false) {
             renderAuthorizedPathsTags();
         }
         if (chatInput && !isGenerating) {
-            chatInput.value = `Authorized external path "${path}". Please proceed with the ${tool} operation.`;
+            chatInput.value = (tool === 'security_audit' && originalPrompt)
+                ? originalPrompt
+                : `Authorized external path "${path}". Please proceed with the ${tool} operation.`;
             sendMessage();
         }
     } else {
-        if (chatInput && !isGenerating) {
+        if (chatInput && !isGenerating && tool !== 'security_audit') {
             chatInput.value = `Access to external path "${path}" was denied by the user. Please stay within the workspace boundary or suggest an alternative.`;
             sendMessage();
         }
@@ -3626,9 +5424,21 @@ function buildOptimizedMessagesPayload() {
         ? currentModelData.default_system_prompt
         : "";
     let baseSys = (sysPrompt !== '') ? sysPrompt : modelDefaultSys;
+    const minnieInlineInstruction =
+        "- Inline Minnie Expressions: When an expressive visual reaction genuinely fits the moment, embed a single inline tag `[[minnie:<expr>]]` (`wink`, `nono`, `italian`, `laugh`, `cry`, `shock`, `love`, `think`, `fierce`, `sleep`) seamlessly inside your answer text (at the start or right beside the relevant phrase — prefer this inline tag over a separate `minnie_express` tool call). Examples: `[[minnie:nono]] Absolutely not!`, `[[minnie:italian]] Pineapple on carbonara?!`, `All done in one shot [[minnie:wink]]`.";
+    const applyMinnieInlineSysPrompt = (s) => {
+        if (agenticSettings.tools && agenticSettings.tools.minnie_express === false) return s;
+        let out = s || '';
+        if (out.includes("animate Minnie's live avatar in the upper-left UI via `minnie_express`")) {
+            out = out.replace(/-\s*You can animate Minnie's live avatar in the upper-left UI via `minnie_express`[^\n]*/g, minnieInlineInstruction);
+        } else if (!out.includes('[[minnie:')) {
+            out = out ? (out + '\n\n' + minnieInlineInstruction) : minnieInlineInstruction;
+        }
+        return out;
+    };
 
     if (window.serverToolsDisabled) {
-        let fullSys = baseSys;
+        let fullSys = applyMinnieInlineSysPrompt(baseSys);
         if (fullSys && !fullSys.includes('Current date:') && (!currentModelId || !currentModelId.includes('deepseek'))) {
             fullSys += `\nCurrent date: ${dateStr}`;
         }
@@ -3662,22 +5472,21 @@ function buildOptimizedMessagesPayload() {
                 "When asked to create, model, or reconstruct in 3D (or reconstruct an object from an image), always output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }` inside a ```javascript code block (never output a full HTML file), adding all meshes to `scene`.\n\n" +
                 "CRITICAL RULES FOR ANALYTIC MODELING, PART-SPECIFIC TEXTURING & UV MAPPING:\n" +
                 "1. SEMANTIC & GEOMETRIC PART DECOMPOSITION:\n" +
-                "   - Never model an object as a single monolithic blob. Analytically decompose the subject into its distinct structural and anatomical parts (e.g. for an apple: body, stem, leaf; for a teapot: vessel body, lid, knob, handle, spout, foot ring; for furniture/vehicles/shoes: separate functional components).\n" +
-                "   - Model EVERY part as a separate named `THREE.Mesh` with its own geometry and material. Name every mesh descriptively (`mesh.name = 'apple_body'`, `mesh.name = 'apple_stem'`) or use `helpers.createPart(name, geometry, material)` and add all parts to `scene`.\n\n" +
-                "2. PART-SPECIFIC TEXTURES & COLORS (DO NOT NAIVELY APPLY THE ENTIRE PHOTO!):\n" +
-                "   - NEVER blindly apply the entire input photo onto the whole model or primary mesh (which stretches background, shadows, and unrelated features across surfaces).\n" +
-                "   - For parts requiring surface textures: use `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax, options)` to crop clean sub-regions of the photo matching that part (e.g. cropped skin texture for body, cropped leaf texture for leaf, cropped label for bottle). Coordinates are normalized 0..1.\n" +
-                "   - For uniform, solid, or metallic parts: use `helpers.sampleColor(inputImage, u, v)` to sample the exact realistic color from the image and set appropriate PBR properties (roughness, metalness, clearcoat).\n\n" +
+                "   - Deconstruct every subject into distinct structural/anatomical parts (e.g. body, stem, tip/leaf, lid, knob, handle, spout, wheels) as separate named `THREE.Mesh` instances (`helpers.createPart(name, geometry, material, scene)`).\n" +
+                "   - Do NOT add flat backdrop/wall planes behind reconstructed objects unless explicitly requested.\n\n" +
+                "2. PART-SPECIFIC TEXTURES & ROBUST COLOR SAMPLING:\n" +
+                "   - NEVER stretch the entire input photo onto a whole model.\n" +
+                "   - For surface-textured parts: use `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax, options)` (normalized 0..1).\n" +
+                "   - For solid parts: use `helpers.sampleRegionColor(inputImage, uMin, vMin, uMax, vMax)` or `helpers.sampleColor(inputImage, u, v)`. NEVER sample `(0.5, 0.5)` for a surface/board (that hits the foreground object — use `helpers.sampleBackgroundColor(inputImage)` or corners `(0.04, 0.04)`). For thin/tiny parts (<5% of image width such as stems, tips, trims, wires) where guessed `(u, v)` coordinates risk hitting background pixels, assign realistic physical PBR hex colors directly.\n\n" +
                 "3. ACCURATE UV MAPPING:\n" +
-                "   - Revolved / lathe / cylindrical parts: use cylindrical/lathe UVs (`helpers.applyCylindricalUV(geometry)` or standard Lathe UVs) with `wrapS: THREE.RepeatWrapping`.\n" +
-                "   - Flat / curved / extruded parts (leaves, labels, panels, wings): use `helpers.applyPlanarUV(geometry, 'z')` so cropped sub-textures map cleanly without distortion.\n" +
-                "   - Multi-sided / cubic parts: use `helpers.applyBoxUV(geometry)`.\n\n" +
-                "4. WATERTIGHT GEOMETRY & SEAMLESS INTEGRATION:\n" +
-                "   - Revolved profiles must start and end at x=0 (use `helpers.createWatertightLathe` or `helpers.createHollowVessel` for vessels with solid wall thickness).\n" +
-                "   - Tubes, pipes, stems, and handles must have sealed end caps (use `helpers.createCappedTube`).\n" +
-                "   - Attachments (stems, leaves, handles, spouts) must penetrate 5-10% deep into parent meshes to prevent floating seams or gaps.";
+                "   - Revolved / lathe / swept parts: `helpers.applyCylindricalUV(geometry)` or built-in Lathe/Sweep UVs with `wrapS: THREE.RepeatWrapping`.\n" +
+                "   - Flat / extruded parts: `helpers.applyPlanarUV(geometry, 'z')`. Multi-sided parts: `helpers.applyBoxUV(geometry)`.\n\n" +
+                "4. WATERTIGHT GEOMETRY, ORGANIC TAPERING & ZERO DOUBLE-TRANSLATION:\n" +
+                "   - Revolved profiles must start and end at x=0 (`helpers.createWatertightLathe` or `helpers.createHollowVessel`).\n" +
+                "   - Curved/tapered organic shapes (fruits, bananas, horns, limbs, handles): use `helpers.createCappedSweep(pts, { radialSegments: 48 })` where `pts = [{ x, y, z, r }, ...]` tapers smoothly down to `r -> 0.025` at tips/necks (never leave blunt thick cylinder cuts), or `helpers.createCappedTube`.\n" +
+                "   - CRITICAL POSITIONING RULE (NO FLOATING / DOUBLE-OFFSET PARTS): Geometries built from world-space curve points (`TubeGeometry`, `ExtrudeGeometry`, `helpers.createCappedTube(points, ...)`, `helpers.createCappedSweep(points, ...)`) ALREADY bake those coordinates into their vertices — keep `mesh.position.set(0, 0, 0)` on them (NEVER also set `mesh.position` to the curve endpoint, which doubles the offset and launches parts into mid-air!). Origin-centered primitives (`SphereGeometry`, `CylinderGeometry`, `CapsuleGeometry`, `BoxGeometry`) MUST be placed at the exact spine endpoint `pts[0]` / `pts[pts.length - 1]`, embedded 5-10% into the parent mesh.";
         }
-        let fullSys = baseSys;
+        let fullSys = applyMinnieInlineSysPrompt(baseSys);
         if (fullSys && !fullSys.includes('Current date:') && (!currentModelId || !currentModelId.includes('deepseek'))) {
             fullSys += `\nCurrent date: ${dateStr}`;
         }
@@ -3686,29 +5495,250 @@ function buildOptimizedMessagesPayload() {
         }
     }
 
-    // 1. Slice history according to maxTurns limit (1 turn = 1 user + 1 assistant message)
+    // 1. Slice history according to maxTurns limit by counting actual conversational user turns (NOT individual tool messages!)
+    const isSyntheticHelperUserMsg = (m) => {
+        if (!m || m.role !== 'user' || typeof m.content !== 'string') return false;
+        const s = m.content;
+        return s.startsWith('Continue writing your response directly') ||
+               s.startsWith('Please synthesize and provide your comprehensive findings') ||
+               s.startsWith('[Citation & Snippet Verification Gate') ||
+               s.startsWith('[Mandatory Pre-Report Verification') ||
+               s.startsWith('[Context Window Limit Reached') ||
+               s.startsWith('[Audit Continuation') ||
+               s.startsWith('Please provide the answer directly') ||
+               s.startsWith('Please provide the complete answer');
+    };
+
     let historySlice = chatHistory.slice();
+    let sliceStartIdx = 0;
     const maxTurns = agenticSettings.maxTurns;
-    if (maxTurns > 0 && historySlice.length > maxTurns * 2) {
-        historySlice = historySlice.slice(historySlice.length - (maxTurns * 2));
+    if (maxTurns > 0) {
+        let userTurnCount = 0;
+        for (let i = historySlice.length - 1; i >= 0; i--) {
+            if (historySlice[i].role === 'user' && !isSyntheticHelperUserMsg(historySlice[i])) {
+                userTurnCount++;
+                if (userTurnCount >= maxTurns) {
+                    sliceStartIdx = i;
+                    break;
+                }
+            }
+        }
+        if (sliceStartIdx > 0) {
+            historySlice = historySlice.slice(sliceStartIdx);
+        }
     }
 
     // 2. Clean, prune, and compact messages
+    // Find the last REAL conversational user message index (ignoring synthetic verification/continuation prompts)
+    // so we never wipe active-turn tool outputs mid-audit when a verification gate runs!
+    let lastUserIdx = -1;
+    for (let i = historySlice.length - 1; i >= 0; i--) {
+        if (historySlice[i].role === 'user' && !isSyntheticHelperUserMsg(historySlice[i])) {
+            lastUserIdx = i;
+            break;
+        }
+    }
+
+    // Precompute for each index whether a completed substantive assistant response exists after it before lastUserIdx
+    // (True for completed prior turns and auto-continuations; False during Turn Synthesis Guard when current turn's tools haven't been synthesized yet!)
+    const hasCompletedSynthesisAfter = new Array(historySlice.length).fill(false);
+    if (lastUserIdx > 0) {
+        let seenSubstantiveAssistant = false;
+        for (let i = lastUserIdx - 1; i >= 0; i--) {
+            hasCompletedSynthesisAfter[i] = seenSubstantiveAssistant;
+            const m = historySlice[i];
+            if (m.role === 'assistant' && (!m.tool_calls || m.tool_calls.length === 0) && m.content && m.content.trim().length >= 200) {
+                seenSubstantiveAssistant = true;
+            }
+        }
+    }
+
+    const isMinnieToolName = (n) => (
+        n === 'minnie_express' || n === 'set_expression' ||
+        n === 'avatar_expression' || n === 'express_emotion' || n === 'minnie_emotion'
+    );
+    const preservedMinnieToolCallIds = new Set();
+
+    let pendingPriorToolSummary = [];
+    const flushPriorToolSummary = () => {
+        if (pendingPriorToolSummary.length === 0) return;
+        // Prefer canonical 'File: <path> (Showing lines ... of TOTAL)' lines and drop redundant 'read_file: <path>' lines
+        // Never include transient UI avatar expressions (minnie_express) in [Workspace & Tool Activity...] summaries,
+        // otherwise local LLMs few-shot mimic literal "[Workspace & Tool Activity in this turn: - minnie_express]" instead of <tool_call>!
+        const withoutMinnie = pendingPriorToolSummary.filter(s => !isMinnieToolName(String(s || '').split(':')[0].trim()));
+        const hasFileHdr = withoutMinnie.some(s => s.startsWith('File: '));
+        const filtered = hasFileHdr
+            ? withoutMinnie.filter(s => !s.startsWith('read_file: '))
+            : withoutMinnie;
+        const uniqueItems = Array.from(new Set(filtered)).slice(-32);
+        pendingPriorToolSummary = [];
+        if (uniqueItems.length === 0) return;
+        messagesToSend.push({
+            role: 'user',
+            content: `[Workspace & Tool Activity in earlier turn (context reference only — do not repeat this block):\n${uniqueItems.map(x => '- ' + x).join('\n')}\n]`
+        });
+    };
+
+    // Batched Fact-Ledger Compaction for active multi-round turns:
+    // Keep messages strictly append-only across 4-6 rounds (100% turn_kv_snapshot_ prefix cache hit in <0.5s!),
+    // and only advance the Frozen Fact Ledger checkpoint in batches when approaching 72% of physical context window.
+    if (activeTurnCompactionState && activeTurnCompactionState.active && sliceStartIdx === 0) {
+        const modelMaxCtx = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
+        const charCeiling = Math.max(18000, Math.floor(modelMaxCtx * 0.72 * 3.7));
+        const tStart = activeTurnCompactionState.turnStartIdx;
+        let cIdx = Math.max(tStart + 1, activeTurnCompactionState.compactedUpToIdx || (tStart + 1));
+
+        let estChars = (messagesToSend[0] ? messagesToSend[0].content.length : 0) +
+                       (activeTurnCompactionState.frozenLedgerText ? activeTurnCompactionState.frozenLedgerText.length : 0);
+        for (let i = 0; i <= tStart && i < historySlice.length; i++) {
+            const c = historySlice[i].content;
+            estChars += (typeof c === 'string' ? c.length : JSON.stringify(c || '').length) + 64;
+        }
+        for (let i = cIdx; i < historySlice.length; i++) {
+            const c = historySlice[i].content;
+            estChars += (typeof c === 'string' ? c.length : JSON.stringify(c || '').length) + 80;
+        }
+
+        if (estChars > charCeiling && historySlice.length > cIdx + 4) {
+            // Protect the newest 2 tool rounds (~4 messages, bounded by 40% of charCeiling) in verbatim raw form
+            let newCompactIdx = historySlice.length;
+            let keptRecentChars = 0;
+            let keptRounds = 0;
+            while (newCompactIdx > cIdx && keptRounds < 2) {
+                let stepIdx = newCompactIdx - 1;
+                let stepChars = 0;
+                while (stepIdx > tStart && (historySlice[stepIdx].role === 'tool' || historySlice[stepIdx].role === 'function')) {
+                    stepChars += String(historySlice[stepIdx].content || '').length;
+                    stepIdx--;
+                }
+                if (stepIdx > tStart && historySlice[stepIdx].role === 'assistant') {
+                    stepChars += String(historySlice[stepIdx].content || '').length;
+                    stepIdx--;
+                } else {
+                    break;
+                }
+                if (keptRounds > 0 && (keptRecentChars + stepChars) > charCeiling * 0.45) {
+                    break;
+                }
+                keptRecentChars += stepChars;
+                newCompactIdx = stepIdx + 1;
+                keptRounds++;
+            }
+            if (newCompactIdx > cIdx) {
+                activeTurnCompactionState.compactedUpToIdx = newCompactIdx;
+                // Count how many assistant tool rounds preceded newCompactIdx
+                let compactedRoundsCount = 0;
+                for (let k = tStart + 1; k < newCompactIdx && k < historySlice.length; k++) {
+                    if (historySlice[k].role === 'assistant' && historySlice[k].tool_calls) compactedRoundsCount++;
+                }
+                activeTurnCompactionState.compactedUpToRound = compactedRoundsCount;
+                activeTurnCompactionState.frozenLedgerText = buildFactLedgerMessageText(
+                    activeTurnCompactionState.factLedger,
+                    compactedRoundsCount > 0 ? compactedRoundsCount : undefined
+                );
+                console.log(`[Batched Fact-Ledger Compaction] Rolled Rounds 1..${compactedRoundsCount} into Frozen Fact Ledger (${activeTurnCompactionState.frozenLedgerText.length} chars); next 4-6 rounds will hit fast incremental KV cache!`);
+            }
+        }
+    }
+
     for (let idx = 0; idx < historySlice.length; idx++) {
+        // Inject Frozen Fact Ledger checkpoint at turnStartIdx + 1 and skip already-compacted raw messages
+        if (activeTurnCompactionState && activeTurnCompactionState.active && sliceStartIdx === 0 &&
+            activeTurnCompactionState.compactedUpToIdx > activeTurnCompactionState.turnStartIdx + 1)
+        {
+            if (idx === activeTurnCompactionState.turnStartIdx + 1 && activeTurnCompactionState.frozenLedgerText) {
+                messagesToSend.push({
+                    role: 'assistant',
+                    content: activeTurnCompactionState.frozenLedgerText
+                });
+            }
+            if (idx >= activeTurnCompactionState.turnStartIdx + 1 && idx < activeTurnCompactionState.compactedUpToIdx) {
+                continue;
+            }
+        }
         const msg = historySlice[idx];
-        const isCurrentActiveTurn = (idx === historySlice.length - 1);
+        const isCurrentActiveTurn = (lastUserIdx !== -1) ? (idx >= lastUserIdx) : (idx === historySlice.length - 1);
+
+        // Condense completed prior-turn intermediate tool loops into a compact path/command manifest
+        // so follow-up turns retain 100% awareness of workspace repo folders and file paths without blowing the 8K context budget!
+        if (agenticSettings.compactToolOutputs !== false && !isCurrentActiveTurn && hasCompletedSynthesisAfter[idx]) {
+            if (msg.role === 'assistant' && msg.tool_calls && Array.isArray(msg.tool_calls) && (!msg.content || msg.content.trim().length < 200)) {
+                const nonMinnieCalls = msg.tool_calls.filter(tc => {
+                    const fn = (tc && tc.function && tc.function.name) ? tc.function.name : (tc && tc.name ? tc.name : '');
+                    return !isMinnieToolName(fn);
+                });
+                if (nonMinnieCalls.length === 0) {
+                    // Keep lightweight minnie_express <tool_call> intact (preserves valid tool syntax + GPU KV cache prefix!)
+                    for (const tc of msg.tool_calls) {
+                        if (tc && tc.id) preservedMinnieToolCallIds.add(tc.id);
+                    }
+                } else {
+                    for (const tc of nonMinnieCalls) {
+                        const fn = (tc && tc.function && tc.function.name) ? tc.function.name : (tc && tc.name ? tc.name : 'tool');
+                        let argSummary = '';
+                        try {
+                            const rawA = (tc && tc.function && tc.function.arguments !== undefined) ? tc.function.arguments : tc.arguments;
+                            const parsed = (typeof rawA === 'string') ? JSON.parse(rawA) : (rawA || {});
+                            if (parsed.path) argSummary = parsed.path + (parsed.start_line ? ` (L${parsed.start_line}-${parsed.end_line || 'end'})` : '');
+                            else if (parsed.command) argSummary = parsed.command.slice(0, 120);
+                            else if (parsed.url) argSummary = parsed.url;
+                            else if (parsed.query) argSummary = parsed.query;
+                        } catch (_) {}
+                        pendingPriorToolSummary.push(argSummary ? `${fn}: ${argSummary}` : fn);
+                    }
+                    continue;
+                }
+            }
+            if (msg.role === 'tool' || msg.role === 'function') {
+                const isPreservedMinnieAck = (msg.tool_call_id && preservedMinnieToolCallIds.has(msg.tool_call_id)) ||
+                    (typeof msg.content === 'string' && msg.content.startsWith('Minnie avatar is now expressing '));
+                if (!isPreservedMinnieAck) {
+                    // Capture resolved path notices and canonical File: <path> (Showing lines X-Y of TOTAL) headers from read_file
+                    if (typeof msg.content === 'string') {
+                        if (msg.content.startsWith('[Resolved workspace path')) {
+                            const nl = msg.content.indexOf('\n');
+                            pendingPriorToolSummary.push(nl !== -1 ? msg.content.slice(0, nl) : msg.content.slice(0, 140));
+                        }
+                        const fileHdrIdx = msg.content.indexOf('File: ');
+                        if (fileHdrIdx !== -1 && fileHdrIdx < 220) {
+                            const nl2 = msg.content.indexOf('\n', fileHdrIdx);
+                            pendingPriorToolSummary.push(nl2 !== -1 ? msg.content.slice(fileHdrIdx, nl2).trim() : msg.content.slice(fileHdrIdx, fileHdrIdx + 160).trim());
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        flushPriorToolSummary();
+
+        let safeContent = msg.content || '';
+        if (msg.role === 'assistant' && (!msg.tool_calls || msg.tool_calls.length === 0)) {
+            if (typeof safeContent === 'string' && !safeContent.trim()) {
+                // Drop stale 0-token assistant turns so they never break alternating chat history
+                continue;
+            }
+            if (typeof safeContent === 'string' &&
+                (/^\s*\[Workspace\s*&\s*Tool\s*Activity\s+in\s+this\s+turn:/i.test(safeContent) ||
+                 /^\s*\[Earlier\s+inspected\s+files\/commands\s+in\s+this\s+session:/i.test(safeContent))) {
+                continue;
+            }
+        }
 
         const cleanedMsg = {
             role: msg.role,
-            content: msg.content || ''
+            content: safeContent
         };
+        if (msg.tool_call_id) {
+            cleanedMsg.tool_call_id = msg.tool_call_id;
+        }
 
         if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
             // Only preserve tool calls for tools that are currently enabled
             const allowedCalls = msg.tool_calls.filter(tc => {
                 const name = (tc && tc.function && tc.function.name) ? tc.function.name : (tc && tc.name ? tc.name : '');
                 if (!name) return true;
-                return activeTools.includes(name) || name.startsWith('mcp__') || name.startsWith('tinobruno-');
+                return activeTools.includes(name) || (isMinnieToolName(name) && activeTools.includes('minnie_express')) || name.startsWith('mcp__') || name.startsWith('tinobruno-');
             });
             if (allowedCalls.length > 0) {
                 cleanedMsg.tool_calls = allowedCalls;
@@ -3717,33 +5747,17 @@ function buildOptimizedMessagesPayload() {
             cleanedMsg.tool_calls = msg.tool_calls;
         }
 
-        // If explicitly requested, preserve past reasoning; otherwise omit past reasoning traces
-        // to avoid injecting thousands of redundant <think> tokens into subsequent turns.
+        // If explicitly requested, preserve past reasoning; otherwise omit full past reasoning traces
+        // while keeping any compact `reasoning_note` conclusion so C++ sliding-window compaction retains findings!
         if (agenticSettings.omitPastReasoning === false && msg.reasoning_content) {
             cleanedMsg.reasoning_content = msg.reasoning_content;
-        }
-
-        // Compact past bulky tool outputs from older turns (skip the immediate prior turn to preserve KV cache prefix)
-        const isImmediatePriorTurn = (idx >= historySlice.length - 4);
-        if (agenticSettings.compactToolOutputs !== false && !isCurrentActiveTurn && !isImmediatePriorTurn) {
-            if (cleanedMsg.role === 'tool' || cleanedMsg.role === 'function') {
-                if (cleanedMsg.content && cleanedMsg.content.length > 3000) {
-                    cleanedMsg.content = cleanedMsg.content.slice(0, 2000) + `\n... [Content compacted for context window: total ${cleanedMsg.content.length} chars]`;
-                }
-            } else if (cleanedMsg.role === 'assistant' || cleanedMsg.role === 'user') {
-                if (cleanedMsg.content && cleanedMsg.content.includes('<tool_response>')) {
-                    cleanedMsg.content = cleanedMsg.content.replace(/<tool_response>([\s\S]*?)<\/tool_response>/g, (match, p1) => {
-                        if (p1.length > 3000) {
-                            return `<tool_response>\n${p1.slice(0, 2000)}\n... [Output compacted for context: ${p1.length} chars]\n</tool_response>`;
-                        }
-                        return match;
-                    });
-                }
-            }
+        } else if (msg.reasoning_note) {
+            cleanedMsg.reasoning_note = msg.reasoning_note;
         }
 
         messagesToSend.push(cleanedMsg);
     }
+    flushPriorToolSummary();
 
     return messagesToSend;
 }
@@ -3820,20 +5834,26 @@ function extractToolCallsFromContent(text) {
         const inner = m[1].trim();
         if (!inner) continue;
 
-        // Check Nemotron format: <function=name><parameter=k>v</parameter></function>
-        const nemoFnMatch = inner.match(/<\s*function\s*=\s*([a-zA-Z0-9_-]+)\s*>([\s\S]*?)<\/\s*function\s*>/i);
+        // Check Qwen / Nemotron XML format: <function=name><parameter=k>v</parameter></function> (including truncated/unclosed blocks)
+        const nemoFnMatch = inner.match(/<\s*function\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?\s*>([\s\S]*?)(?:<\/\s*function\s*>|$)/i);
         if (nemoFnMatch) {
             const fnName = nemoFnMatch[1];
             const fnBody = nemoFnMatch[2];
             const argsObj = {};
-            const paramRegex = /<\s*parameter\s*=\s*([a-zA-Z0-9_-]+)\s*>([\s\S]*?)<\/\s*parameter\s*>/gi;
+            const paramRegex = /<\s*parameter\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?[^>]*>([\s\S]*?)(?=<\/\s*parameter\s*>|<\s*parameter\b|$)/gi;
             let pm;
+            const stringOnlyKeys = new Set(['code', 'content', 'replacement_content', 'target_content', 'old_content', 'path', 'command', 'query', 'url', 'name', 'expression', 'mode', 'pattern']);
             while ((pm = paramRegex.exec(fnBody)) !== null) {
                 const pName = pm[1].trim();
-                let pVal = pm[2].trim();
-                try {
-                    pVal = JSON.parse(pVal);
-                } catch (e) {}
+                let pVal = pm[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+                if (!stringOnlyKeys.has(pName)) {
+                    const trimmedVal = pVal.trim();
+                    try {
+                        pVal = JSON.parse(trimmedVal);
+                    } catch (e) {
+                        pVal = trimmedVal;
+                    }
+                }
                 argsObj[pName] = pVal;
             }
             addCall(fnName, argsObj);
@@ -3846,12 +5866,20 @@ function extractToolCallsFromContent(text) {
             const args = parsed.arguments || parsed.parameters || (parsed.function && parsed.function.arguments) || parsed;
             if (name) addCall(name, args);
         } catch (e) {
-            const nameMatch = inner.match(/"name"\s*:\s*"([^"]+)"/);
+            const nameMatch = inner.match(/"(?:name|tool|function)"\s*:\s*"([^"]+)"/);
             if (nameMatch) {
                 const name = nameMatch[1];
                 let args = {};
                 const queryMatch = inner.match(/"query"\s*:\s*"([^"]+)"/);
                 if (queryMatch) args.query = queryMatch[1];
+                const urlMatch = inner.match(/"url"\s*:\s*"([^"]+)"/);
+                if (urlMatch) args.url = urlMatch[1];
+                const codeIdx = inner.search(/"code"\s*:\s*"/);
+                if (codeIdx !== -1) {
+                    const afterKey = inner.slice(codeIdx).replace(/^"code"\s*:\s*"/, '');
+                    const trimmedCode = afterKey.replace(/"\s*\}\s*\}?\s*$/, '');
+                    args.code = trimmedCode.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+                }
                 addCall(name, args);
             }
         }
@@ -3920,11 +5948,11 @@ function extractToolCallsFromContent(text) {
                         let args = parsed.arguments || parsed.parameters || parsed.args || parsed.function?.arguments;
                         // For generic "name" key: only accept if it has arguments or is an explicit function object
                         if (!name && parsed.name && typeof parsed.name === 'string') {
-                            if (args || parsed.type === 'function' || activeTools.includes(parsed.name) || parsed.name.startsWith('mcp__') || parsed.name.startsWith('tinobruno-')) {
+                            if (args || parsed.type === 'function' || activeTools.includes(parsed.name) || parsed.name === 'record_finding' || parsed.name === 'record_ruled_out' || parsed.name.startsWith('mcp__') || parsed.name.startsWith('tinobruno-')) {
                                 name = parsed.name;
                             }
                         }
-                        if (!args && (parsed.query || parsed.url || parsed.path || parsed.command)) {
+                        if (!args && (parsed.query || parsed.url || parsed.path || parsed.command || parsed.file || parsed.area)) {
                             const { name: _n, function: _f, type: _t, tool: _tool, action: _act, tool_name: _tn, function_name: _fn, ...rest } = parsed;
                             args = rest;
                         }
@@ -3950,11 +5978,43 @@ function extractToolCallsFromContent(text) {
     return calls;
 }
 
+function isKnownToolCallIdentifier(name) {
+    if (!name || typeof name !== 'string') return false;
+    const n = name.trim().toLowerCase();
+    const builtin = new Set([
+        'web_search', 'google_search', 'youtube_search',
+        'fetch_url', 'fetch_page', 'get_url',
+        'create_3d_model', 'model_3d',
+        'minnie_express', 'set_expression', 'avatar_expression', 'express_emotion', 'minnie_emotion',
+        'read_file', 'view_file',
+        'write_file', 'create_file',
+        'edit_file', 'modify_file',
+        'execute_command', 'run_command',
+        'record_finding', 'record_ruled_out'
+    ]);
+    return builtin.has(n) || n.startsWith('mcp__') || n.startsWith('tinobruno-');
+}
+
+function isParsedObjectToolCall(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const rawName = parsed.name || parsed.tool || parsed.tool_name || parsed.function_name ||
+                    (parsed.function && (typeof parsed.function === 'string' ? parsed.function : parsed.function.name));
+    if (!isKnownToolCallIdentifier(rawName)) return false;
+    return (parsed.arguments !== undefined || parsed.parameters !== undefined || parsed.args !== undefined ||
+            (parsed.function && typeof parsed.function === 'object') ||
+            parsed.code !== undefined || parsed.content !== undefined ||
+            parsed.path !== undefined || parsed.command !== undefined || parsed.query !== undefined ||
+            parsed.url !== undefined || parsed.file !== undefined || parsed.area !== undefined ||
+            parsed.expression !== undefined || parsed.emotion !== undefined);
+}
+
 function stripToolCallsFromText(text) {
     if (!text) return '';
     let out = text;
 
-    // 1. Remove complete & trailing unclosed <tool_call> tags
+    // 1. Remove complete & trailing unclosed <tool_call> and <round_digest> tags
+    out = out.replace(/<\s*round_digest\s*>[\s\S]*?(?:<\/\s*round_digest\s*>|$)/gi, '');
+    out = out.replace(/<\/?\s*round_digest\s*>/gi, '');
     out = out.replace(/<\s*tool_call>[\s\S]*?(?:<\/\s*tool_call>|$)/gi, '');
     out = out.replace(/<\/?\s*tool_calls?>/gi, '');
     out = out.replace(/<\s*function_call>[\s\S]*?(?:<\/\s*function_call>|$)/gi, '');
@@ -3965,16 +6025,31 @@ function stripToolCallsFromText(text) {
     out = out.replace(/<\/?\s*[｜|]?DSML[｜|]?[^>]*>/gi, '');
     out = out.replace(/<\s*[｜|]?tool (?:call begin|call end|sep|outputs begin|outputs end)[｜|]?>/gi, '');
 
-    // 3. Remove markdown blocks wrapping tool call JSON: ```(?:json)?\s*\{[\s\S]*?\}\s*```
-    out = out.replace(/```(?:json)?\s*\{[\s\S]*?(?:"name"|"function"|"tool"|"query"|"action")[\s\S]*?\}\s*```/gi, '');
-    out = out.replace(/```(?:json)?\s*\{[\s\S]*?(?:"name"|"function"|"tool"|"query"|"action")[\s\S]*$/gi, '');
+    // 3. Remove ```json blocks ONLY when their payload is an actual tool call (never cross ``` fences or wipe report examples!)
+    out = out.replace(/```(?:json)?\s*\n?(\{[^`]*\})\s*```/gi, (fullMatch, jsonBody) => {
+        try {
+            const parsed = JSON.parse(jsonBody.trim());
+            if (isParsedObjectToolCall(parsed)) return '';
+        } catch (_) {}
+        return fullMatch;
+    });
+    out = out.replace(/```(?:json)?\s*\n?(\{\s*"(?:name|function|tool)"\s*:\s*"([^"]+)"[^`]*)$/gi, (fullMatch, _body, toolName) => {
+        return isKnownToolCallIdentifier(toolName) ? '' : fullMatch;
+    });
 
-    // 4. Remove balanced JSON objects that represent tool calls
+    // 4. Remove bare balanced JSON objects outside code fences ONLY when they represent actual tool calls
     let result = '';
     let i = 0;
     const len = out.length;
+    let inCodeFence = false;
     while (i < len) {
-        if (out[i] === '{') {
+        if (out.startsWith('```', i)) {
+            inCodeFence = !inCodeFence;
+            result += '```';
+            i += 3;
+            continue;
+        }
+        if (!inCodeFence && out[i] === '{') {
             const start = i;
             let depth = 0;
             let inString = false;
@@ -4012,15 +6087,10 @@ function stripToolCallsFromText(text) {
                 let isTool = false;
                 try {
                     const parsed = JSON.parse(candidate);
-                    if (parsed && typeof parsed === 'object') {
-                        if (parsed.name || parsed.tool || parsed.action || parsed.tool_name || parsed.function_name ||
-                            (parsed.function && (typeof parsed.function === 'string' || parsed.function.name)) ||
-                            (parsed.query && typeof parsed.query === 'string')) {
-                            isTool = true;
-                        }
-                    }
-                } catch (e) {
-                    if (/"(?:name|function|tool|query|action)"\s*:\s*"[^"]+"/.test(candidate)) {
+                    isTool = isParsedObjectToolCall(parsed);
+                } catch (_) {
+                    const m = candidate.match(/^\{\s*"(?:name|function|tool)"\s*:\s*"([^"]+)"/);
+                    if (m && isKnownToolCallIdentifier(m[1])) {
                         isTool = true;
                     }
                 }
@@ -4031,7 +6101,8 @@ function stripToolCallsFromText(text) {
                 }
             } else {
                 const trailing = out.slice(start);
-                if (/"(?:name|function|tool|query|action)"\s*:\s*"[^"]+"/.test(trailing)) {
+                const m = trailing.match(/^\{\s*"(?:name|function|tool)"\s*:\s*"([^"]+)"/);
+                if (m && isKnownToolCallIdentifier(m[1])) {
                     break;
                 }
             }
@@ -4042,6 +6113,8 @@ function stripToolCallsFromText(text) {
 
     out = result;
     out = out.replace(/```(?:json)?\s*```/g, '');
+    out = out.replace(/<\|im_start\|>(?:\s*(?:user|assistant|system))?\s*$/gi, '');
+    out = out.replace(/<\|im_end\|>\s*$/gi, '');
     return out.trim();
 }
 
@@ -4053,11 +6126,9 @@ function isRawToolCallString(text) {
         trimmed.startsWith('<｜DSML') || trimmed.startsWith('<|DSML') || trimmed.startsWith('<DSML')) {
         return true;
     }
-    if (trimmed.startsWith('```json') || trimmed.startsWith('```')) {
-        if (trimmed.includes('"name"') || trimmed.includes('"function"')) return true;
-    }
-    if (trimmed.startsWith('{')) {
-        if (trimmed.includes('"name"') || trimmed.includes('"function"')) return true;
+    const bareMatch = trimmed.match(/^(?:```(?:json)?\s*)?\{\s*"(?:name|function|tool)"\s*:\s*"([^"]+)"/i);
+    if (bareMatch && isKnownToolCallIdentifier(bareMatch[1])) {
+        return true;
     }
     return stripToolCallsFromText(text).length === 0;
 }
@@ -4495,7 +6566,15 @@ function executeBrowserFetch(url, mode = 'text', pattern = '', maxChars = 4000) 
 
 async function executeClientToolCall(tc, turnRetrievedDocs = null) {
     const activeTools = getActiveToolsPayload();
-    if (tc && tc.name && !activeTools.includes(tc.name) && !tc.name.startsWith('mcp__') && !tc.name.startsWith('tinobruno-')) {
+    const isAuditLedgerTool = tc && (tc.name === 'record_finding' || tc.name === 'record_ruled_out');
+    if (window.__currentAuditSliceId && tc && (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'create_3d_model' || tc.name === 'minnie_express')) {
+        return `[Audit Slice Read-Only Guard: '${tc.name}' is disabled during security audit slices so the repository remains untouched. Call record_finding(...) to persist verified vulnerabilities into findings_ledger.jsonl.]`;
+    }
+    if (window.__auditHarvestOnlyMode && tc && !isAuditLedgerTool) {
+        return `[Audit Slice Harvest Mode: Exploration steps for Slice ${window.__currentAuditSliceId || ''} are complete. Do NOT call '${tc.name}' now — immediately call record_finding(...) for every vulnerability you already verified in this slice (and record_ruled_out(...) for verified safe controls), or reply SLICE_CLEAN.]`;
+    }
+    const isMinnieAlias = tc && (tc.name === 'minnie_express' || tc.name === 'set_expression' || tc.name === 'avatar_expression' || tc.name === 'express_emotion' || tc.name === 'minnie_emotion');
+    if (tc && tc.name && !isAuditLedgerTool && !activeTools.includes(tc.name) && !(isMinnieAlias && activeTools.includes('minnie_express')) && !tc.name.startsWith('mcp__') && !tc.name.startsWith('tinobruno-')) {
         console.warn(`[Tool Execution Guard] Tool '${tc.name}' is disabled in settings. Refusing execution.`);
         return `Error: Tool '${tc.name}' is disabled in user settings and cannot be executed.`;
     }
@@ -4619,7 +6698,10 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                 addRetrievedDocument(data.retrieved_document);
                 if (turnRetrievedDocs) turnRetrievedDocs.push(data.retrieved_document);
             }
-            return data.output || JSON.stringify(data);
+            if (typeof data.output === 'string' && data.output.trim().length > 0) {
+                return data.output;
+            }
+            return `[Web Search Results: "${query}"]\nNo matching web results were returned for this query (0 hits or search provider rate-limited repeated queries). Do NOT repeat similar web_search calls — synthesize your answer now using any results already gathered above and your general knowledge.`;
         } catch (err) {
             return `[Failed to execute ${tc.name}: ${err.message}]`;
         }
@@ -4628,24 +6710,81 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
         try {
             args = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
         } catch (e) {
-            args = { code: tc.arguments };
+            const rawArgs = String(tc.arguments || '');
+            const xmlCode = rawArgs.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
+            if (xmlCode && xmlCode[1]) {
+                const xmlName = rawArgs.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?name["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
+                args = {
+                    name: xmlName && xmlName[1] ? xmlName[1].trim() : '3D Model',
+                    code: xmlCode[1].replace(/^\r?\n/, '').replace(/\r?\n$/, '')
+                };
+            } else {
+                const cIdx = rawArgs.search(/"code"\s*:\s*"/);
+                if (cIdx !== -1) {
+                    const rawSlice = rawArgs.slice(cIdx).replace(/^"code"\s*:\s*"/, '').replace(/"\s*\}\s*\}?\s*$/, '');
+                    args = { code: rawSlice.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\') };
+                } else {
+                    args = { code: rawArgs };
+                }
+            }
         }
-        const modelCode = args.code || '';
+        const modelCode = (args.code || '')
+
+            .replace(/^```(?:javascript|js)?\s*\r?\n?/i, '')
+
+            .replace(/\r?\n?```\s*$/i, '')
+
+            .replace(/"\s*\}\s*\}\s*,?\s*\{\s*"(?:name|tool|function|action)"[\s\S]*$/i, '')
+
+            .replace(/"\s*\}\s*$/, '')
+
+            .trim();
         const modelName = args.name || '3D Model';
         if (modelCode) {
             window.lastUserPromptWas3D = true;
             loadHtmlIntoPreview(modelCode, true);
+            if (typeof ThreeStudio !== 'undefined') {
+                ThreeStudio.openWithCode(modelCode);
+            }
             return `Successfully generated and loaded 3D model "${modelName}" into 3D Studio.`;
         }
         return `Error: No 3D model code provided.`;
+    } else if (tc.name === 'minnie_express' || tc.name === 'set_expression' || tc.name === 'avatar_expression' || tc.name === 'express_emotion' || tc.name === 'minnie_emotion') {
+        let args = {};
+        try {
+            args = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+        } catch (e) {
+            args = { expression: String(tc.arguments || 'wink').trim() };
+        }
+        const expr = args.expression || args.emotion || 'wink';
+        const dur = args.duration_sec !== undefined ? Number(args.duration_sec) : 6;
+        const resolved = window.MinnieAvatar ? window.MinnieAvatar.express(expr, dur) : expr;
+        return `Minnie avatar is now expressing '${resolved}' in the Web UI. Now deliver your response to the user without calling minnie_express again in this turn.`;
     } else {
         try {
+            let execArgs = tc.arguments;
+            if (tc.name === 'read_file') {
+                try {
+                    const parsed = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : Object.assign({}, tc.arguments || {});
+                    if (parsed && typeof parsed === 'object' && !parsed.max_bytes) {
+                        const modelMaxCtx = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
+                        if (window.__currentAuditSliceId && modelMaxCtx <= 20480) {
+                            parsed.max_bytes = 12000;
+                        } else {
+                            parsed.max_bytes = (modelMaxCtx <= 8192) ? 6000 : ((modelMaxCtx <= 20480) ? 18000 : 28000);
+                        }
+                        execArgs = JSON.stringify(parsed);
+                    }
+                } catch (_) {}
+            }
             const res = await fetch(`${getApiBase()}/api/tool/execute`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     name: tc.name,
-                    arguments: tc.arguments,
+                    arguments: execArgs,
+                    session_id: currentSessionId || '',
+                    slice: window.__currentAuditSliceId || '',
                     timeout_ms: (agenticSettings.timeoutSec || 60) * 1000,
                     require_external_authorization: agenticSettings.requireAuth !== false,
                     workspace_boundary_enforced: agenticSettings.boundaryEnforced !== false,
@@ -4660,18 +6799,68 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                 addRetrievedDocument(data.retrieved_document);
                 if (turnRetrievedDocs) turnRetrievedDocs.push(data.retrieved_document);
             }
-            return data.output || JSON.stringify(data);
+            if (tc.name === 'write_file' && !data.authorization_required && !(typeof data.output === 'string' && data.output.startsWith('Error'))) {
+                try {
+                    const wArgs = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                    const wPath = String(wArgs.path || '').trim();
+                    const wContent = String(wArgs.content || '');
+                    if (/\.html?$/i.test(wPath) && /<(?:!doctype|html|body|canvas|script)/i.test(wContent)) {
+                        loadHtmlIntoPreview(wContent, true);
+                    }
+                } catch (_) {}
+            }
+            if (typeof data.output === 'string' && data.output.length > 0) {
+                return data.output;
+            }
+            return '[Tool executed successfully with no output]';
         } catch (err) {
             return `[Failed to execute ${tc.name}: ${err.message}]`;
         }
     }
 }
 
-async function sendMessage(options = {}) {
-    const text = chatInput.value.trim();
-    if (!text || isGenerating) return;
+function isSecurityAuditPrompt(promptText) {
+    if (!promptText || typeof promptText !== 'string') return false;
+    if (promptText.includes('<security_audit_protocol>')) return true;
+    const lower = promptText.toLowerCase();
+    const directPhrases = [
+        'security assessment', 'security audit', 'security review', 'security scan',
+        'security analysis', 'security evaluation', 'vulnerability assessment',
+        'vulnerability audit', 'vulnerability scan', 'vulnerability analysis',
+        'find vulnerabilities', 'find security', 'check for vulnerabilities',
+        'look for vulnerabilities', 'search for vulnerabilities', 'hunt for vulnerabilities',
+        'code audit', 'source code audit', 'repo audit', 'repository audit',
+        'audit this project', 'audit the project', 'audit this repo', 'audit the repo',
+        'audit this codebase', 'audit the codebase', 'penetration test', 'pentest',
+        'leaked sensitive', 'sensitive info', 'sensitive data', 'leaked secret',
+        'leaked credential', 'leaked key', 'leaked token', 'secret scan',
+        'check for secrets', 'check for leaks', 'check for leaked',
+        'exposed secrets', 'exposed credentials', 'opsec',
+        'analisi di sicurezza', 'audit di sicurezza', 'valutazione di sicurezza',
+        'revisione di sicurezza', 'trova vulnerabilit', 'cerca vulnerabilit',
+        'controlla vulnerabilit', 'informazioni sensibili', 'dati sensibili',
+        'segreti esposti', 'credenziali esposte'
+    ];
+    for (const p of directPhrases) {
+        if (lower.includes(p)) return true;
+    }
+    if (/\baudit\s+(?:in\s+|of\s+|on\s+)?(?:[a-z]:[\\/]?[a-z0-9_.-]+|\/[a-z0-9_.-]+)/.test(lower)) return true;
+    const hasSecTerm = /(?:vulnerabilit|hardcoded\s+(?:secret|password|key)|clear\s*text\s+password|cleartext\s+password|security\s+(?:bug|issue|flaw))/.test(lower);
+    const hasRepoTarget = /(?:project|repo|codebase|workspace|github\.com|gitlab\.com|bitbucket\.org|progetto|codice|[a-z]:[\\/]?[a-z0-9_.-]+)/.test(lower);
+    const isPureDef = /^(?:what\s+is\s+|what\s+are\s+|explain\s+|cos'è\s+|cosa\s+sono\s+)/.test(lower);
+    return hasSecTerm && hasRepoTarget && !isPureDef;
+}
 
-    const wasVoicePrompt = (options && options.fromVoice === true) || isCurrentInputFromVoice || (typeof isVoiceRecording !== 'undefined' && isVoiceRecording);
+async function sendMessage(options = {}) {
+    const resumeDoc = (options && options.resumeCheckpoint) ? options.resumeCheckpoint : null;
+    const text = resumeDoc ? (resumeDoc.last_user_prompt || currentSessionTitle || 'Continue task') : chatInput.value.trim();
+    if ((!text && !resumeDoc) || isGenerating) return;
+
+    const existingResumeBanner = document.getElementById('active-session-resume-banner');
+    if (existingResumeBanner) existingResumeBanner.remove();
+    loadedResumableSession = null;
+
+    const wasVoicePrompt = !resumeDoc && ((options && options.fromVoice === true) || isCurrentInputFromVoice || (typeof isVoiceRecording !== 'undefined' && isVoiceRecording));
     isCurrentInputFromVoice = false;
 
     // Immediately terminate any ongoing voice recognition and detach handlers so trailing results cannot write to input
@@ -4694,72 +6883,151 @@ async function sendMessage(options = {}) {
     currentAbortController = new AbortController();
 
     // Clean chat input and reset all dictation buffers
-    chatInput.value = '';
-    preSpeechInputValue = '';
-    speechFinalTranscript = '';
-    chatInput.style.height = 'auto';
+    if (!resumeDoc) {
+        chatInput.value = '';
+        preSpeechInputValue = '';
+        speechFinalTranscript = '';
+        chatInput.style.height = 'auto';
+    }
     sendBtn.disabled = true;
     setGeneratingState(true);
     // Detect if user prompt is asking for 3D model creation
     const is3dPrompt = /(?:\b3d\b|three\.?js|\bmodel\b|\bmesh\b|\bobj\b|\bgltf\b)/i.test(text) ||
-                       (activeImageAttachment && /(?:model|3d|mesh|render|create)/i.test(text));
+                       (!resumeDoc && activeImageAttachment && /(?:model|3d|mesh|render|create)/i.test(text));
     window.lastUserPromptWas3D = is3dPrompt;
-    if (is3dPrompt) {
+    if (is3dPrompt && !resumeDoc) {
         if (!isPreviewOpen) openPreviewPanel();
         switchPreviewTab('tab-3d');
     }
 
-    // Index where this turn starts in chatHistory
-    const turnHistoryStartIndex = chatHistory.length;
-
-    // Add user message (with optional image attachment)
-    let userMsgContent = text;
-    let attachedImg = null;
-    if (activeImageAttachment) {
-        attachedImg = Object.assign({}, activeImageAttachment);
-        window.__lastUploadedImage = attachedImg.dataUrl;
-        if (!window.__lastUploadedImageElement || window.__lastUploadedImageElement.src !== attachedImg.dataUrl) {
-            const cachedImg = new Image();
-            cachedImg.crossOrigin = 'anonymous';
-            cachedImg.src = attachedImg.dataUrl;
-            window.__lastUploadedImageElement = cachedImg;
-        }
-        let sendText = text ? text.trim() : "";
-        let lower = sendText.toLowerCase();
-        if (!sendText || lower === "describe this image" || lower === "describe the image" || lower === "describe image" || lower === "what is this" || lower === "what is this?" || lower === "what's this") {
-            sendText = "What is shown in this image?";
-        }
-        userMsgContent = [
-            { type: "text", text: sendText },
-            { type: "image_url", image_url: { url: attachedImg.dataUrl } }
-        ];
-        removeImageAttachment();
-        if (typeof ThreeStudio !== 'undefined' && ThreeStudio.updatePhotoTextureButtons) {
-            ThreeStudio.updatePhotoTextureButtons();
-        }
+    if (!currentSessionId) {
+        currentSessionId = (resumeDoc && resumeDoc.id) ? resumeDoc.id : generateSessionId();
+        currentSessionCreatedAt = (resumeDoc && resumeDoc.created_at) ? resumeDoc.created_at : Date.now();
     }
-    appendMessage('user', text || "Describe this image", attachedImg, wasVoicePrompt);
-    chatHistory.push({ role: 'user', content: userMsgContent });
+    if (!currentSessionTitle) {
+        currentSessionTitle = (resumeDoc && resumeDoc.title) ? resumeDoc.title : (text || 'Image Analysis').slice(0, 72);
+    }
 
-    // Create assistant message container
-    const assistantMsgDiv = createMessageContainer('assistant');
-    messagesContainer.appendChild(assistantMsgDiv);
+    // Index where this turn starts in chatHistory
+    let turnHistoryStartIndex = chatHistory.length;
+    let assistantMsgDiv = null;
+    let currentTurnUIRecord = null;
+    let attachedImg = null;
+
+    if (resumeDoc) {
+        if (Array.isArray(resumeDoc.chat_history) && chatHistory.length === 0) {
+            chatHistory = resumeDoc.chat_history.slice();
+        }
+        turnHistoryStartIndex = (typeof resumeDoc.turn_history_start_idx === 'number')
+            ? resumeDoc.turn_history_start_idx
+            : Math.max(0, chatHistory.findLastIndex ? chatHistory.findLastIndex(m => m.role === 'user' && !String(m.content || '').startsWith('[')) : 0);
+
+        const allAsst = messagesContainer.querySelectorAll('.message.assistant');
+        assistantMsgDiv = allAsst.length > 0 ? allAsst[allAsst.length - 1] : null;
+        if (!assistantMsgDiv) {
+            appendMessage('user', text);
+            assistantMsgDiv = createMessageContainer('assistant');
+            messagesContainer.appendChild(assistantMsgDiv);
+        }
+        if (currentSessionTurnsUI.length > 0) {
+            currentTurnUIRecord = currentSessionTurnsUI[currentSessionTurnsUI.length - 1];
+        } else {
+            currentTurnUIRecord = { userText: text, wasVoice: false, assistant: { rounds: [], finalContent: '', elapsedSec: 0 } };
+            currentSessionTurnsUI.push(currentTurnUIRecord);
+        }
+    } else {
+        // Add user message (with optional image attachment)
+        let userMsgContent = text;
+        if (activeImageAttachment) {
+            attachedImg = Object.assign({}, activeImageAttachment);
+            window.__lastUploadedImage = attachedImg.dataUrl;
+            if (!window.__lastUploadedImageElement || window.__lastUploadedImageElement.src !== attachedImg.dataUrl) {
+                const cachedImg = new Image();
+                cachedImg.crossOrigin = 'anonymous';
+                cachedImg.src = attachedImg.dataUrl;
+                window.__lastUploadedImageElement = cachedImg;
+            }
+            let sendText = text ? text.trim() : "";
+            let lower = sendText.toLowerCase();
+            if (!sendText || lower === "describe this image" || lower === "describe the image" || lower === "describe image" || lower === "what is this" || lower === "what is this?" || lower === "what's this") {
+                sendText = "What is shown in this image?";
+            }
+            userMsgContent = [
+                { type: "text", text: sendText },
+                { type: "image_url", image_url: { url: attachedImg.dataUrl } }
+            ];
+            removeImageAttachment();
+            if (typeof ThreeStudio !== 'undefined' && ThreeStudio.updatePhotoTextureButtons) {
+                ThreeStudio.updatePhotoTextureButtons();
+            }
+        }
+        appendMessage('user', text || "Describe this image", attachedImg, wasVoicePrompt);
+        chatHistory.push({ role: 'user', content: userMsgContent });
+
+        // Create assistant message container
+        assistantMsgDiv = createMessageContainer('assistant');
+        messagesContainer.appendChild(assistantMsgDiv);
+        currentTurnUIRecord = {
+            userText: text || "Describe this image",
+            wasVoice: wasVoicePrompt,
+            imageMeta: attachedImg ? { filename: attachedImg.filename || 'image.png', filesize: attachedImg.filesize || '' } : null,
+            assistant: { rounds: [], finalContent: '', elapsedSec: 0 }
+        };
+        currentSessionTurnsUI.push(currentTurnUIRecord);
+    }
+
     if (typeof resetStreamingTtsSession === 'function') {
         resetStreamingTtsSession(assistantMsgDiv);
     }
 
-    // Add reasoning block (hidden initially)
-    let reasoningBlock = null;
-    let reasoningContent = null;
-    let mainContent = document.createElement('div');
-    assistantMsgDiv.querySelector('.msg-content').appendChild(mainContent);
+    const activeTools = getActiveToolsPayload();
+    const isSecurityAuditTurn = resumeDoc
+        ? !!resumeDoc.is_security_audit
+        : (!window.serverToolsDisabled && !(zdbSettings && zdbSettings.enabled) && activeTools.length > 0 && isSecurityAuditPrompt(text));
 
     const isEffortNone = reasoningEffort ? (reasoningEffort.value === 'none') : false;
     const isThinkingChecked = thinkingEnabled ? thinkingEnabled.checked : true;
-    const baseThinking = attachedImg ? false : (isThinkingChecked && !isEffortNone);
-    // Voice prompt speed optimization: disable thinking on the fly for fast conversational responses
-    const isVoiceBypassThinking = wasVoicePrompt && (typeof voiceSettings === 'undefined' || voiceSettings.disableThinkingForVoice !== false);
+    const baseThinking = attachedImg ? false : ((isThinkingChecked && !isEffortNone) || isSecurityAuditTurn);
+    // Voice prompt speed optimization: disable thinking on the fly for fast conversational responses (unless running a security audit)
+    const isVoiceBypassThinking = !isSecurityAuditTurn && wasVoicePrompt && (typeof voiceSettings === 'undefined' || voiceSettings.disableThinkingForVoice !== false);
     const isThinking = isVoiceBypassThinking ? false : baseThinking;
+    const modelMaxCtxForTurn = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
+    const autoAuditRounds = (modelMaxCtxForTurn <= 8192) ? 45 : ((modelMaxCtxForTurn <= 20480) ? 100 : 140);
+    const rawSliderTemp = parseFloat(tempSlider ? tempSlider.value : 0.7);
+    const turnTemperature = rawSliderTemp;
+    const rawEffort = reasoningEffort ? reasoningEffort.value : 'high';
+    const turnReasoningEffort = isThinking ? ((rawEffort === 'none' && isSecurityAuditTurn) ? 'high' : rawEffort) : 'none';
+    const effectiveTurnMode = isSecurityAuditTurn ? 'agentic' : currentOperationalMode;
+    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+        currentTurnUIRecord.assistant.mode = effectiveTurnMode;
+    }
+
+    // Attach or create the Process Timeline / Chat Thought Drawer + Final Response Container
+    let turnTimelineObj = null;
+    const existingTlDetails = assistantMsgDiv.querySelector('details.agentic-process-timeline');
+    if (existingTlDetails) {
+        existingTlDetails.remove();
+    }
+    turnTimelineObj = createAgenticTimelineDOM(assistantMsgDiv, effectiveTurnMode === 'agentic', effectiveTurnMode);
+
+    let reasoningBlock = null;
+    let reasoningContent = null;
+    let currentRoundCard = null;
+    let mainContent = assistantMsgDiv.querySelector('.final-response-container');
+    if (!mainContent) {
+        mainContent = document.createElement('div');
+        mainContent.className = 'final-response-container';
+        assistantMsgDiv.querySelector('.msg-content').appendChild(mainContent);
+    }
+    // Ensure thought/timeline drawer always sits above the final response container
+    if (turnTimelineObj && turnTimelineObj.details && mainContent.parentElement === turnTimelineObj.details.parentElement) {
+        mainContent.parentElement.insertBefore(turnTimelineObj.details, mainContent);
+    }
+    let maxRounds = resumeDoc && resumeDoc.max_rounds
+        ? resumeDoc.max_rounds
+        : ((zdbSettings && zdbSettings.enabled)
+            ? 1
+            : (isSecurityAuditTurn ? Math.max(agenticSettings.maxToolRounds || 10, autoAuditRounds) : (agenticSettings.maxToolRounds || 10)));
 
     // Initial visual feedback while engine starts thinking/elaborating
     const liveIndicator = document.createElement('div');
@@ -4768,17 +7036,21 @@ async function sendMessage(options = {}) {
     liveIndicator.innerHTML = `
         <span class="tool-pulse-spinner"></span>
         <span class="status-msg-text">${
-            isVoiceBypassThinking
-                ? '⚡ Fast voice response (thinking bypassed)'
-                : ((zdbSettings && zdbSettings.enabled)
-                    ? '⚡ Zero Decode Bypass: Evaluating step-0 logit distribution...'
-                    : (isThinking ? 'Thinking and preparing response' : (attachedImg ? 'Analyzing image and preparing response' : 'Preparing response')))
+            resumeDoc
+                ? `▶️ Resuming session from Step ${(resumeDoc.round || 0) + 1}...`
+                : (isSecurityAuditTurn
+                    ? `🛡️ Autonomous Security Audit Protocol active (Agentic, up to ${maxRounds} tool steps)`
+                    : (isVoiceBypassThinking
+                        ? '⚡ Fast voice response (thinking bypassed)'
+                        : ((zdbSettings && zdbSettings.enabled)
+                            ? '⚡ Zero Decode Bypass: Evaluating step-0 logit distribution...'
+                            : (isThinking ? 'Thinking and preparing response' : (attachedImg ? 'Analyzing image and preparing response' : 'Preparing response')))))
         }</span>
         <div class="elaboration-dots"><span></span><span></span><span></span></div>
     `;
     mainContent.appendChild(liveIndicator);
-    const budgetVal = isThinking ? (thinkingBudget ? parseInt(thinkingBudget.value, 10) : 4096) : 0;
-    const activeTools = getActiveToolsPayload();
+    const rawBudget = thinkingBudget ? parseInt(thinkingBudget.value, 10) : 4096;
+    const budgetVal = isThinking ? (isSecurityAuditTurn ? Math.max(rawBudget || 4096, 4096) : rawBudget) : 0;
 
     const startTime = performance.now();
     let totalPromptTokens = 0;
@@ -4794,7 +7066,7 @@ async function sendMessage(options = {}) {
     let totalPrefillMs = 0;
     let totalDecodeMs = 0;
     let turnToolTimeMs = 0;
-    let turnToolCallsCount = 0;
+    let turnToolCallsCount = resumeDoc ? (resumeDoc.tool_calls_count || 0) : 0;
 
     let lastTurnUsage = null;
     let turnEvaluatedTokens = 0;
@@ -4802,11 +7074,72 @@ async function sendMessage(options = {}) {
     let turnPrefillTps = 0;
     let turnPrefillSec = 0;
 
-    const maxRounds = (zdbSettings && zdbSettings.enabled) ? 1 : (agenticSettings.maxToolRounds || 10);
-    let round = 0;
-    const turnExecutedToolKeys = new Set();
+    let round = resumeDoc ? (resumeDoc.round || 0) : 0;
+    let totalDisplayStep = (currentTurnUIRecord && Array.isArray(currentTurnUIRecord.assistant.rounds))
+        ? currentTurnUIRecord.assistant.rounds.length
+        : round;
+    let lastFinishReason = 'stop';
+    const turnExecutedToolRounds = new Map();
+    let consecutiveDuplicateRounds = 0;
+    const duplicateWindowRounds = (modelMaxCtxForTurn <= 20480) ? 3 : 10;
+    const clientToolOutputCap = (modelMaxCtxForTurn <= 8192) ? 8000 : ((modelMaxCtxForTurn <= 20480) ? 20500 : 32000);
     let turnExecutedSearch = false;
+    let turnSearchCallsCount = 0;
+    let chatSearchBudgetReached = false;
+    let emptyReplyRetried = false;
     let turnEncounteredToolIssue = false;
+    let preReportAuditGateDone = resumeDoc ? !!resumeDoc.pre_report_gate_done : false;
+    let lastCallerGrepRound = (resumeDoc && typeof resumeDoc.last_caller_grep_round === 'number') ? resumeDoc.last_caller_grep_round : -999;
+    let lastTargetedReReadRound = (resumeDoc && typeof resumeDoc.last_targeted_reread_round === 'number') ? resumeDoc.last_targeted_reread_round : -999;
+    let auditMidProgressNudges = resumeDoc ? (resumeDoc.audit_nudges || 0) : 0;
+    const distinctSourceFilesRead = new Set((resumeDoc && Array.isArray(resumeDoc.files_inspected_list)) ? resumeDoc.files_inspected_list : []);
+    let turnWasInterrupted = false;
+
+    if (resumeDoc) {
+        const cs = resumeDoc.compaction_state || {};
+        activeTurnCompactionState = {
+            active: true,
+            turnStartIdx: turnHistoryStartIndex,
+            compactedUpToIdx: cs.compactedUpToIdx || (turnHistoryStartIndex + 1),
+            compactedUpToRound: cs.compactedUpToRound || 0,
+            frozenLedgerText: cs.frozenLedgerText || '',
+            factLedger: Array.isArray(resumeDoc.fact_ledger) ? resumeDoc.fact_ledger.slice() : []
+        };
+    } else {
+        activeTurnCompactionState = {
+            active: true,
+            turnStartIdx: turnHistoryStartIndex,
+            compactedUpToIdx: turnHistoryStartIndex + 1,
+            compactedUpToRound: 0,
+            frozenLedgerText: '',
+            factLedger: []
+        };
+    }
+
+    let hasAuditExports = !!(resumeDoc && resumeDoc.has_audit_exports);
+    let auditV2State = (resumeDoc && resumeDoc.audit_v2_state)
+        ? JSON.parse(JSON.stringify(resumeDoc.audit_v2_state))
+        : { completed_slices: [], critic_done: false };
+
+    const buildCurrentCheckpointMeta = (statusStr, canResumeBool) => ({
+        status: statusStr,
+        can_resume: !!canResumeBool,
+        last_user_prompt: text,
+        is_security_audit: isSecurityAuditTurn,
+        has_audit_exports: hasAuditExports,
+        audit_v2_state: auditV2State,
+        turn_history_start_idx: turnHistoryStartIndex,
+        round,
+        max_rounds: maxRounds,
+        tool_calls_count: turnToolCallsCount,
+        files_inspected_count: distinctSourceFilesRead.size,
+        files_inspected_list: Array.from(distinctSourceFilesRead),
+        pre_report_gate_done: preReportAuditGateDone,
+        last_caller_grep_round: lastCallerGrepRound,
+        last_targeted_reread_round: lastTargetedReReadRound,
+        audit_nudges: auditMidProgressNudges
+    });
+    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
 
     try {
         const apiUrl = `${getApiBase()}/v1/chat/completions`;
@@ -4835,13 +7168,1040 @@ async function sendMessage(options = {}) {
         const clientPlatform = (navigator.userAgentData && navigator.userAgentData.platform) ? `"${navigator.userAgentData.platform}"` : '"Windows"';
         const clientCookies = document.cookie || '';
 
+        if (isSecurityAuditTurn) {
+            // ════════════════════════════════════════════════════════════════════════
+            //  V2 Multi-Slice Security Audit Pipeline (Upgrades 1–6)
+            //  Pass 0 Recon -> Clean-KV Slices A..D -> Critic & PoC -> Deterministic Render
+            // ════════════════════════════════════════════════════════════════════════
+            const baseOptMsgs = buildOptimizedMessagesPayload();
+            const pinnedSystemMsg = (baseOptMsgs.length > 0 && baseOptMsgs[0].role === 'system')
+                ? baseOptMsgs[0]
+                : { role: 'system', content: 'You are a senior application security engineer.' };
+
+            const isLocalAuditProvider = (currentLlmProvider || 'local') === 'local';
+            const auditCloudTools = activeTools
+                .filter(t => {
+                    const tn = typeof t === 'string' ? t : (t?.function?.name || t?.name || '');
+                    return tn !== 'write_file' && tn !== 'edit_file' && tn !== 'create_3d_model' && tn !== 'minnie_express';
+                })
+                .concat(['record_finding', 'record_ruled_out']);
+            // On local provider, pass exact activeTools so messages[0] + tools matches the pinned 1,427-token
+            // engine.system_kv_snapshot_ (<0.1ms prefix restore!); <audit_slice> already documents record_finding & record_ruled_out!
+            const auditSliceTools = isLocalAuditProvider ? activeTools : auditCloudTools;
+
+            const extractBestJsonObject = (str, preferredKey = '') => {
+                if (!str || typeof str !== 'string') return null;
+                const candidates = [];
+                let depth = 0, startIdx = -1, inStr = false, escaped = false;
+                for (let i = 0; i < str.length; i++) {
+                    const ch = str[i];
+                    if (inStr) {
+                        if (escaped) { escaped = false; continue; }
+                        if (ch === '\\') { escaped = true; continue; }
+                        if (ch === '"') inStr = false;
+                        continue;
+                    }
+                    if (ch === '"') { inStr = true; continue; }
+                    if (ch === '{') {
+                        if (depth === 0) startIdx = i;
+                        depth++;
+                    } else if (ch === '}') {
+                        if (depth > 0) {
+                            depth--;
+                            if (depth === 0 && startIdx !== -1) {
+                                try {
+                                    const obj = JSON.parse(str.slice(startIdx, i + 1));
+                                    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                                        candidates.push(obj);
+                                    }
+                                } catch (_) {}
+                                startIdx = -1;
+                            }
+                        }
+                    }
+                }
+                if (candidates.length === 0) return null;
+                if (preferredKey) {
+                    for (let k = candidates.length - 1; k >= 0; k--) {
+                        if (Object.prototype.hasOwnProperty.call(candidates[k], preferredKey)) {
+                            return candidates[k];
+                        }
+                    }
+                }
+                return candidates[candidates.length - 1];
+            };
+
+            const streamAuditModelCall = async (msgs, opts = {}) => {
+                const useThink = opts.enableThink !== undefined ? opts.enableThink : isThinking;
+                const synthOnly = !!opts.synthesisOnly;
+                const effBudget = opts.thinkingBudget !== undefined ? opts.thinkingBudget : budgetVal;
+                const callStart = performance.now();
+                let firstTokMs = null;
+                const payload = {
+                    model: currentModelId || 'deepseek-v4-flash',
+                    llm_provider: currentLlmProvider || 'local',
+                    messages: msgs,
+                    max_tokens: opts.maxTokens || (parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000),
+                    temperature: turnTemperature,
+                    repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
+                    stream: true,
+                    enable_thinking: useThink && !synthOnly,
+                    thinking: { type: (useThink && !synthOnly) ? 'enabled' : 'disabled', budget_tokens: (useThink && !synthOnly) ? effBudget : 0 },
+                    max_thinking_tokens: (useThink && !synthOnly) ? effBudget : 0,
+                    reasoning_effort: (useThink && !synthOnly) ? turnReasoningEffort : 'none',
+                    tools: synthOnly ? [] : (opts.toolsArr || auditSliceTools),
+                    mode: 'agentic',
+                    operational_mode: 'agentic',
+                    intent_gating: false,
+                    synthesis_only: synthOnly,
+                    client_tool_execution: true,
+                    disable_security_audit_auto: true
+                };
+                const resp = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'text/event-stream',
+                        'X-Client-User-Agent': clientUa,
+                        'X-Client-Accept-Language': clientLang
+                    },
+                    body: pythonJsonDumps(payload),
+                    signal: currentAbortController.signal
+                });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const reader = resp.body.getReader();
+                const dec = new TextDecoder('utf-8');
+                let buf = '', rawText = '', rawReason = '', fReason = 'stop';
+                let nativeCalls = [];
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buf += dec.decode(value, { stream: true });
+                    const lines = buf.split('\n');
+                    buf = lines.pop();
+                    for (const ln of lines) {
+                        if (!ln.startsWith('data: ')) continue;
+                        const ds = ln.slice(6);
+                        if (ds === '[DONE]') break;
+                        try {
+                            const dj = JSON.parse(ds);
+                            if (dj.kv_cache && typeof renderKvCacheStatusUI === 'function') renderKvCacheStatusUI(dj.kv_cache);
+                            if (dj.usage) {
+                                totalPromptTokens += dj.usage.prompt_tokens || 0;
+                                totalCompletionTokens += dj.usage.completion_tokens || 0;
+                                if (dj.usage.evaluated_prompt_tokens !== undefined) turnEvaluatedTokens += dj.usage.evaluated_prompt_tokens;
+                                if (dj.usage.cached_prompt_tokens !== undefined) turnCachedTokens = Math.max(turnCachedTokens, dj.usage.cached_prompt_tokens);
+                                if (dj.usage.prefill_tps) turnPrefillTps = dj.usage.prefill_tps;
+                                if (dj.usage.prefill_sec) turnPrefillSec += dj.usage.prefill_sec;
+                            }
+                            if (dj.choices && dj.choices.length > 0) {
+                                if (dj.choices[0].finish_reason) fReason = dj.choices[0].finish_reason;
+                                const dlt = dj.choices[0].delta || {};
+                                if ((dlt.reasoning_content || dlt.content || dlt.tool_calls) && firstTokMs === null) {
+                                    firstTokMs = performance.now() - callStart;
+                                    if (round1TtftMs === null) round1TtftMs = firstTokMs;
+                                    totalPrefillMs += firstTokMs;
+                                }
+                                if (dlt.reasoning_content !== undefined) {
+                                    rawReason += dlt.reasoning_content;
+                                    if (opts.onReasoning) opts.onReasoning(rawReason);
+                                }
+                                if (dlt.content !== undefined) {
+                                    rawText += dlt.content;
+                                    if (opts.onContent) opts.onContent(rawText);
+                                }
+                                if (Array.isArray(dlt.tool_calls)) {
+                                    for (const ntc of dlt.tool_calls) {
+                                        const idx = ntc.index !== undefined ? ntc.index : nativeCalls.length;
+                                        if (!nativeCalls[idx]) {
+                                            nativeCalls[idx] = { id: ntc.id || `call_${Date.now()}_${idx}`, type: ntc.type || 'function', name: '', arguments: '' };
+                                        }
+                                        if (ntc.id) nativeCalls[idx].id = ntc.id;
+                                        if (ntc.function) {
+                                            if (ntc.function.name) nativeCalls[idx].name = ntc.function.name;
+                                            if (ntc.function.arguments) nativeCalls[idx].arguments += ntc.function.arguments;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                    }
+                }
+                nativeCalls = nativeCalls.filter(c => c && c.name);
+                const endMs = performance.now() - callStart;
+                if (firstTokMs !== null) totalDecodeMs += Math.max(0, endMs - firstTokMs);
+                const part = partitionContentAndThinking(rawText);
+                const combinedReason = (rawReason ? (rawReason + '\n' + part.thinking) : part.thinking).trim();
+                const cleanVisible = stripToolCallsFromText(part.content);
+                return { rawText, reasoning: combinedReason, cleanContent: cleanVisible, nativeCalls, finishReason: fReason, durationMs: endMs };
+            };
+
+            const liveBadge = document.getElementById('live-status-indicator');
+            const setLiveStatus = (msg) => {
+                if (liveBadge) {
+                    const st = liveBadge.querySelector('.status-msg-text');
+                    if (st) st.textContent = msg;
+                }
+            };
+
+            // ── Stage 0: Pass-0 Deterministic Recon & Drift Map (<1s, 0 LLM tokens) ──
+            setLiveStatus('🔍 Pass 0: Running deterministic Git pickaxe, sink indexer & Helm key-drift scan...');
+            const p0Start = performance.now();
+            const p0Res = await fetch(`${getApiBase()}/api/audit/pass0`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    session_id: currentSessionId,
+                    prompt: text,
+                    authorized_paths: agenticSettings.authorizedPaths || [],
+                    require_external_authorization: agenticSettings.requireAuth !== false,
+                    workspace_boundary_enforced: agenticSettings.boundaryEnforced !== false
+                }),
+                signal: currentAbortController.signal
+            });
+            const p0Data = await p0Res.json();
+            const p0Dur = performance.now() - p0Start;
+
+            if (p0Data && p0Data.authorization_required && p0Data.authorization_required.path) {
+                const reqAuthPath = p0Data.authorization_required.path;
+                if (liveBadge) liveBadge.remove();
+                turnWasInterrupted = true;
+                lastRoundContent = `🔒 **External Directory Authorization Required**\n\nThe requested target directory \`${reqAuthPath}\` is outside the active workspace sandbox (\`${agenticSettings.workspaceDir || './workspace'}\`). Use the authorization prompt to grant read access and automatically start the V2 security audit.`;
+                renderMarkdownContent(lastRoundContent, mainContent);
+                chatHistory.push({ role: 'assistant', content: lastRoundContent });
+                showAuthPrompt(p0Data.authorization_required.tool || 'security_audit', reqAuthPath, 'pass0', text);
+            } else {
+
+            appendAuditStageDividerDOM(
+                turnTimelineObj,
+                'Pass 0 — Deterministic Repository Recon & Drift Map',
+                `${p0Data.total_source_files || 0} files • ${p0Data.git_hits_count || 0} Git hits • ${p0Data.helm_drift_count || 0} Helm drift`
+            );
+            totalDisplayStep++;
+            const p0Card = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `Pass-0 Native Pre-Scanner (${p0Data.total_source_files || 0} files, ${p0Data.total_lines_of_code || 0} LOC)`);
+            if (p0Card) {
+                p0Card.setDigest(`Indexed ${p0Data.total_source_files || 0} files (${p0Data.total_lines_of_code || 0} LOC) | Git hits: ${p0Data.git_hits_count || 0} | Helm drift: ${p0Data.helm_drift_count || 0}${p0Data.bff_or_token_service_detected ? ' | BFF/Token Profile Active' : ''}`);
+                if (p0Data.recon_markdown) p0Card.setNote(p0Data.recon_markdown);
+                p0Card.complete('gate', `Pass-0 Recon Complete (${p0Data.total_source_files || 0} files, 0 LLM tokens)`, p0Dur);
+                p0Card.card.open = false;
+            }
+            if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                currentTurnUIRecord.assistant.rounds.push({
+                    round: totalDisplayStep,
+                    title: `Pass-0 Native Pre-Scanner (${p0Data.total_source_files || 0} files)`,
+                    status: 'gate',
+                    durationMs: p0Dur,
+                    note: p0Data.recon_markdown || '',
+                    tools: []
+                });
+            }
+
+            // ── Stages 1–4: Clean-KV Vertical Map-Reduce Slices (Slices A, B, C, D) ──
+            const slicesList = Array.isArray(p0Data.slices) ? p0Data.slices : [];
+            for (const sliceSpec of slicesList) {
+                if (auditV2State.completed_slices.includes(sliceSpec.id)) {
+                    continue; // Already finished in an earlier checkpointed run!
+                }
+                window.__currentAuditSliceId = sliceSpec.id;
+
+                // Wipe GPU KV cache back to pinned 1,427-token System Snapshot (<0.1ms!)
+                await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
+
+                // Fetch already-recorded finding titles so this slice doesn't duplicate prior slices
+                let priorTitlesBlock = '';
+                try {
+                    const lRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                    const lData = await lRes.json();
+                    if (lData && Array.isArray(lData.findings) && lData.findings.length > 0) {
+                        priorTitlesBlock = '\n\n[Findings Already Locked in findings_ledger.jsonl by Prior Slices — Do NOT re-record duplicates:\n' +
+                            lData.findings.map(f => `- ${f.id} (${f.severity}): ${f.title} [${f.file}#L${f.start_line}]`).join('\n') + '\n]';
+                    }
+                } catch (_) {}
+
+                const sliceDivider = appendAuditStageDividerDOM(turnTimelineObj, sliceSpec.title, `Clean KV • Max ${sliceSpec.max_rounds || 18} steps`);
+                const sliceMessages = [
+                    pinnedSystemMsg,
+                    { role: 'user', content: sliceSpec.prompt + priorTitlesBlock }
+                ];
+                const sliceSeenCalls = new Map();
+                const toolCallIdToDedupKey = new Map();
+                const sliceReadCoverage = new Map(); // normPath -> { totalLines: number, intervals: Array<[number, number]> }
+                const sliceFileZoomCount = new Map(); // normPath -> number of narrow re-reads of already-covered (>=70%) lines (hard cap: 1)
+                const maxSliceRounds = sliceSpec.max_rounds || 18;
+                let sliceRecordedCount = 0;
+                let sliceCriticalCount = 0;
+                let sliceRuledOutCount = 0;
+                let sliceCleanConfirmed = false;
+
+                const repoPrefixNorm = String((p0Data && p0Data.repo_rel_prefix) || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+                const normalizeAuditRelPath = (p) => {
+                    let s = String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+                    if (repoPrefixNorm && s.toLowerCase().startsWith(repoPrefixNorm.toLowerCase() + '/')) {
+                        s = s.slice(repoPrefixNorm.length + 1);
+                    }
+                    return s;
+                };
+                const formatAuditHintPath = (normP) => (repoPrefixNorm ? `${repoPrefixNorm}/${normP}` : normP);
+
+                // Extract ordered priority file paths from sliceSpec.prompt so we can guide the model to unread files!
+                const slicePriorityPaths = [];
+                {
+                    const prioBlockMatch = String(sliceSpec.prompt || '').match(/### Priority Files in Scope[^:]*:\n([\s\S]*?)\n### Pass-0/);
+                    if (prioBlockMatch && prioBlockMatch[1]) {
+                        for (const rawLn of prioBlockMatch[1].split('\n')) {
+                            const m = rawLn.match(/^\s*-\s+([^\s(]+)\s+\(\d+\s+lines\)/);
+                            if (m && m[1]) slicePriorityPaths.push(normalizeAuditRelPath(m[1]));
+                        }
+                    }
+                }
+
+                const recordFileCoveredInterval = (rawPath, sLine, eLine, totalLines) => {
+                    const key = normalizeAuditRelPath(rawPath);
+                    if (!key) return;
+                    let entry = sliceReadCoverage.get(key);
+                    if (!entry) {
+                        entry = { totalLines: totalLines || 0, intervals: [] };
+                        sliceReadCoverage.set(key, entry);
+                    }
+                    if (totalLines > entry.totalLines) entry.totalLines = totalLines;
+                    entry.intervals.push([Math.max(1, sLine), Math.max(sLine, eLine)]);
+                    entry.intervals.sort((a, b) => a[0] - b[0]);
+                    const merged = [];
+                    for (const iv of entry.intervals) {
+                        if (merged.length === 0 || iv[0] > merged[merged.length - 1][1] + 1) {
+                            merged.push([iv[0], iv[1]]);
+                        } else {
+                            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+                        }
+                    }
+                    entry.intervals = merged;
+                };
+
+                const getReadCoverageRatio = (rawPath, reqStart, reqEnd) => {
+                    const entry = sliceReadCoverage.get(normalizeAuditRelPath(rawPath));
+                    if (!entry || entry.intervals.length === 0) return { ratio: 0, summary: '' };
+                    const effEnd = entry.totalLines > 0 ? Math.min(reqEnd, entry.totalLines) : reqEnd;
+                    const span = Math.max(1, effEnd - reqStart + 1);
+                    let covered = 0;
+                    for (const [is, ie] of entry.intervals) {
+                        const os = Math.max(reqStart, is);
+                        const oe = Math.min(effEnd, ie);
+                        if (oe >= os) covered += (oe - os + 1);
+                    }
+                    const summary = entry.intervals.map(([is, ie]) => `${is}-${ie}`).join(', ') +
+                        (entry.totalLines > 0 ? ` of ${entry.totalLines}` : '');
+                    return { ratio: covered / span, summary };
+                };
+
+                const buildStructuralReadDigest = (contentStr, sliceId) => {
+                    const lines = String(contentStr || '').split('\n');
+                    const hdr = (lines[0] || '').trim().slice(0, 180);
+                    const kept = [];
+                    const sigRe = /^\s*(\d+):\s*(.*)$/;
+                    const codeDeclRe = /\b(class|interface|enum|record|public|private|protected|def|func|function|export\s+async|export\s+function)\b/;
+                    const secKeyRe = /(authorize|verify|processAuthorization|getBearerToken|AccessGate|opa|policy|evaluate|buildInput|hashApiKey|isSafeUri|assertSpec|cors|Origin|replaceFirst|replaceAll|normalizePath|Hazelcast|TrustManager|SSLContext|maxRequest|rejectDot|allowQuery|enforce|secured|protected|cookie|ticket|session|secret|password|trustStore|keyStore|return\s+|throw\s+new)/i;
+                    const yamlKeyRe = /^\s{0,6}[A-Za-z0-9_.-]+\s*:\s*[^\s#]/;
+
+                    for (let i = 1; i < lines.length && kept.length < 45; i++) {
+                        const m = lines[i].match(sigRe);
+                        if (!m) continue;
+                        const lno = m[1];
+                        const body = m[2];
+                        const trimmed = body.trim();
+                        if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('import ')) continue;
+                        if (codeDeclRe.test(body) || secKeyRe.test(body) || yamlKeyRe.test(body)) {
+                            kept.push(`  ${lno}: ${trimmed.slice(0, 115)}`);
+                        }
+                    }
+                    const idxBlock = kept.length > 0
+                        ? ('\nPreserved line-number index (use these exact line numbers for record_finding, or read_file a narrow <=90-line start_line..end_line window if needed):\n' + kept.join('\n'))
+                        : '';
+                    return `[Compacted Slice ${sliceId} Structural Digest — ${hdr}${idxBlock}\n]`;
+                };
+
+                const modelMaxCtxForSlice = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
+                const sliceCompactionCharTrigger = (modelMaxCtxForSlice <= 8192) ? 12000 : ((modelMaxCtxForSlice <= 20480) ? 21500 : 70000);
+
+                const estimateSliceChars = () => {
+                    let total = 0;
+                    for (let mi = 1; mi < sliceMessages.length; mi++) {
+                        const m = sliceMessages[mi];
+                        total += (typeof m.content === 'string' ? m.content.length : 0);
+                        if (Array.isArray(m.tool_calls)) total += JSON.stringify(m.tool_calls).length;
+                    }
+                    return total;
+                };
+
+                const compactSliceHistoryIfNeeded = (customTriggerChars, compactAllToolMsgs = false) => {
+                    const trig = customTriggerChars !== undefined ? customTriggerChars : sliceCompactionCharTrigger;
+                    if (!compactAllToolMsgs && estimateSliceChars() <= trig) return;
+                    const cutoffIdx = compactAllToolMsgs ? sliceMessages.length : Math.max(2, sliceMessages.length - 6);
+                    for (let mi = 2; mi < cutoffIdx; mi++) {
+                        const m = sliceMessages[mi];
+                        if (m && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 650 && !m.content.startsWith('[Compacted Slice ')) {
+                            m.content = buildStructuralReadDigest(m.content, sliceSpec.id);
+                            // Once verbatim lines are compacted into a Structural Digest, allow a narrow <=95-line method zoom-in again!
+                            if (m.tool_call_id && toolCallIdToDedupKey.has(m.tool_call_id)) {
+                                const dk = toolCallIdToDedupKey.get(m.tool_call_id);
+                                if (dk && dk.startsWith('read_file::')) {
+                                    sliceSeenCalls.delete(dk);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                const executeSliceToolBatch = async (calls, stepNum, isHarvestStep = false) => {
+                    const assistantTcArr = [];
+                    const roundToolRecords = [];
+                    const stepTitles = [];
+                    const toolReplyMsgs = [];
+
+                    for (let ci = 0; ci < calls.length; ci++) {
+                        const tc = calls[ci];
+                        const tcId = tc.id || `call_${totalDisplayStep}_${ci}`;
+                        const argStr = typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {});
+                        let parsedA = {};
+                        try { parsedA = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {}); } catch (_) {}
+
+                        const dedupKey = `${tc.name}::${argStr}`;
+                        const prevSeen = sliceSeenCalls.get(dedupKey);
+                        let toolOut = '';
+                        const tExecStart = performance.now();
+
+                        // Anti-ping-pong interval coverage check on read_file (hard cap: AT MOST 1 targeted <=95-line zoom-in per file per slice!)
+                        let blockedRedundantRead = false;
+                        if (!isHarvestStep && tc.name === 'read_file' && parsedA.path) {
+                            const normP = normalizeAuditRelPath(parsedA.path);
+                            const existingCov = sliceReadCoverage.get(normP);
+                            if (existingCov) {
+                                const hasExplicitNarrowWindow = !!(parsedA.start_line && parsedA.end_line &&
+                                    (parseInt(parsedA.end_line, 10) - parseInt(parsedA.start_line, 10)) >= 0 &&
+                                    (parseInt(parsedA.end_line, 10) - parseInt(parsedA.start_line, 10)) <= 95);
+                                const reqS = parsedA.start_line ? Math.max(1, parseInt(parsedA.start_line, 10) || 1) : 1;
+                                const defaultSpan = (modelMaxCtxForSlice <= 20480) ? 235 : 400;
+                                const reqE = parsedA.end_line
+                                    ? Math.max(reqS, parseInt(parsedA.end_line, 10) || (reqS + defaultSpan))
+                                    : (existingCov.totalLines > 0 ? Math.min(existingCov.totalLines, reqS + defaultSpan) : (reqS + defaultSpan));
+                                const covInfo = getReadCoverageRatio(normP, reqS, reqE);
+                                if (covInfo.ratio >= 0.70) {
+                                    const zoomsUsed = sliceFileZoomCount.get(normP) || 0;
+                                    if (hasExplicitNarrowWindow && !prevSeen && zoomsUsed < 1) {
+                                        sliceFileZoomCount.set(normP, zoomsUsed + 1);
+                                    } else {
+                                        blockedRedundantRead = true;
+                                        const unreadList = slicePriorityPaths.filter(pp => !sliceReadCoverage.has(pp)).slice(0, 5).map(formatAuditHintPath);
+                                        const unreadHint = unreadList.length > 0
+                                            ? `Unread priority files remaining in Slice ${sliceSpec.id}: ${unreadList.join(', ')}.`
+                                            : `All priority files in Slice ${sliceSpec.id} have been inspected — call record_finding(...) / record_ruled_out(...) or reply SLICE_CLEAN.`;
+                                        toolOut = (zoomsUsed >= 1 || (hasExplicitNarrowWindow && prevSeen))
+                                            ? `[Already Read & Zoomed in Slice ${sliceSpec.id}: lines ${covInfo.summary} of '${parsedA.path}' were already inspected. STOP re-reading '${parsedA.path}' — if you confirmed a vulnerability in '${parsedA.path}', call record_finding(...) IMMEDIATELY using the line numbers already in context, then inspect unread priority files! ${unreadHint}]`
+                                            : `[Already Read in Slice ${sliceSpec.id}: lines ${covInfo.summary} of '${parsedA.path}' were already read (at most ONE narrow <=90-line start_line..end_line method zoom-in is permitted if needed; otherwise do NOT re-read '${parsedA.path}'). ${unreadHint}]`;
+                                    }
+                                }
+                            }
+                        } else if (!isHarvestStep && tc.name === 'execute_command' && parsedA.command) {
+                            const cmdStr = String(parsedA.command);
+                            const isGitInspectCmd = /\bgit\s+(?:--no-pager\s+)?(?:show|log|diff|cat-file|blame|rev-parse)\b/.test(cmdStr);
+                            const hasDiskRedirect = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|NUL\b|&)[^\s|;&]+/i.test(cmdStr);
+                            const isRawFileDump = !isGitInspectCmd && !/\bgrep\b/.test(cmdStr) &&
+                                /\b(sed\s+-n|awk\s+'NR|cat\s+[^\s|]+\.(?:java|yaml|yml|ts|py|go|xml)|head\s+-n|tail\s+-n)\b/.test(cmdStr);
+                            if (hasDiskRedirect) {
+                                blockedRedundantRead = true;
+                                toolOut = `[Audit slices are strictly read-only — do NOT redirect command output to temporary files on disk. Run 'git show <sha>:<file> | nl -ba' or 'git show <sha> -- <file>' directly to inspect historical commits with line numbers.]`;
+                            } else if (isRawFileDump) {
+                                blockedRedundantRead = true;
+                                toolOut = `[Use read_file(path, start_line, end_line) with a <=90-line range instead of shell sed/awk/cat so every line includes exact 1-based disk line numbers; reserve execute_command for grep -rn caller searches and git commands.]`;
+                            }
+                        }
+
+                        if (blockedRedundantRead) {
+                            // Already populated toolOut in 0ms
+                        } else if (!isHarvestStep && tc.name !== 'record_finding' && tc.name !== 'record_ruled_out' && prevSeen) {
+                            toolOut = `[Duplicate call skipped — already executed in step ${prevSeen.round} of Slice ${sliceSpec.id}. Proceed to unread files or call record_finding.]`;
+                        } else {
+                            if (tc.name !== 'record_finding' && tc.name !== 'record_ruled_out') {
+                                sliceSeenCalls.set(dedupKey, { round: stepNum });
+                                toolCallIdToDedupKey.set(tcId, dedupKey);
+                            }
+                            turnToolCallsCount++;
+                            toolOut = await executeClientToolCall({ id: tcId, name: tc.name, arguments: argStr }, turnRetrievedDocs);
+                            if (tc.name === 'read_file' && parsedA.path && typeof toolOut === 'string') {
+                                const rangeMatch = toolOut.match(/\(Showing lines (\d+)-(\d+) of (\d+)\)/);
+                                if (rangeMatch) {
+                                    recordFileCoveredInterval(
+                                        parsedA.path,
+                                        parseInt(rangeMatch[1], 10),
+                                        parseInt(rangeMatch[2], 10),
+                                        parseInt(rangeMatch[3], 10)
+                                    );
+                                }
+                            }
+                        }
+                        turnToolTimeMs += (performance.now() - tExecStart);
+
+                        if (tc.name === 'read_file' && parsedA.path && !String(toolOut).startsWith('[Error:')) {
+                            distinctSourceFilesRead.add(normalizeAuditRelPath(parsedA.path));
+                        }
+                        if (tc.name === 'record_finding' && String(toolOut).startsWith('[Recorded FINDING-')) {
+                            sliceRecordedCount++;
+                            if (/^critical$/i.test(String(parsedA.severity || '').trim())) {
+                                sliceCriticalCount++;
+                            }
+                        }
+                        if (tc.name === 'record_ruled_out' && /^\[Recorded Ruled-Out/i.test(String(toolOut))) {
+                            sliceRuledOutCount++;
+                        }
+
+                        let icon = 'build_circle', label = tc.name, shortTarget = '';
+                        if (tc.name === 'read_file') {
+                            icon = 'description'; label = 'Read file';
+                            shortTarget = (parsedA.path || '') + (parsedA.start_line ? `:${parsedA.start_line}-${parsedA.end_line || 'end'}` : '');
+                        } else if (tc.name === 'execute_command') {
+                            icon = 'terminal'; label = 'Executed';
+                            shortTarget = String(parsedA.command || '').slice(0, 75);
+                        } else if (tc.name === 'record_finding') {
+                            icon = 'bug_report'; label = `Locked Finding (${parsedA.severity || 'Verified'})`;
+                            shortTarget = `${parsedA.title || ''} — ${parsedA.file || ''}#L${parsedA.start_line || 1}`;
+                        } else if (tc.name === 'record_ruled_out') {
+                            icon = 'verified'; label = 'Ruled Out (Safe)';
+                            shortTarget = `${parsedA.area || ''} (${parsedA.file || ''})`;
+                        }
+                        stepTitles.push(`${label}: ${shortTarget}`.slice(0, 65));
+
+                        if (currentRoundCard) {
+                            const liveSecCls = classifySecurityAccentClass(label);
+                            currentRoundCard.toolsBox.insertAdjacentHTML('beforeend', `
+                                <div class="tool-activity-block completed">
+                                    <span class="material-symbols-outlined tool-done-icon">${escapeHtml(icon)}</span>
+                                    <span class="tool-action-label${liveSecCls ? ' ' + liveSecCls : ''}">${escapeHtml(label)}</span>
+                                    <span class="tool-target-subtle">${formatToolTargetHtml(shortTarget)}</span>
+                                </div>
+                            `);
+                            currentRoundCard.appendToolOutputPreview(`${tc.name} output`, String(toolOut));
+                        }
+
+                        assistantTcArr.push({ id: tcId, type: 'function', function: { name: tc.name, arguments: argStr } });
+                        toolReplyMsgs.push({
+                            role: 'tool',
+                            tool_call_id: tcId,
+                            content: String(toolOut).length > clientToolOutputCap
+                                ? (String(toolOut).slice(0, clientToolOutputCap) + '\n... [Truncated to fit slice budget]')
+                                : String(toolOut)
+                        });
+                        roundToolRecords.push({
+                            name: tc.name,
+                            icon,
+                            label,
+                            target: shortTarget,
+                            outputPreview: String(toolOut).slice(0, 4000)
+                        });
+                    }
+                    return { assistantTcArr, roundToolRecords, stepTitles, toolReplyMsgs };
+                };
+
+                for (let sRound = 1; sRound <= maxSliceRounds; sRound++) {
+                    compactSliceHistoryIfNeeded();
+                    round++;
+                    totalDisplayStep++;
+                    setLiveStatus(`🛡️ ${sliceSpec.title} (Step ${sRound}/${maxSliceRounds})...`);
+                    turnTimelineObj.updateHeader({
+                        state: 'running',
+                        round: totalDisplayStep,
+                        filesCount: distinctSourceFilesRead.size,
+                        toolCalls: turnToolCallsCount,
+                        elapsedSec: (performance.now() - startTime) / 1000.0
+                    });
+
+                    currentRoundCard = createRoundCardDOM(
+                        turnTimelineObj,
+                        totalDisplayStep,
+                        `[${sliceSpec.id}.${sRound}] Reasoning & inspecting Slice ${sliceSpec.id}...`
+                    );
+
+                    const rOut = await streamAuditModelCall(sliceMessages, {
+                        enableThink: isThinking,
+                        synthesisOnly: false,
+                        toolsArr: auditSliceTools,
+                        onReasoning: (rt) => { if (currentRoundCard) currentRoundCard.setThinking(rt); }
+                    });
+
+                    let calls = rOut.nativeCalls && rOut.nativeCalls.length > 0
+                        ? rOut.nativeCalls
+                        : extractToolCallsFromContent(rOut.rawText);
+                    if ((!calls || calls.length === 0) && rOut.reasoning) {
+                        calls = extractToolCallsFromContent(rOut.reasoning);
+                    }
+
+                    if (!calls || calls.length === 0) {
+                        // If thinking exhausted the step's token budget before emitting <tool_call> (cleanContent is empty while reasoning is non-empty),
+                        // recover in-place on the next round instead of prematurely ending exploration!
+                        if (sRound < maxSliceRounds && (!rOut.cleanContent || !rOut.cleanContent.trim()) && rOut.reasoning && rOut.reasoning.length > 180) {
+                            const recTitle = `[${sliceSpec.id}.${sRound}] Reasoning checkpoint — emitting queued tool call`;
+                            if (currentRoundCard) {
+                                currentRoundCard.complete('gate', recTitle, rOut.durationMs);
+                            }
+                            if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                currentTurnUIRecord.assistant.rounds.push({
+                                    round: totalDisplayStep,
+                                    title: recTitle,
+                                    status: 'gate',
+                                    durationMs: rOut.durationMs,
+                                    thinking: rOut.reasoning,
+                                    note: '',
+                                    tools: []
+                                });
+                            }
+                            sliceMessages.push({ role: 'assistant', content: rOut.reasoning.slice(-500) });
+                            sliceMessages.push({
+                                role: 'user',
+                                content: `Emit your \`<tool_call>\` block(s) immediately now (\`record_finding\`, \`record_ruled_out\`, or next \`read_file\`) without repeating your reasoning.`
+                            });
+                            continue;
+                        }
+
+                        if (rOut.cleanContent) {
+                            sliceMessages.push({ role: 'assistant', content: rOut.cleanContent });
+                        }
+                        if (/SLICE_CLEAN/i.test(rOut.cleanContent || '') && (sliceRecordedCount > 0 || sliceRuledOutCount > 0)) {
+                            sliceCleanConfirmed = true;
+                        }
+                        const doneLabel = sliceCleanConfirmed
+                            ? `[${sliceSpec.id}.${sRound}] Slice ${sliceSpec.id} complete (${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked)`
+                            : `[${sliceSpec.id}.${sRound}] Slice ${sliceSpec.id} exploration complete — proceeding to ledger harvest`;
+                        if (currentRoundCard) {
+                            if (rOut.cleanContent) currentRoundCard.setNote(rOut.cleanContent);
+                            currentRoundCard.complete(sliceCleanConfirmed ? 'done' : 'gate', doneLabel, rOut.durationMs);
+                        }
+                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                            currentTurnUIRecord.assistant.rounds.push({
+                                round: totalDisplayStep,
+                                title: doneLabel,
+                                status: sliceCleanConfirmed ? 'done' : 'gate',
+                                durationMs: rOut.durationMs,
+                                thinking: rOut.reasoning,
+                                note: rOut.cleanContent || '',
+                                tools: []
+                            });
+                        }
+                        break;
+                    }
+
+                    const batchRes = await executeSliceToolBatch(calls, sRound, false);
+                    sliceMessages.push({ role: 'assistant', content: rOut.cleanContent || '', tool_calls: batchRes.assistantTcArr });
+                    for (const trm of batchRes.toolReplyMsgs) sliceMessages.push(trm);
+
+                    const cardSummary = `[${sliceSpec.id}.${sRound}] ` + batchRes.stepTitles.join(' · ');
+                    const expDigest = extractExplicitRoundDigestTag(rOut.rawText) || extractExplicitRoundDigestTag(rOut.reasoning);
+                    if (currentRoundCard) {
+                        if (expDigest) currentRoundCard.setDigest(expDigest);
+                        if (rOut.cleanContent) currentRoundCard.setNote(rOut.cleanContent);
+                        currentRoundCard.complete('done', cardSummary, rOut.durationMs);
+                    }
+                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                        currentTurnUIRecord.assistant.rounds.push({
+                            round: totalDisplayStep,
+                            title: cardSummary,
+                            status: 'done',
+                            durationMs: rOut.durationMs,
+                            digest: expDigest || '',
+                            thinking: rOut.reasoning,
+                            note: rOut.cleanContent || '',
+                            tools: batchRes.roundToolRecords
+                        });
+                    }
+                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                }
+
+                // Mandatory Post-Slice Ledger Harvest Pass:
+                // Compact all bulky tool outputs into Structural Line-Number Digests first (+10K tokens KV headroom!)
+                // and run with enableThink: false so the model emits <tool_call> blocks directly in ~20s without
+                // forced-</think> monologue spilling into content and hitting max_seq_len!
+                if (!sliceCleanConfirmed) {
+                    window.__auditHarvestOnlyMode = true;
+                    try {
+                        const maxHarvestRounds = 4;
+                        compactSliceHistoryIfNeeded(0, true);
+                        let currentLedgerBlock = '';
+                        try {
+                            const hlRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                            const hlData = await hlRes.json();
+                            if (hlData && Array.isArray(hlData.findings) && hlData.findings.length > 0) {
+                                currentLedgerBlock = '\n\nALREADY LOCKED IN `findings_ledger.jsonl` (DO NOT re-record ANY of these — if everything you verified in this slice is already listed below, reply ONLY `SLICE_CLEAN` immediately!):\n' +
+                                    hlData.findings.map(f => `- ${f.id} (${f.severity}): ${f.title} [${f.git_commit_sha ? ('commit ' + f.git_commit_sha + ' ') : ''}${f.file}#L${f.start_line}]`).join('\n');
+                            }
+                        } catch (_) {}
+                        sliceMessages.push({
+                            role: 'user',
+                            content: `[MANDATORY SLICE ${sliceSpec.id} LEDGER HARVEST]: Exploration steps for Slice ${sliceSpec.id} are finished (currently ${sliceRecordedCount} finding(s) locked in Slice ${sliceSpec.id}). Output \`<tool_call>\` blocks IMMEDIATELY (with ZERO prose before \`<tool_call>\`!) calling \`record_finding(...)\` ONLY for confirmed vulnerabilities, policy/code drift, or Git leaks you verified during Slice ${sliceSpec.id} that are NOT YET listed below (NOTE: for any historical Git commit leak from \`git log\`/\`git show\`, you MUST set \`"git_commit_sha": "<sha>"\`!), and \`record_ruled_out(...)\` for verified safe controls / 0-caller dead code. IMPORTANT: Emit AT MOST 1 to 2 \`<tool_call>\` blocks per turn and keep every string field (\`applicability\`, \`caller_trace\`, \`attack_mechanics\`, \`remediation\`) CONCISE (2–3 sentences max, <= 450 chars each) so your JSON tool call never truncates; if you have more items, you will get the next Harvest turn right after! Do NOT call \`read_file\` or \`execute_command\`. Once ALL confirmed findings for Slice ${sliceSpec.id} are locked (or if all of them are already listed below), reply ONLY \`SLICE_CLEAN\`.` + currentLedgerBlock
+                        });
+
+                        for (let hRound = 1; hRound <= maxHarvestRounds; hRound++) {
+                            round++;
+                            totalDisplayStep++;
+                            setLiveStatus(`🔒 ${sliceSpec.title} — Locking Slice ${sliceSpec.id} findings (${hRound}/${maxHarvestRounds})...`);
+                            turnTimelineObj.updateHeader({
+                                state: 'running',
+                                round: totalDisplayStep,
+                                filesCount: distinctSourceFilesRead.size,
+                                toolCalls: turnToolCallsCount,
+                                elapsedSec: (performance.now() - startTime) / 1000.0
+                            });
+
+                            currentRoundCard = createRoundCardDOM(
+                                turnTimelineObj,
+                                totalDisplayStep,
+                                `[${sliceSpec.id}.H${hRound}] Slice ${sliceSpec.id} Ledger Harvest...`
+                            );
+
+                            const hOut = await streamAuditModelCall(sliceMessages, {
+                                enableThink: false,
+                                maxTokens: 4096,
+                                synthesisOnly: false,
+                                toolsArr: auditSliceTools,
+                                onReasoning: (rt) => { if (currentRoundCard) currentRoundCard.setThinking(rt); }
+                            });
+
+                            let hCalls = hOut.nativeCalls && hOut.nativeCalls.length > 0
+                                ? hOut.nativeCalls
+                                : extractToolCallsFromContent(hOut.rawText);
+                            if ((!hCalls || hCalls.length === 0) && hOut.reasoning) {
+                                hCalls = extractToolCallsFromContent(hOut.reasoning);
+                            }
+
+                            if (!hCalls || hCalls.length === 0) {
+                                const truncatedToolCall = (hOut.finishReason === 'length');
+                                const wroteUnclosedProse = (!/SLICE_CLEAN/i.test(hOut.cleanContent || '') && (hOut.cleanContent || '').trim().length > 80);
+                                if (hRound < maxHarvestRounds && (truncatedToolCall || wroteUnclosedProse)) {
+                                    const retryLabel = truncatedToolCall
+                                        ? `[${sliceSpec.id}.H${hRound}] Harvest <tool_call> hit token limit — retrying concisely (1 finding at a time)`
+                                        : `[${sliceSpec.id}.H${hRound}] Harvest prose received — requesting <tool_call> or SLICE_CLEAN`;
+                                    if (currentRoundCard) {
+                                        if (hOut.cleanContent) currentRoundCard.setNote((hOut.cleanContent || '').slice(0, 1200));
+                                        currentRoundCard.complete('gate', retryLabel, hOut.durationMs);
+                                    }
+                                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                        currentTurnUIRecord.assistant.rounds.push({
+                                            round: totalDisplayStep,
+                                            title: retryLabel,
+                                            status: 'gate',
+                                            durationMs: hOut.durationMs,
+                                            thinking: hOut.reasoning,
+                                            note: (hOut.cleanContent || '').slice(0, 1200),
+                                            tools: []
+                                        });
+                                    }
+                                    if (!truncatedToolCall && hOut.cleanContent) {
+                                        sliceMessages.push({ role: 'assistant', content: (hOut.cleanContent || '').slice(-800) });
+                                    }
+                                    sliceMessages.push({
+                                        role: 'user',
+                                        content: truncatedToolCall
+                                            ? `Your previous \`<tool_call>\` JSON exceeded the output limit before closing \`</tool_call>\` and was truncated! Output ONE SINGLE \`record_finding(...)\` \`<tool_call>\` right now with SHORT, CONCISE text fields (2–3 sentences max per field — summarize omitted keys briefly instead of listing every line) so \`</tool_call>\` closes cleanly!`
+                                            : `Do NOT write prose — emit the \`<tool_call>\` JSON block(s) for \`record_finding\` / \`record_ruled_out\` right now, or reply ONLY \`SLICE_CLEAN\` if nothing remains to lock.`
+                                    });
+                                    continue;
+                                }
+
+                                const hSummary = `[${sliceSpec.id}.H${hRound}] Slice ${sliceSpec.id} complete (${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked)`;
+                                if (currentRoundCard) {
+                                    if (hOut.cleanContent) currentRoundCard.setNote(hOut.cleanContent);
+                                    currentRoundCard.complete('done', hSummary, hOut.durationMs);
+                                }
+                                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                    currentTurnUIRecord.assistant.rounds.push({
+                                        round: totalDisplayStep,
+                                        title: hSummary,
+                                        status: 'done',
+                                        durationMs: hOut.durationMs,
+                                        thinking: hOut.reasoning,
+                                        note: hOut.cleanContent || '',
+                                        tools: []
+                                    });
+                                }
+                                break;
+                            }
+
+                            const hBatch = await executeSliceToolBatch(hCalls, maxSliceRounds + hRound, true);
+                            sliceMessages.push({ role: 'assistant', content: hOut.cleanContent || '', tool_calls: hBatch.assistantTcArr });
+                            for (const trm of hBatch.toolReplyMsgs) sliceMessages.push(trm);
+
+                            const hCardTitle = `[${sliceSpec.id}.H${hRound}] ` + hBatch.stepTitles.join(' · ');
+                            if (currentRoundCard) {
+                                if (hOut.cleanContent) currentRoundCard.setNote(hOut.cleanContent);
+                                currentRoundCard.complete('done', hCardTitle, hOut.durationMs);
+                            }
+                            if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                currentTurnUIRecord.assistant.rounds.push({
+                                    round: totalDisplayStep,
+                                    title: hCardTitle,
+                                    status: 'done',
+                                    durationMs: hOut.durationMs,
+                                    thinking: hOut.reasoning,
+                                    note: hOut.cleanContent || '',
+                                    tools: hBatch.roundToolRecords
+                                });
+                            }
+                            saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                        }
+                    } finally {
+                        window.__auditHarvestOnlyMode = false;
+                    }
+                }
+
+                if (sliceDivider) {
+                    const pill = sliceDivider.querySelector('.audit-finding-pill');
+                    if (pill) {
+                        pill.classList.remove('sev-fg-critical', 'sev-fg-high', 'sev-fg-safe');
+                        if (sliceRecordedCount > 0) {
+                            pill.textContent = `+${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked`;
+                            pill.classList.add(sliceCriticalCount > 0 ? 'sev-fg-critical' : 'sev-fg-high');
+                        } else if (sliceRuledOutCount > 0 || sliceCleanConfirmed) {
+                            pill.textContent = sliceRuledOutCount > 0
+                                ? `✓ ${sliceRuledOutCount} verified safe`
+                                : '✓ Clean';
+                            pill.classList.add('sev-fg-safe');
+                        }
+                    }
+                }
+                auditV2State.completed_slices.push(sliceSpec.id);
+                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+            }
+            window.__currentAuditSliceId = '';
+            window.__auditHarvestOnlyMode = false;
+
+            // ── Stage 5 (Pass 2): Root-Cause Deduplication + Clean-KV Hostile-Maintainer Critic + Optional PoC ──
+            if (!auditV2State.critic_done) {
+                setLiveStatus('⚖️ Pass 2: Deduplicating ledger & running Clean-KV Hostile-Maintainer Critic...');
+                await fetch(`${getApiBase()}/api/audit/dedup`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ session_id: currentSessionId }),
+                    signal: currentAbortController.signal
+                }).catch(() => {});
+
+                const ledRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                const ledData = await ledRes.json();
+                const candidates = (ledData && Array.isArray(ledData.findings)) ? ledData.findings : [];
+
+                appendAuditStageDividerDOM(turnTimelineObj, 'Pass 2 — Clean-KV Hostile-Maintainer Critic', `${candidates.length} candidate(s)`);
+
+                for (const cand of candidates) {
+                    const candLookupKey = cand.fingerprint || cand.id;
+                    await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
+                    const ctxRes = await fetch(`${getApiBase()}/api/audit/critic-context`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ session_id: currentSessionId, finding_id: candLookupKey }),
+                        signal: currentAbortController.signal
+                    });
+                    const ctxData = await ctxRes.json();
+                    if (!ctxData || !ctxData.ok) continue;
+
+                    totalDisplayStep++;
+                    setLiveStatus(`⚖️ Critic reviewing ${cand.id}: ${cand.title}...`);
+                    const cCard = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `[Critic] Challenging ${cand.id}: ${cand.title}`);
+                    const cOut = await streamAuditModelCall(
+                        [pinnedSystemMsg, { role: 'user', content: ctxData.critic_prompt }],
+                        { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 900 }
+                    );
+                    const parsedVerdict = extractBestJsonObject(cOut.cleanContent || cOut.rawText, 'verdict') || { verdict: 'KEEP', reason: 'Verified against verbatim disk context.' };
+                    let effectiveVerdictStr = String(parsedVerdict.verdict || 'KEEP');
+                    let effectiveReasonStr = String(parsedVerdict.reason || '');
+                    try {
+                        const vResp = await fetch(`${getApiBase()}/api/audit/critic-verdict`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ session_id: currentSessionId, finding_id: candLookupKey, verdict: parsedVerdict }),
+                            signal: currentAbortController.signal
+                        });
+                        const vJson = await vResp.json();
+                        if (vJson && vJson.verdict) effectiveVerdictStr = String(vJson.verdict);
+                        if (vJson && vJson.reason) effectiveReasonStr = String(vJson.reason);
+                    } catch (_) {}
+
+                    const vTag = effectiveVerdictStr.toUpperCase();
+                    if (cCard) {
+                        cCard.setDigest(`${vTag}: ${effectiveReasonStr}`);
+                        cCard.complete(vTag === 'DISPROVE' ? 'gate' : 'done', `[Critic → ${vTag}] ${cand.title}`, cOut.durationMs);
+                        cCard.card.open = false;
+                    }
+                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                        currentTurnUIRecord.assistant.rounds.push({
+                            round: totalDisplayStep,
+                            title: `[Critic → ${vTag}] ${cand.title}`,
+                            status: 'gate',
+                            durationMs: cOut.durationMs,
+                            digest: `${vTag}: ${effectiveReasonStr}`,
+                            tools: []
+                        });
+                    }
+                }
+
+                // Optional Dynamic Sandbox PoC Verification (--verify-poc)
+                const runPoc = !!(agenticSettings.verifyPoc || p0Data.verify_poc_default);
+                if (runPoc) {
+                    const survRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                    const survData = await survRes.json();
+                    const survList = (survData && Array.isArray(survData.findings)) ? survData.findings : [];
+                    for (const sf of survList) {
+                        if (sf.severity !== 'Critical' && sf.severity !== 'High') continue;
+                        if (sf.git_commit_sha) continue;
+                        const prepRes = await fetch(`${getApiBase()}/api/audit/poc-prepare`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ session_id: currentSessionId, finding_id: sf.id }),
+                            signal: currentAbortController.signal
+                        });
+                        const prepData = await prepRes.json();
+                        if (!prepData || !prepData.ok) continue;
+
+                        await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
+                        totalDisplayStep++;
+                        setLiveStatus(`🧪 Sandbox PoC (${prepData.runner}): testing ${sf.id}...`);
+                        const pCard = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `[PoC Sandbox] Generating & running test for ${sf.id}`);
+                        const genOut = await streamAuditModelCall(
+                            [pinnedSystemMsg, { role: 'user', content: prepData.poc_prompt }],
+                            { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 2200 }
+                        );
+                        const pocJson = extractBestJsonObject(genOut.cleanContent || genOut.rawText, 'test_code');
+                        if (pocJson && pocJson.test_rel_path && pocJson.test_code) {
+                            const runRes = await fetch(`${getApiBase()}/api/audit/poc-run`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    session_id: currentSessionId,
+                                    finding_id: sf.id,
+                                    test_rel_path: pocJson.test_rel_path,
+                                    test_code: pocJson.test_code,
+                                    test_selector: pocJson.test_selector || ''
+                                }),
+                                signal: currentAbortController.signal
+                            });
+                            const runData = await runRes.json();
+                            if (pCard) {
+                                pCard.appendToolOutputPreview('PoC test runner output', runData.output || '');
+                                pCard.complete(runData.poc_passed ? 'done' : 'gate',
+                                    runData.poc_passed ? `[PoC PASSING] ${sf.id}: ${sf.title}` : `[PoC Inconclusive] ${sf.id}`,
+                                    genOut.durationMs);
+                                pCard.card.open = false;
+                            }
+                        } else if (pCard) {
+                            pCard.complete('gate', `[PoC Skipped] ${sf.id}`, genOut.durationMs);
+                            pCard.card.open = false;
+                        }
+                    }
+                    await fetch(`${getApiBase()}/api/audit/poc-cleanup`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ session_id: currentSessionId })
+                    }).catch(() => {});
+                }
+
+                auditV2State.critic_done = true;
+                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+            }
+
+            // ── Stage 6 (Pass 3): Clean-KV Executive Summary + Deterministic Multi-Format Renderer ──
+            setLiveStatus('📄 Pass 3: Rendering deterministic Markdown, SARIF v2.1.0, HTML & PDF report...');
+            appendAuditStageDividerDOM(turnTimelineObj, 'Pass 3 — Deterministic Verbatim Renderer (.md / .sarif / .html / .pdf)', '0.00% Fake Code');
+
+            const finalLedRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+            const finalLed = await finalLedRes.json();
+            const finalFindings = (finalLed && Array.isArray(finalLed.findings)) ? finalLed.findings : [];
+            const finalRuledOut = (finalLed && Array.isArray(finalLed.ruled_out)) ? finalLed.ruled_out : [];
+
+            let execSummaryMd = '';
+            let roadmapMd = '';
+            if (finalFindings.length > 0) {
+                await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
+                const compactIndex = finalFindings.map(f => `- ${f.id} [${f.severity}] ${f.title} (${f.file}#L${f.start_line}-L${f.end_line}) — ${f.applicability}`).join('\n');
+                const sumPrompt =
+                    `Based STRICTLY on the verified findings list below (do NOT invent any new class names, file names, or approximate line numbers, and do NOT invoke any tools), return ONLY a single raw JSON object with two concise Markdown strings:\n` +
+                    `{"executive_summary": "1-2 concise paragraphs summarizing overall posture and highest-impact risks", "remediation_roadmap": "3 bullet phases (Phase 1 immediate config/perimeter, Phase 2 code patches referencing exact FINDING-IDs, Phase 3 packaging & repo hygiene)"}\n\n` +
+                    `Verified Findings (${finalFindings.length}):\n${compactIndex}\n\nVerified Safe Controls Count: ${finalRuledOut.length}`;
+                const sumOut = await streamAuditModelCall(
+                    [pinnedSystemMsg, { role: 'user', content: sumPrompt }],
+                    { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 1400 }
+                );
+                const sumJson = extractBestJsonObject(sumOut.cleanContent || sumOut.rawText, 'executive_summary');
+                if (sumJson) {
+                    execSummaryMd = sumJson.executive_summary || '';
+                    roadmapMd = sumJson.remediation_roadmap || '';
+                    // Upgrade 2: Validate summary prose through hardened citation & repo-symbol verifier!
+                    try {
+                        const vSumRes = await fetch(`${getApiBase()}/api/audit/verify`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                markdown: `${execSummaryMd}\n\n${roadmapMd}`,
+                                authorized_paths: agenticSettings.authorizedPaths || []
+                            }),
+                            signal: currentAbortController.signal
+                        });
+                        const vSumData = await vSumRes.json();
+                        if (vSumData && !vSumData.ok && Array.isArray(vSumData.errors) && vSumData.errors.length > 0) {
+                            // Strip any unverified prose summary so deterministic fallback guarantees 0% hallucinated symbols
+                            console.warn('[Audit V2 Pass 3] Summary prose flagged by symbol/citation guard; using deterministic summary:', vSumData.errors);
+                            execSummaryMd = '';
+                            roadmapMd = '';
+                        }
+                    } catch (_) {}
+                }
+            }
+
+            const renderRes = await fetch(`${getApiBase()}/api/audit/render`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    session_id: currentSessionId,
+                    executive_summary: execSummaryMd,
+                    remediation_roadmap: roadmapMd
+                }),
+                signal: currentAbortController.signal
+            });
+            const renderData = await renderRes.json();
+
+            if (liveBadge) liveBadge.remove();
+            lastRoundContent = (renderData && renderData.markdown) ? renderData.markdown : 'Security assessment complete.';
+            hasAuditExports = !!(renderData && renderData.ok);
+            renderMarkdownContent(lastRoundContent, mainContent);
+            if (hasAuditExports) {
+                appendAuditExportBarDOM(mainContent, currentSessionId);
+            }
+            chatHistory.push({ role: 'assistant', content: lastRoundContent });
+            } // end else (authorized Pass-0 + V2 Audit pipeline)
+        } else {
+
+        let turnFallbackMinnieExpr = null;
+        const maxAuditVerifyRetries = isSecurityAuditTurn ? 2 : 0;
+        for (let auditVerifyAttempt = 0; auditVerifyAttempt <= maxAuditVerifyRetries; auditVerifyAttempt++) {
+
         while (round < maxRounds) {
             round++;
+            totalDisplayStep++;
+            isReasoningDone = false;
             if (typeof streamingTtsState !== 'undefined') {
                 streamingTtsState.processedCursor = 0;
             }
             const roundStartTime = performance.now();
             let roundFirstTokenTime = null;
+            currentRoundCard = createRoundCardDOM(
+                turnTimelineObj,
+                totalDisplayStep,
+                totalDisplayStep === 1 ? 'Analyzing & planning...' : `Step ${totalDisplayStep} — Reasoning & tool selection...`
+            );
+            reasoningContent = currentRoundCard ? currentRoundCard.thinkingBox : null;
+            if (totalDisplayStep > 1 || isSecurityAuditTurn) {
+                turnTimelineObj.updateHeader({
+                    state: 'running',
+                    round: totalDisplayStep,
+                    filesCount: distinctSourceFilesRead.size,
+                    toolCalls: turnToolCallsCount,
+                    elapsedSec: (performance.now() - startTime) / 1000
+                });
+            }
             const messagesToSend = buildOptimizedMessagesPayload();
 
             const payload = {
@@ -4849,7 +8209,7 @@ async function sendMessage(options = {}) {
                 llm_provider: currentLlmProvider || "local",
                 messages: messagesToSend,
                 max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
-                temperature: parseFloat(tempSlider.value),
+                temperature: turnTemperature,
                 repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
                 stream: true,
                 enable_thinking: isThinking,
@@ -4858,7 +8218,7 @@ async function sendMessage(options = {}) {
                     budget_tokens: budgetVal
                 },
                 max_thinking_tokens: budgetVal,
-                reasoning_effort: isThinking ? (reasoningEffort ? reasoningEffort.value : "high") : "none",
+                reasoning_effort: turnReasoningEffort,
                 enable_anti_loop: (antiLoopEnabled ? antiLoopEnabled.checked : false),
                 anti_loop: (antiLoopEnabled ? antiLoopEnabled.checked : false),
                 enable_cpu_experts: (cpuExpertsEnabled ? cpuExpertsEnabled.checked : true),
@@ -4876,10 +8236,10 @@ async function sendMessage(options = {}) {
                 workspace_boundary_enforced: agenticSettings.boundaryEnforced !== false,
                 require_external_authorization: agenticSettings.requireAuth !== false,
                 authorized_paths: agenticSettings.authorizedPaths || [],
-                max_tool_rounds: agenticSettings.maxToolRounds || 10,
-                mode: currentOperationalMode,
-                operational_mode: currentOperationalMode,
-                intent_gating: (currentOperationalMode === 'chat'),
+                max_tool_rounds: maxRounds,
+                mode: effectiveTurnMode,
+                operational_mode: effectiveTurnMode,
+                intent_gating: (effectiveTurnMode === 'chat'),
                 client_tool_execution: true,
                 client_context: {
                     user_agent: clientUa,
@@ -4911,12 +8271,23 @@ async function sendMessage(options = {}) {
                 payload.bypass_cache = true;
             }
 
-            // Disable tools once search has executed in this turn, or if a tool returned an issue/error, or if round >= maxRounds,
-            // or if ZDB is enabled (deterministic decision / routing without tools)
+            // Keep activeTools in payload on ALL rounds so the pinned System KV Cache prefix never mismatches,
+            // and never hijack an in-flight tool result inside `while (round < maxRounds)` — Turn Synthesis Guard handles synthesis cleanly if all rounds complete without a text answer!
+            const allowClientToolExecThisRound = (round <= maxRounds) && !(zdbSettings && zdbSettings.enabled) && activeTools && activeTools.length > 0;
             if (zdbSettings && zdbSettings.enabled) {
                 payload.tools = [];
             } else {
-                payload.tools = (round >= maxRounds) ? [] : activeTools;
+                payload.tools = activeTools;
+                if (isSecurityAuditTurn && !preReportAuditGateDone && maxRounds >= 30 && round === (maxRounds - 15) && turnToolCallsCount > 0 && messagesToSend.length > 0) {
+                    preReportAuditGateDone = true;
+                    turnExecutedToolRounds.clear();
+                    const lastMsg = messagesToSend[messagesToSend.length - 1];
+                    lastMsg.content = (lastMsg.content || '') +
+                        '\n\n[Mandatory Pre-Report Verification Phase — 15 Tool Rounds Remaining Before Final Synthesis]\n' +
+                        'Stop general exploration and use your remaining tool calls NOW to execute BOTH mandatory pre-report rules on your candidate findings:\n' +
+                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across `src/main/` via `execute_command` to list every caller. If 0 callers exist in `src/main/`, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY caller in `src/main/` to check whether any caller passes unvalidated or unverified input!\n' +
+                        '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!';
+                }
             }
 
             let roundReasoning = "";
@@ -4924,6 +8295,7 @@ async function sendMessage(options = {}) {
             let rawRoundContent = "";
             let roundToolCalls = [];
             let roundFinishReason = "stop";
+            let roundInlineExprSeenCount = 0;
 
             const response = await fetch(apiUrl, {
                 method: 'POST',
@@ -5064,6 +8436,13 @@ async function sendMessage(options = {}) {
                                     });
                                 }
 
+                                if (delta.minnie_expression && window.MinnieAvatar) {
+                                    turnFallbackMinnieExpr = window.MinnieAvatar.express(
+                                        delta.minnie_expression.expression || 'wink',
+                                        delta.minnie_expression.duration_sec
+                                    );
+                                }
+
                                 if (delta.reasoning_content !== undefined) {
                                     const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
                                     if (procBadge) procBadge.remove();
@@ -5078,25 +8457,6 @@ async function sendMessage(options = {}) {
                                     const statusText = liveIndicator ? liveIndicator.querySelector('.status-msg-text') : null;
                                     if (statusText) statusText.textContent = 'Reasoning and analyzing query...';
 
-                                    if (!reasoningBlock) {
-                                        reasoningBlock = document.createElement('details');
-                                        reasoningBlock.className = 'reasoning-block';
-                                        reasoningBlock.open = true;
-                                        const summary = document.createElement('summary');
-                                        summary.innerHTML = '<span class="thinking-spinner">progress_activity</span> Thinking...';
-                                        reasoningContent = document.createElement('div');
-                                        reasoningContent.className = 'reasoning-content';
-                                        reasoningBlock.appendChild(summary);
-                                        reasoningBlock.appendChild(reasoningContent);
-                                        assistantMsgDiv.querySelector('.msg-content').insertBefore(reasoningBlock, mainContent);
-                                    } else {
-                                        reasoningBlock.open = true;
-                                        const summary = reasoningBlock.querySelector('summary');
-                                        if (summary && !summary.querySelector('.thinking-spinner')) {
-                                            summary.innerHTML = '<span class="thinking-spinner">progress_activity</span> Thinking...';
-                                        }
-                                    }
-
                                     const toolIdMatch = delta.reasoning_content.match(/id="(tool-act-[^"]+)"/);
                                     let replaced = false;
                                     if (toolIdMatch) {
@@ -5110,7 +8470,9 @@ async function sendMessage(options = {}) {
                                     if (!replaced) {
                                         roundReasoning += delta.reasoning_content;
                                     }
-                                    reasoningContent.innerHTML = marked.parse(stripToolCallsFromText(roundReasoning));
+                                    if (currentRoundCard) {
+                                        currentRoundCard.setThinking(roundReasoning);
+                                    }
                                 }
 
                                 if (delta.content !== undefined) {
@@ -5159,45 +8521,31 @@ async function sendMessage(options = {}) {
                                         const partition = partitionContentAndThinking(rawRoundContent);
 
                                         if (partition.thinking) {
-                                            if (!reasoningBlock) {
-                                                reasoningBlock = document.createElement('details');
-                                                reasoningBlock.className = 'reasoning-block';
-                                                reasoningBlock.open = true;
-                                                const summary = document.createElement('summary');
-                                                summary.innerHTML = '<span class="thinking-spinner">progress_activity</span> Thinking...';
-                                                reasoningContent = document.createElement('div');
-                                                reasoningContent.className = 'reasoning-content';
-                                                reasoningBlock.appendChild(summary);
-                                                reasoningBlock.appendChild(reasoningContent);
-                                                assistantMsgDiv.querySelector('.msg-content').insertBefore(reasoningBlock, mainContent);
-                                            }
-                                            if (partition.isThinkingOpen) {
-                                                reasoningBlock.open = true;
-                                                isReasoningDone = false;
-                                                const summary = reasoningBlock.querySelector('summary');
-                                                if (summary && !summary.querySelector('.thinking-spinner')) {
-                                                    summary.innerHTML = '<span class="thinking-spinner">progress_activity</span> Thinking...';
-                                                }
-                                            } else if (!isReasoningDone) {
-                                                isReasoningDone = true;
-                                                reasoningBlock.open = false;
-                                                const summary = reasoningBlock.querySelector('summary');
-                                                if (summary) summary.innerHTML = 'Thought process';
-                                            }
+                                            isReasoningDone = !partition.isThinkingOpen;
                                             roundReasoning = partition.thinking;
-                                            reasoningContent.innerHTML = marked.parse(stripToolCallsFromText(roundReasoning));
-                                        } else if (reasoningBlock && !isReasoningDone) {
+                                            if (currentRoundCard) {
+                                                currentRoundCard.setThinking(roundReasoning);
+                                            }
+                                        } else if (!isReasoningDone) {
                                             isReasoningDone = true;
-                                            reasoningBlock.open = false;
-                                            const summary = reasoningBlock.querySelector('summary');
-                                            if (summary) summary.innerHTML = 'Thought process';
                                         }
 
                                         roundContent = partition.content;
-                                        lastRoundContent = roundContent;
+                                        const liveDigest = extractExplicitRoundDigestTag(roundContent);
+                                        if (liveDigest && currentRoundCard) {
+                                            currentRoundCard.setDigest(liveDigest.replace(/\s*\n\s*/g, ' | '));
+                                        }
 
                                         // Filter out raw tool call JSON so it never pollutes the chat UI
                                         const displayContent = stripToolCallsFromText(roundContent);
+                                        if (window.MinnieAvatar && displayContent.length > 0) {
+                                            const inlineExprs = window.MinnieAvatar.extractInlineExpressions(displayContent);
+                                            if (inlineExprs.length > roundInlineExprSeenCount) {
+                                                window.MinnieAvatar.express(inlineExprs[inlineExprs.length - 1], 6);
+                                                roundInlineExprSeenCount = inlineExprs.length;
+                                            }
+                                        }
+                                        lastRoundContent = displayContent;
                                         if (displayContent.length > 0) {
                                             renderMarkdownContent(displayContent, mainContent);
                                         } else if (isRawToolCallString(roundContent) || isRawToolCallString(rawRoundContent)) {
@@ -5231,10 +8579,14 @@ async function sendMessage(options = {}) {
             totalPrefillMs += roundPrefillMs;
             totalDecodeMs += roundDecodeMs;
 
-            let validToolCalls = (activeTools && activeTools.length > 0) ? roundToolCalls.filter(tc => tc && tc.name) : [];
+            const isMinnieExpressName = (n) => (n === 'minnie_express' || n === 'set_expression' || n === 'avatar_expression' || n === 'express_emotion' || n === 'minnie_emotion');
 
-            // Extract tool calls from roundContent or rawRoundContent only if tools are active and none received yet
-            if (activeTools && activeTools.length > 0 && validToolCalls.length === 0) {
+            let validToolCalls = allowClientToolExecThisRound
+                ? roundToolCalls.filter(tc => tc && tc.name && (activeTools.includes(tc.name) || (isMinnieExpressName(tc.name) && activeTools.includes('minnie_express')) || tc.name.startsWith('mcp__') || tc.name.startsWith('tinobruno-')))
+                : [];
+
+            // Extract tool calls from roundContent or rawRoundContent only if tools are active this round and none received yet
+            if (allowClientToolExecThisRound && validToolCalls.length === 0) {
                 const fromContent = extractToolCallsFromContent(roundContent);
                 if (fromContent.length > 0) {
                     validToolCalls = fromContent;
@@ -5251,7 +8603,7 @@ async function sendMessage(options = {}) {
             }
 
             // If the model did not emit a formal <tool_call> tag but announced an intent to search or user requested media/search:
-            if (validToolCalls.length === 0 && (roundFinishReason === 'stop' || roundFinishReason === 'tool_calls')) {
+            if (allowClientToolExecThisRound && validToolCalls.length === 0 && (roundFinishReason === 'stop' || roundFinishReason === 'tool_calls')) {
                 const lastUserMsg = (function() {
                     const userMsgs = chatHistory.filter(m => m.role === 'user');
                     if (userMsgs.length === 0) return '';
@@ -5275,9 +8627,9 @@ async function sendMessage(options = {}) {
                     }
                 }
 
-                // B. Web Search Intent & Fallback Auto-Trigger
-                if (validToolCalls.length === 0 && activeTools.includes('web_search')) {
-                    const searchIntentMatch = roundContent.match(/(?:i['’]ll|i will|let me|allow me to|i can|i am going to|i['’]m going to|i need to|need to|should|must|have to|going to)\s+search\s+(?:the\s+web\s+|online\s+)?(?:for|to\s+find)?\s*["'’]?([^.\n!?:;]+)/i);
+                // B. Web Search Intent & Fallback Auto-Trigger (only on initial turn when no structured tools were used)
+                if (validToolCalls.length === 0 && round === 1 && turnToolCallsCount === 0 && activeTools.includes('web_search')) {
+                    const searchIntentMatch = roundContent.match(/(?:i['’]ll|i will|let me|allow me to|i can|i am going to|i['’]m going to|i need to|need to|should|must|have to|going to)\s+search\s+(?:the\s+web|online|google)\s+(?:for|to\s+find)?\s*["'’]?([^.\n!?:;]+)/i);
                     const isRealTimeRefusal = /(?:don['’]t have|do not have|no)\s+(?:access to\s+)?(?:real-time|current|live|up-to-date)\s+(?:information|data|news|updates)|(?:cannot|can['’]t)\s+(?:browse|access)\s+(?:the\s+)?web/i.test(roundContent);
                     if (searchIntentMatch && searchIntentMatch[1]) {
                         let extractedQuery = searchIntentMatch[1].trim();
@@ -5317,21 +8669,129 @@ async function sendMessage(options = {}) {
                 }
             }
 
-            if (activeTools && activeTools.length > 0 && validToolCalls.length > 0 && (roundFinishReason === 'tool_calls' || roundFinishReason === 'stop')) {
+            const inferMinnieExpressionFromReasoning = (rText, strictOnly = false) => {
+                if (!rText || typeof rText !== 'string') return null;
+                const m1 = rText.match(/(?:minnie_express|set_expression|avatar_expression)[^.\n]{0,90}?\b(wink|nono|no_no|wag|italian|mamma_mia|laugh|haha|cry|sad|shock|wow|love|heart|think|hmm|fierce|angry|sleep|zzz|blink)\b/i);
+                if (m1 && m1[1]) return m1[1].toLowerCase();
+                const m2 = rText.match(/(?:using|trigger(?:ing)?|show(?:ing)?|play(?:ing)?|set(?:ting)?|with)\s+(?:the\s+|a\s+)?["'‘’`]?\b(wink|nono|no_no|wag|italian|mamma_mia|laugh|haha|cry|sad|shock|wow|love|heart|think|fierce|angry|sleep|zzz|blink)\b["'‘’`]?\s+(?:expression|gesture|animation|reaction|emotion|avatar)/i);
+                if (m2 && m2[1]) return m2[1].toLowerCase();
+                const m3 = rText.match(/["'‘’`](wink|nono|no_no|italian|mamma_mia|laugh|cry|shock|love|think|fierce|sleep|blink)["'‘’`]\s+(?:expression|gesture|animation|reaction|emotion|avatar)/i);
+                if (m3 && m3[1]) return m3[1].toLowerCase();
+                if (!strictOnly) {
+                    const tail = rText.slice(-320);
+                    const m4 = tail.match(/\b(wink|nono|no_no|italian|mamma_mia|laugh|cry|shock|love|fierce|sleep|blink)\b/i);
+                    if (m4 && m4[1]) return m4[1].toLowerCase();
+                }
+                return null;
+            };
+
+            // Recovery if a model ever few-shot mimics "[Workspace & Tool Activity in this turn: - minnie_express]" instead of <tool_call>
+            if (allowClientToolExecThisRound && validToolCalls.length === 0 && activeTools.includes('minnie_express') &&
+                /^\s*\[Workspace\s*&\s*Tool\s*Activity\s+in\s+this\s+turn:[\s\S]*?\b(?:minnie_express|set_expression|avatar_expression|express_emotion|minnie_emotion)\b[\s\S]*?\]\s*$/i.test(roundContent)) {
+                const recExpr = inferMinnieExpressionFromReasoning(roundReasoning, false) || 'wink';
+                console.log('[Minnie Avatar Recovery] Converted mimicked Workspace Activity block into real minnie_express call:', recExpr);
+                roundContent = '';
+                rawRoundContent = '';
+                mainContent.innerHTML = '';
+                validToolCalls.push({
+                    id: 'call_minnie_rec_' + Date.now(),
+                    type: 'function',
+                    name: 'minnie_express',
+                    arguments: JSON.stringify({ expression: recExpr })
+                });
+            }
+
+            // Zero-latency reasoning-intent fallback: if the model already wrote its full reply directly and explicitly stated
+            // in <think> that it is triggering a specific Minnie expression/gesture (without emitting a <tool_call> tag)
+            if (allowClientToolExecThisRound && validToolCalls.length === 0 && turnToolCallsCount === 0 &&
+                activeTools.includes('minnie_express') && window.MinnieAvatar && roundContent.trim().length > 0 &&
+                window.MinnieAvatar.extractInlineExpressions(roundContent).length === 0) {
+                const intentExpr = inferMinnieExpressionFromReasoning(roundReasoning, true);
+                if (intentExpr) {
+                    console.log('[Minnie Avatar Intent] Triggering expression from explicit reasoning intent:', intentExpr);
+                    turnFallbackMinnieExpr = window.MinnieAvatar.express(intentExpr, 6);
+                }
+            }
+
+            // Zero-latency shortcut: if the model already wrote its full reply alongside `minnie_express` and/or `create_3d_model`,
+            // execute immediately and render the complete chat response + 3D Studio model without a redundant LLM round-trip!
+            const is3dToolName = (n) => (n === 'create_3d_model' || n === 'model_3d');
+            if (allowClientToolExecThisRound && validToolCalls.length > 0 &&
+                validToolCalls.every(tc => isMinnieExpressName(tc.name) || is3dToolName(tc.name))) {
+                const has3dCall = validToolCalls.some(tc => is3dToolName(tc.name));
+                let visibleAlongside = stripToolCallsFromText(roundContent).trim();
+                const isIncomplete3dPreamble = Boolean(window.lastUserPromptWas3D) && !has3dCall && !is3DContent(visibleAlongside);
+                const isTransitionalPreamble = !has3dCall && visibleAlongside.length < 360 && (
+                    /:\s*$/.test(visibleAlongside) ||
+                    /(?:let me|let['’]s|allow me to|i['’]ll|i will|going to)\s+(?:first\s+)?(?:analyze|examine|inspect|check|look|investigate|reconstruct|build|model|create|write|plan|start)\b[^.!?\n]*[.!?…]*\s*$/i.test(visibleAlongside)
+                );
+                if (has3dCall || (visibleAlongside.length > 0 && !isIncomplete3dPreamble && !isTransitionalPreamble)) {
+                    const appended3dBlocks = [];
+                    for (const tc of validToolCalls) {
+                        await executeClientToolCall(tc, turnRetrievedDocs);
+                        if (isMinnieExpressName(tc.name)) {
+                            try {
+                                const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                const ex = pa.expression || pa.emotion || 'wink';
+                                turnFallbackMinnieExpr = window.MinnieAvatar ? window.MinnieAvatar.normalize(ex) : ex;
+                            } catch (_) {}
+                        } else if (is3dToolName(tc.name)) {
+                            let mName = '3D Model';
+                            let mCode = '';
+                            try {
+                                const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                mName = pa.name || '3D Model';
+                                mCode = pa.code || '';
+                            } catch (_) {
+                                const rawA = String(tc.arguments || '');
+                                const xc = rawA.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
+                                if (xc && xc[1]) mCode = xc[1].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+                            }
+                            mCode = String(mCode || '').replace(/^```(?:javascript|js)?\s*\r?\n?/i, '').replace(/\r?\n?```\s*$/i, '').trim();
+                            if (mCode && !visibleAlongside.includes('function createModel')) {
+                                appended3dBlocks.push(`### 3D Model: ${mName}\n\n\`\`\`javascript\n${mCode}\n\`\`\``);
+                            }
+                        }
+                    }
+                    if (appended3dBlocks.length > 0) {
+                        visibleAlongside = (visibleAlongside ? (visibleAlongside + '\n\n') : '') + appended3dBlocks.join('\n\n');
+                    }
+                    if (turnFallbackMinnieExpr && window.MinnieAvatar && window.MinnieAvatar.extractInlineExpressions(visibleAlongside).length === 0) {
+                        visibleAlongside = `[[minnie:${turnFallbackMinnieExpr}]] ` + visibleAlongside;
+                    }
+                    turnToolCallsCount += validToolCalls.length;
+                    roundContent = visibleAlongside;
+                    lastRoundContent = visibleAlongside;
+                    renderMarkdownContent(visibleAlongside, mainContent);
+                    validToolCalls = [];
+                    roundFinishReason = 'stop';
+                }
+            }
+
+            if (allowClientToolExecThisRound && validToolCalls.length > 0 && (roundFinishReason === 'tool_calls' || roundFinishReason === 'stop' || roundFinishReason === 'length')) {
                 stopTtsAudio(); // Cancel any speech immediately since this round is executing tools!
                 const toolExecStartTime = performance.now();
                 turnToolCallsCount += validToolCalls.length;
                 const cleanRoundContent = stripToolCallsFromText(roundContent);
-                if (cleanRoundContent.length > 0) {
-                    renderMarkdownContent(cleanRoundContent, mainContent);
-                } else {
-                    mainContent.innerHTML = '';
+                lastRoundContent = '';
+                // Archive this round's assistant note inside its collapsible Round Card and keep mainContent clear for the final answer!
+                if (currentRoundCard && cleanRoundContent.length > 0) {
+                    currentRoundCard.setNote(cleanRoundContent);
+                }
+                mainContent.innerHTML = '';
+
+                let compactReasoningNote = undefined;
+                if ((!cleanRoundContent || cleanRoundContent.trim().length < 100) && roundReasoning && roundReasoning.trim().length >= 15) {
+                    const cleanR = stripToolCallsFromText(roundReasoning).replace(/\s+/g, ' ').trim();
+                    compactReasoningNote = cleanR.length > 260 ? ('...' + cleanR.slice(-260)) : cleanR;
                 }
 
+                const preRoundHistoryLen = chatHistory.length;
                 chatHistory.push({
                     role: 'assistant',
                     content: cleanRoundContent,
                     reasoning_content: roundReasoning || undefined,
+                    reasoning_note: compactReasoningNote,
                     tool_calls: validToolCalls.map(tc => ({
                         id: tc.id,
                         name: tc.name,
@@ -5340,15 +8800,33 @@ async function sendMessage(options = {}) {
                     }))
                 });
 
+                let roundNonDuplicateCount = 0;
+                const roundToolRecords = [];
+                const roundDigestToolMeta = [];
                 for (const tc of validToolCalls) {
                     let toolTarget = '';
                     let actionLabel = 'Executing tool';
                     let doneIcon = 'done';
                     let completedLabel = 'Completed';
 
-                    const toolKey = (tc.name || '') + '::' + (typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {}));
-                    const isDuplicate = turnExecutedToolKeys.has(toolKey);
-                    turnExecutedToolKeys.add(toolKey);
+                    const isSearchCall = (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search');
+                    let normToolArgs = typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {});
+                    if (isSearchCall) {
+                        try {
+                            const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                            const nq = String(pa.query || pa.q || '').trim().toLowerCase().replace(/\s+/g, ' ');
+                            if (nq) normToolArgs = nq;
+                        } catch (_) {}
+                    }
+                    const toolKey = (tc.name || '') + '::' + normToolArgs;
+                    const prevExecRound = turnExecutedToolRounds.get(toolKey);
+                    // Search queries are never allowed to repeat anywhere in the same turn (defeats 4-query rotation loops!)
+                    const effDupWindow = isSearchCall ? 999 : duplicateWindowRounds;
+                    const isDuplicate = (prevExecRound !== undefined) && (round >= prevExecRound) && ((round - prevExecRound) <= effDupWindow);
+                    if (!isDuplicate) {
+                        turnExecutedToolRounds.set(toolKey, round);
+                        roundNonDuplicateCount++;
+                    }
 
                     try {
                         const parsedArgs = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
@@ -5372,11 +8850,11 @@ async function sendMessage(options = {}) {
                             const prov = agenticSettings.searchProvider || 'web';
                             let provName = 'Web';
                             if (prov === 'duckduckgo' || prov === 'ddg') provName = 'DuckDuckGo';
-                            else if (prov === 'tavily') provName = 'Tavily';
+                            else if (prov === 'tavily' && (agenticSettings.tavilyApiKey || '').trim()) provName = 'Tavily';
                             else if (prov === 'searxng') provName = 'SearXNG';
-                            else if (prov === 'brave') provName = 'Brave';
-                            else if (prov === 'serper') provName = 'Serper';
-                            else if (prov === 'google') provName = 'Google';
+                            else if (prov === 'brave' && (agenticSettings.braveApiKey || '').trim()) provName = 'Brave';
+                            else if (prov === 'serper' && (agenticSettings.serperApiKey || '').trim()) provName = 'Serper';
+                            else if (prov === 'google' && (agenticSettings.googleApiKey || '').trim()) provName = 'Google';
                             actionLabel = `${provName} Searching`;
                             doneIcon = 'travel_explore';
                             completedLabel = `${provName} Searched`;
@@ -5387,6 +8865,15 @@ async function sendMessage(options = {}) {
                             completedLabel = 'Rendered DOM';
                         } else if (tc.name === 'read_file') {
                             toolTarget = parsedArgs.path || '';
+                            const normReadPath = toolTarget.replace(/\\/g, '/').replace(/^\.\//, '');
+                            if (distinctSourceFilesRead.has(normReadPath) &&
+                                ((parsedArgs.start_line && parsedArgs.start_line > 1) || (parsedArgs.end_line && parsedArgs.end_line > 0)))
+                            {
+                                lastTargetedReReadRound = round;
+                            }
+                            if (/\.(?:java|kt|py|cpp|c|h|hpp|go|rs|ts|tsx|js|cs|php|rb)$/i.test(normReadPath)) {
+                                distinctSourceFilesRead.add(normReadPath);
+                            }
                             actionLabel = 'Reading file';
                             doneIcon = 'description';
                             completedLabel = 'Read file';
@@ -5402,9 +8889,22 @@ async function sendMessage(options = {}) {
                             completedLabel = 'Edited file';
                         } else if (tc.name === 'execute_command') {
                             toolTarget = parsedArgs.command || '';
+                            if (/\bgrep\b/i.test(toolTarget) &&
+                                !/\bgrep\s+-l\s+["']?class/i.test(toolTarget) &&
+                                /(?:src\/main|src\/|\.java|\.py|\.cpp|\.go|\.rs|\.ts|\.js)/i.test(toolTarget) &&
+                                distinctSourceFilesRead.size >= 2)
+                            {
+                                lastCallerGrepRound = round;
+                            }
                             actionLabel = 'Running command';
                             doneIcon = 'terminal';
                             completedLabel = 'Executed';
+                        } else if (tc.name === 'minnie_express' || tc.name === 'set_expression' || tc.name === 'avatar_expression' || tc.name === 'express_emotion' || tc.name === 'minnie_emotion') {
+                            toolTarget = parsedArgs.expression || parsedArgs.emotion || 'wink';
+                            turnFallbackMinnieExpr = window.MinnieAvatar ? window.MinnieAvatar.normalize(toolTarget) : toolTarget;
+                            actionLabel = 'Minnie reacting';
+                            doneIcon = 'mood';
+                            completedLabel = 'Minnie expressed';
                         } else if (tc.name && tc.name.startsWith('mcp__')) {
                             const parts = tc.name.split('__');
                             const sId = parts[1] || 'mcp';
@@ -5425,22 +8925,42 @@ async function sendMessage(options = {}) {
                         toolTarget = tc.arguments || '';
                     }
 
-                    const activeCardHtml = `
+                    const isQuietChatMinnieCall = (effectiveTurnMode === 'chat' && !isSecurityAuditTurn && isMinnieExpressName(tc.name));
+                    if (turnTimelineObj && typeof turnTimelineObj.markToolActivity === 'function') {
+                        turnTimelineObj.markToolActivity(tc.name || '', actionLabel, toolTarget);
+                    }
+                    if (!isQuietChatMinnieCall) {
+                        const activeCardHtml = `
 <div class="tool-activity-block active" id="tool-act-${tc.id}">
   <span class="thinking-spinner">progress_activity</span>
   <span class="tool-action-label">${escapeHtml(actionLabel)}</span>
   <span class="tool-target-subtle">${escapeHtml(toolTarget)}</span>
 </div>
 `;
-                    const toolTargetContainer = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
-                    toolTargetContainer.insertAdjacentHTML('beforeend', activeCardHtml);
+                        const toolTargetContainer = currentRoundCard ? currentRoundCard.toolsBox : ((reasoningContent && !isReasoningDone) ? reasoningContent : mainContent);
+                        toolTargetContainer.insertAdjacentHTML('beforeend', activeCardHtml);
+                        if (currentRoundCard) {
+                            currentRoundCard.setTitle(`${actionLabel}: ${toolTarget || tc.name}`.slice(0, 95));
+                        }
+                    }
 
                     let toolOutput = "";
+                    const maxChatSearchesPerTurn = (!isSecurityAuditTurn && effectiveTurnMode === 'chat') ? 5 : 999;
                     if (isDuplicate) {
-                        console.warn('[Tool Execution Guard] Duplicate tool call in same turn detected:', toolKey);
-                        toolOutput = "Note: You have already executed this exact tool with these parameters in this turn. Please formulate and output your final response directly to the user.";
+                        console.warn(`[Tool Execution Guard] Recent duplicate tool call in round ${round} (previously round ${prevExecRound}):`, toolKey);
+                        toolOutput = isSecurityAuditTurn
+                            ? `[Duplicate Tool Call Skipped: '${tc.name}' with these exact arguments was just executed in round ${prevExecRound} and its output is already in context above. Do NOT repeat this call and do NOT run cat/sed/awk on already-inspected files — call read_file on the NEXT uninspected source file now, or synthesize your report if all relevant files have been inspected.]`
+                            : `[Duplicate Tool Call Skipped: '${tc.name}' with these arguments was already executed in round ${prevExecRound} and its output is in context above. Do NOT repeat this tool call — answer the user directly now using the results already gathered and your knowledge.]`;
                         turnEncounteredToolIssue = true;
+                        completedLabel = 'Skipped duplicate';
+                    } else if (isSearchCall && turnSearchCallsCount >= maxChatSearchesPerTurn) {
+                        console.warn(`[Chat Search Budget] Cap of ${maxChatSearchesPerTurn} searches reached in round ${round}; directing model to synthesize.`);
+                        chatSearchBudgetReached = true;
+                        roundNonDuplicateCount = Math.max(0, roundNonDuplicateCount - 1);
+                        toolOutput = `[Search Limit Reached: You have already executed ${turnSearchCallsCount} web searches in this turn. Stop calling ${tc.name} now and write your complete, helpful response to the user using the results gathered above and your knowledge.]`;
+                        completedLabel = 'Search limit reached';
                     } else {
+                        if (isSearchCall) turnSearchCallsCount++;
                         toolOutput = await executeClientToolCall(tc, turnRetrievedDocs);
                     }
 
@@ -5462,34 +8982,123 @@ async function sendMessage(options = {}) {
                         activeCardEl.innerHTML = `
   <span class="material-symbols-outlined tool-done-icon">${doneIcon}</span>
   <span class="tool-action-label">${escapeHtml(completedLabel)}</span>
-  <span class="tool-target-subtle">${escapeHtml(toolTarget)}</span>
+  <span class="tool-target-subtle">${formatToolTargetHtml(toolTarget)}</span>
 `;
                     }
 
+                    let storedToolOutput = toolOutput;
+                    if (agenticSettings.compactToolOutputs !== false && typeof storedToolOutput === 'string' && storedToolOutput.length > clientToolOutputCap) {
+                        storedToolOutput = storedToolOutput.slice(0, clientToolOutputCap) + `\n... [Output capped at ${clientToolOutputCap} of ${storedToolOutput.length} chars to preserve context window]`;
+                    }
+                    if (!isQuietChatMinnieCall && currentRoundCard && typeof storedToolOutput === 'string' && storedToolOutput.length > 0) {
+                        currentRoundCard.appendToolOutputPreview(`${tc.name || 'tool'} output`, storedToolOutput);
+                    }
+                    let firstHeaderLine = '';
+                    if (typeof storedToolOutput === 'string') {
+                        const firstNl = storedToolOutput.indexOf('\n');
+                        firstHeaderLine = (firstNl !== -1 ? storedToolOutput.slice(0, firstNl) : storedToolOutput).trim().slice(0, 140);
+                    }
+                    roundToolRecords.push({
+                        name: tc.name || 'tool',
+                        icon: doneIcon,
+                        label: completedLabel,
+                        target: toolTarget,
+                        outputPreview: typeof storedToolOutput === 'string' ? storedToolOutput.slice(0, 4000) : ''
+                    });
+                    roundDigestToolMeta.push({
+                        name: tc.name || 'tool',
+                        shortTarget: (toolTarget || '').slice(0, 60),
+                        outputHeader: firstHeaderLine
+                    });
                     chatHistory.push({
                         role: 'tool',
                         tool_call_id: tc.id,
-                        content: toolOutput
+                        content: storedToolOutput
                     });
+                }
+
+                // Extract or synthesize compact <round_digest> for this step and append to Fact Ledger & disk checkpoint!
+                const digestEntry = buildRoundDigestEntry(totalDisplayStep, rawRoundContent || roundContent, roundReasoning, roundDigestToolMeta);
+                if (currentRoundCard && digestEntry && digestEntry.digest) {
+                    currentRoundCard.setDigest(digestEntry.digest);
+                }
+                if (activeTurnCompactionState && Array.isArray(activeTurnCompactionState.factLedger) && roundNonDuplicateCount > 0) {
+                    activeTurnCompactionState.factLedger.push(digestEntry);
+                }
+                const stepSummaryTitle = roundToolRecords.map(r => `${r.label}: ${r.target || r.name}`).join(' · ').slice(0, 105) || `Completed Step ${totalDisplayStep}`;
+                const stepDurMs = performance.now() - roundStartTime;
+                if (currentRoundCard) {
+                    currentRoundCard.complete('done', stepSummaryTitle, stepDurMs);
+                }
+                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                    currentTurnUIRecord.assistant.rounds.push({
+                        round: totalDisplayStep,
+                        status: 'done',
+                        title: stepSummaryTitle,
+                        durationMs: stepDurMs,
+                        digest: digestEntry ? digestEntry.digest : '',
+                        thinking: roundReasoning ? roundReasoning.slice(0, 8000) : '',
+                        note: cleanRoundContent || '',
+                        tools: roundToolRecords
+                    });
+                    currentTurnUIRecord.assistant.elapsedSec = (performance.now() - startTime) / 1000;
+                }
+                turnTimelineObj.updateHeader({
+                    state: 'running',
+                    round: totalDisplayStep,
+                    filesCount: distinctSourceFilesRead.size,
+                    toolCalls: turnToolCallsCount,
+                    elapsedSec: (performance.now() - startTime) / 1000
+                });
+                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+
+                if (roundNonDuplicateCount === 0) {
+                    consecutiveDuplicateRounds++;
+                    if (chatSearchBudgetReached && consecutiveDuplicateRounds >= 2) {
+                        console.warn('[Chat Search Budget] Model kept calling search after search budget reached; breaking cleanly to final synthesis.');
+                        chatHistory.length = preRoundHistoryLen;
+                        lastRoundContent = '';
+                        break;
+                    }
+                    if (consecutiveDuplicateRounds === 2) {
+                        // Prevent stacking identical duplicate pairs in chatHistory (which causes few-shot repetition lock!)
+                        chatHistory.length = preRoundHistoryLen;
+                        if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'tool') {
+                            chatHistory[chatHistory.length - 1].content += isSecurityAuditTurn
+                                ? '\n[CRITICAL LOOP WARNING: You repeated the exact same blocked call a second time. Pick a DIFFERENT uninspected file in src/main/ using read_file right now, or write your final answer immediately.]'
+                                : '\n[CRITICAL LOOP WARNING: You repeated a blocked or capped tool call. Stop calling tools immediately and write your complete final response to the user now.]';
+                        }
+                    } else if (consecutiveDuplicateRounds >= 3) {
+                        console.warn('[Tool Loop Breaker] 3 consecutive duplicate tool rounds detected; rolling back duplicate and breaking to synthesis.');
+                        chatHistory.length = preRoundHistoryLen;
+                        lastRoundContent = '';
+                        break;
+                    }
+                } else {
+                    consecutiveDuplicateRounds = 0;
                 }
 
                 const toolExecEndTime = performance.now();
                 turnToolTimeMs += Math.max(0, toolExecEndTime - toolExecStartTime);
 
-                // Show active elaboration badge while the backend prefill/encodes the tool output into KV cache
-                const activeToolTargetContainer = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
-                let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                if (!procBadge) {
-                    procBadge = document.createElement('div');
-                    procBadge.className = 'tool-activity-block active tool-processing-badge';
-                    procBadge.id = 'tool-proc-indicator';
-                    activeToolTargetContainer.appendChild(procBadge);
+                if (effectiveTurnMode !== 'chat' || isSecurityAuditTurn) {
+                    // Show active elaboration badge in Agentic mode while the backend prefill/encodes the tool output into KV cache
+                    const activeToolTargetContainer = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
+                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                    if (!procBadge) {
+                        procBadge = document.createElement('div');
+                        procBadge.className = 'tool-activity-block active tool-processing-badge';
+                        procBadge.id = 'tool-proc-indicator';
+                        activeToolTargetContainer.appendChild(procBadge);
+                    }
+                    procBadge.innerHTML = `
+                        <span class="thinking-spinner">progress_activity</span>
+                        <span class="tool-action-label">Encoding tool output &amp; elaborating response</span>
+                        <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                    `;
+                } else if (turnTimelineObj && turnTimelineObj.labelEl && (turnTimelineObj.hasThinking || turnTimelineObj.substantiveToolsCount > 0)) {
+                    turnTimelineObj.labelEl.textContent = 'Thinking...';
                 }
-                procBadge.innerHTML = `
-                    <span class="thinking-spinner">progress_activity</span>
-                    <span class="tool-action-label">Encoding tool output &amp; elaborating response</span>
-                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
-                `;
                 messagesContainer.scrollTo({
                     top: messagesContainer.scrollHeight,
                     behavior: 'smooth'
@@ -5498,11 +9107,73 @@ async function sendMessage(options = {}) {
                 continue;
             }
 
+            // Mid-Audit Scratchpad / Progress Note Continuation Gate:
+            // Prevent stopping after a text-only scratchpad note or announced next step (e.g., 150 tokens with 0 <tool_call> tags after reading only 2 files!)
+            if (isSecurityAuditTurn && turnToolCallsCount > 0 && round < maxRounds - 1 && auditMidProgressNudges < 5) {
+                const trimmedAuditOut = stripToolCallsFromText(roundContent).trim();
+                const announcesNextToolStep = /(?:next,?\s+(?:i\s+will|i['’]ll|let['’]?s|let\s+me)|now\s+(?:let['’]?s|let\s+me|i\s+will|i['’]ll)|let\s+me\s+(?:now\s+)?(?:read|inspect|check|examine|grep|trace|look\s+at|move\s+(?:on\s+)?to|continue|proceed)|i\s+(?:will\s+now|need\s+to|should\s+now|must\s+now)\s+(?:read|inspect|check|examine|grep|trace))/i.test(trimmedAuditOut);
+                const hasFinalReportSections = /(?:summary\s+matrix|executive\s+summary|remediation|##\s+\d*\.?\s*(?:findings|vulnerabilit))/i.test(trimmedAuditOut) && /```/.test(trimmedAuditOut);
+                const looksLikeMidAuditNote = announcesNextToolStep ||
+                                              (trimmedAuditOut.length < 1400 && !hasFinalReportSections) ||
+                                              (distinctSourceFilesRead.size < 4 && !hasFinalReportSections);
+                if (looksLikeMidAuditNote) {
+                    auditMidProgressNudges++;
+                    console.log(`[Audit Progress Continuation] Model emitted text-only mid-audit note (${trimmedAuditOut.length} chars, filesRead=${distinctSourceFilesRead.size}, nudge=${auditMidProgressNudges}/5); resuming tool execution...`);
+                    if (currentRoundCard) {
+                        if (trimmedAuditOut.length > 0) currentRoundCard.setNote(trimmedAuditOut);
+                        currentRoundCard.complete('gate', `Progress note (${distinctSourceFilesRead.size} files read) — continuing inspection`, performance.now() - roundStartTime);
+                    }
+                    mainContent.innerHTML = '';
+                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                        currentTurnUIRecord.assistant.rounds.push({
+                            round: totalDisplayStep,
+                            status: 'gate',
+                            title: `Progress note (${distinctSourceFilesRead.size} files read)`,
+                            durationMs: performance.now() - roundStartTime,
+                            digest: '',
+                            thinking: roundReasoning ? roundReasoning.slice(0, 6000) : '',
+                            note: trimmedAuditOut,
+                            tools: []
+                        });
+                    }
+                    if (trimmedAuditOut.length > 0) {
+                        chatHistory.push({
+                            role: 'assistant',
+                            content: trimmedAuditOut,
+                            reasoning_content: roundReasoning || undefined
+                        });
+                    }
+                    chatHistory.push({
+                        role: 'user',
+                        content:
+                            '[Audit Continuation — Tools Active]\n' +
+                            'Good progress note, but you did not include a `<tool_call>` tag and the codebase audit is not yet complete. ' +
+                            'Emit your next `<tool_call>` (`read_file` or `execute_command`) immediately to continue inspecting all remaining gateways, services, auth/OPA helpers, and callers across `src/main/`. ' +
+                            'Do NOT stop with text-only updates — only write the complete final Markdown report (with Summary Matrix, exact `file#Lstart-Lend` citations, and verbatim code blocks) once all phases and mandatory pre-report `grep` + `read_file` checks are finished.'
+                    });
+                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                    if (!procBadge) {
+                        procBadge = document.createElement('div');
+                        procBadge.className = 'tool-activity-block active tool-processing-badge';
+                        procBadge.id = 'tool-proc-indicator';
+                        mainContent.appendChild(procBadge);
+                    }
+                    procBadge.innerHTML = `
+                        <span class="thinking-spinner">progress_activity</span>
+                        <span class="tool-action-label">Continuing codebase security audit (${distinctSourceFilesRead.size} source files inspected)...</span>
+                        <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                    `;
+                    messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                    continue;
+                }
+            }
+
             // If the model in synthesis generated an unfulfilled preamble after tool/search execution:
             const isUnfulfilledPreamble = !(zdbSettings && zdbSettings.enabled) && !turnZdbMetadata && (
-                (turnRetrievedDocs.length > 0 || turnExecutedSearch) &&
-                roundContent.trim().length < 140 &&
-                /(?:found it|got it|let me|i'll|i will|going to|one moment|allow me to)\s+(?:fetch|search|check|look|find|get)\b/i.test(roundContent)
+                (turnRetrievedDocs.length > 0 || turnExecutedSearch || turnToolCallsCount > 0) &&
+                roundContent.trim().length < 220 &&
+                /(?:found it|got it|let me|i'll|i will|going to|one moment|allow me to)\s+(?:fetch|search|check|look|find|get|analyze|inspect|examine|review|audit|read|explore|investigate|assess|dive)\b/i.test(roundContent)
             );
 
             if (isUnfulfilledPreamble && round < maxRounds - 1) {
@@ -5535,6 +9206,121 @@ async function sendMessage(options = {}) {
                     behavior: 'smooth'
                 });
                 continue;
+            }
+
+            // Recovery when a <tool_call> (or short preamble before a tool call) was cut off mid-stream by physical KV context limit (finish_reason === 'length')
+            if (allowClientToolExecThisRound && roundFinishReason === 'length' && validToolCalls.length === 0 && round < maxRounds - 1 &&
+                (/<\s*tool_call\b/i.test(rawRoundContent) || stripToolCallsFromText(roundContent).trim().length < 150))
+            {
+                console.warn('[Agentic Context Recovery] Tool call or preamble hit physical KV limit mid-stream; compacting context and continuing...');
+                const cleanPartial = stripToolCallsFromText(roundContent);
+                if (currentRoundCard) {
+                    if (cleanPartial.trim().length > 0) currentRoundCard.setNote(cleanPartial);
+                    currentRoundCard.complete('gate', 'Context window limit reached — compacting & continuing', performance.now() - roundStartTime);
+                }
+                mainContent.innerHTML = '';
+                if (cleanPartial.trim().length > 0) {
+                    chatHistory.push({
+                        role: 'assistant',
+                        content: cleanPartial,
+                        reasoning_content: roundReasoning || undefined
+                    });
+                }
+                chatHistory.push({
+                    role: 'user',
+                    content: '[Context Window Limit Reached Mid-Step] Your previous tool call or output hit the physical KV cache limit and was cut off before completing. Older history will now be compacted automatically — please re-issue your tool call concisely, or if your verification is complete, write your final report directly as chat Markdown (never wrap the report inside write_file or <tool_call>).'
+                });
+                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                if (!procBadge) {
+                    procBadge = document.createElement('div');
+                    procBadge.className = 'tool-activity-block active tool-processing-badge';
+                    procBadge.id = 'tool-proc-indicator';
+                    mainContent.appendChild(procBadge);
+                }
+                procBadge.innerHTML = `
+                    <span class="thinking-spinner">progress_activity</span>
+                    <span class="tool-action-label">Compacting KV context &amp; resuming step...</span>
+                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                `;
+                messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                continue;
+            }
+
+            // Mandatory Pre-Report Caller-Trace & Verbatim Re-Read Gate (when model stops tool calls early before running caller grep + targeted line re-reads)
+            const didRecentCallerGrep = (round - lastCallerGrepRound) <= 8;
+            const didRecentTargetedReRead = (round - lastTargetedReReadRound) <= 6;
+            if (isSecurityAuditTurn && !preReportAuditGateDone && turnToolCallsCount > 0 &&
+                roundContent.trim().length > 150 && (!didRecentCallerGrep || !didRecentTargetedReRead))
+            {
+                preReportAuditGateDone = true;
+                turnExecutedToolRounds.clear();
+                console.log(`[Pre-Report Audit Gate] Triggering mandatory caller-trace grep & verbatim start_line..end_line re-read pass (recentGrep=${didRecentCallerGrep}, recentReRead=${didRecentTargetedReRead})...`);
+                const condensedGateDraft = roundContent.length > 2400
+                    ? (roundContent.slice(0, 1200) + '\n[... Draft condensed pending mandatory caller-trace & verbatim re-read ...]\n' + roundContent.slice(-800))
+                    : roundContent;
+                if (currentRoundCard) {
+                    currentRoundCard.setNote(condensedGateDraft);
+                    currentRoundCard.complete('gate', 'Pre-Report Verification Gate (caller grep + verbatim re-read)', performance.now() - roundStartTime);
+                }
+                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                    currentTurnUIRecord.assistant.rounds.push({
+                        round: totalDisplayStep,
+                        status: 'gate',
+                        title: 'Pre-Report Verification Gate (caller grep + verbatim re-read)',
+                        durationMs: performance.now() - roundStartTime,
+                        digest: '',
+                        thinking: roundReasoning ? roundReasoning.slice(0, 6000) : '',
+                        note: condensedGateDraft,
+                        tools: []
+                    });
+                }
+                chatHistory.push({
+                    role: 'assistant',
+                    content: condensedGateDraft,
+                    reasoning_content: roundReasoning || undefined
+                });
+                chatHistory.push({
+                    role: 'user',
+                    content:
+                        '[Mandatory Pre-Report Verification Step — Tools Active]\n' +
+                        'Before finalizing this report, execute BOTH mandatory verification checks using your tools right now:\n' +
+                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across `src/main/` via `execute_command` to list every caller. If 0 callers exist in `src/main/`, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY caller in `src/main/` to check whether any caller passes unvalidated or unverified input!\n' +
+                        '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!\n' +
+                        'After running those `grep` and `read_file` checks, output your complete, verified final security report.'
+                });
+                if (round + 16 > maxRounds) {
+                    maxRounds = round + 16;
+                }
+                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                mainContent.innerHTML = '';
+                const gateBadge = document.createElement('div');
+                gateBadge.className = 'tool-activity-block active tool-processing-badge';
+                gateBadge.id = 'tool-proc-indicator';
+                gateBadge.innerHTML = `
+                    <span class="thinking-spinner">progress_activity</span>
+                    <span class="tool-action-label">🔍 Running mandatory caller-trace (grep src/main/) &amp; verbatim code re-read...</span>
+                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                `;
+                mainContent.appendChild(gateBadge);
+                messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                continue;
+            }
+
+            if ((!roundContent || roundContent.trim().length === 0) && turnToolCallsCount === 0 && !emptyReplyRetried && round < maxRounds) {
+                emptyReplyRetried = true;
+                console.warn('[Empty Reply Guard] Model returned 0 visible characters on round', round, '— retrying cleanly...');
+                if (currentRoundCard) currentRoundCard.card.remove();
+                totalDisplayStep = Math.max(0, totalDisplayStep - 1);
+                mainContent.innerHTML = '';
+                continue;
+            }
+
+            if (turnFallbackMinnieExpr && roundContent && roundContent.trim().length > 0 &&
+                window.MinnieAvatar && window.MinnieAvatar.extractInlineExpressions(roundContent).length === 0) {
+                roundContent = `[[minnie:${turnFallbackMinnieExpr}]] ` + roundContent.trimStart();
+                lastRoundContent = roundContent;
+                renderMarkdownContent(roundContent, mainContent);
             }
 
             chatHistory.push({
@@ -5613,17 +9399,43 @@ async function sendMessage(options = {}) {
                 }
             }
 
-            // 4. Check if turn generated an explicit HTML code block or web app
-            const turnHtml = getTurnHtmlCode(assistantMsgDiv, roundContent);
+            // 4. Check if turn generated an explicit HTML code block or web app (skip during security audits so XML/HTML PoC snippets don't trigger preview)
+            const turnHtml = isSecurityAuditTurn ? null : getTurnHtmlCode(assistantMsgDiv, roundContent);
 
             if (turnMediaDoc && turnMediaDoc.html) {
                 loadHtmlIntoPreview(turnMediaDoc.html, true);
             } else if (turnHtml && turnHtml.trim().length > 0) {
                 const is3dTurn = is3DContent(turnHtml);
-                loadHtmlIntoPreview(turnHtml, is3dTurn && window.lastUserPromptWas3D);
+                if (is3dTurn) window.lastUserPromptWas3D = true;
+                loadHtmlIntoPreview(turnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
             }
 
-            lastRoundContent = roundContent;
+            lastRoundContent = stripToolCallsFromText(roundContent);
+            lastFinishReason = roundFinishReason;
+            if (currentRoundCard) {
+                const finalCardTitle = (turnToolCallsCount > 0 || totalDisplayStep > 1)
+                    ? 'Synthesized final response'
+                    : (roundReasoning ? 'Thought process' : 'Response ready');
+                currentRoundCard.complete('done', finalCardTitle, performance.now() - roundStartTime);
+                if (!roundReasoning && turnToolCallsCount === 0 && totalDisplayStep === 1) {
+                    // Pure 1-step non-thinking chat response: keep timeline hidden cleanly
+                    turnTimelineObj.details.style.display = 'none';
+                } else if (!turnTimelineObj.isChatUi) {
+                    currentRoundCard.card.open = false;
+                }
+            }
+            if (currentTurnUIRecord && currentTurnUIRecord.assistant && (roundReasoning || turnToolCallsCount > 0 || totalDisplayStep > 1)) {
+                currentTurnUIRecord.assistant.rounds.push({
+                    round: totalDisplayStep,
+                    status: 'done',
+                    title: (turnToolCallsCount > 0 || totalDisplayStep > 1) ? 'Synthesized final response' : 'Thought process',
+                    durationMs: performance.now() - roundStartTime,
+                    digest: '',
+                    thinking: roundReasoning ? roundReasoning.slice(0, 8000) : '',
+                    note: '',
+                    tools: []
+                });
+            }
             break;
         }
 
@@ -5633,20 +9445,28 @@ async function sendMessage(options = {}) {
                 while (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' && (!chatHistory[chatHistory.length - 1].content || chatHistory[chatHistory.length - 1].content.trim().length === 0)) {
                     chatHistory.pop();
                 }
+                const tempSynthIdx = chatHistory.length;
                 chatHistory.push({
                     role: 'user',
-                    content: 'Please synthesize and provide your comprehensive findings and final answer based on all tool results above.'
+                    content: 'Please synthesize and provide your comprehensive findings and final answer based on all tool results above. Do NOT call any more tools or output <tool_call> tags.'
                 });
                 const finalMessages = buildOptimizedMessagesPayload();
+                chatHistory.splice(tempSynthIdx, 1);
                 const finalPayload = {
                     model: currentModelId || "deepseek-v4-flash",
                     llm_provider: currentLlmProvider || "local",
                     messages: finalMessages,
                     max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
-                    temperature: parseFloat(tempSlider.value),
+                    temperature: turnTemperature,
+                    repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
                     stream: true,
-                    enable_thinking: isThinking,
-                    thinking_budget: 4096,
+                    enable_thinking: false,
+                    thinking: {
+                        type: "disabled",
+                        budget_tokens: 0
+                    },
+                    max_thinking_tokens: 0,
+                    reasoning_effort: "none",
                     enable_spec: speculativeSettings.enableMtp,
                     enable_mtp: speculativeSettings.enableMtp,
                     mtp: speculativeSettings.enableMtp,
@@ -5655,17 +9475,25 @@ async function sendMessage(options = {}) {
                     tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
                     tree_nodes: speculativeSettings.treeNodes,
                     tools: [],
+                    mode: effectiveTurnMode,
+                    operational_mode: effectiveTurnMode,
+                    intent_gating: (effectiveTurnMode === 'chat'),
+                    synthesis_only: true,
                     client_tool_execution: true
                 };
                 const synthRes = await fetch(apiUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-                    body: pythonJsonDumps(finalPayload)
+                    body: pythonJsonDumps(finalPayload),
+                    signal: currentAbortController.signal
                 });
                 if (synthRes.ok) {
                     const synthReader = synthRes.body.getReader();
                     const synthDecoder = new TextDecoder('utf-8');
                     let synthBuf = '';
+                    let synthRawContent = '';
+                    let synthReasoning = '';
+                    lastFinishReason = 'stop';
                     while (true) {
                         const { done, value } = await synthReader.read();
                         if (done) break;
@@ -5678,25 +9506,315 @@ async function sendMessage(options = {}) {
                                 if (dStr === '[DONE]') break;
                                 try {
                                     const dJson = JSON.parse(dStr);
+                                    if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
+                                        renderKvCacheStatusUI(dJson.kv_cache);
+                                    }
                                     if (dJson.choices && dJson.choices.length > 0) {
+                                        if (dJson.choices[0].finish_reason) {
+                                            lastFinishReason = dJson.choices[0].finish_reason;
+                                        }
                                         const cDelta = dJson.choices[0].delta || {};
-                                        if (cDelta.content) {
-                                            lastRoundContent += cDelta.content;
-                                            renderMarkdownContent(lastRoundContent, mainContent);
+                                        if (cDelta.reasoning_content !== undefined) {
+                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (procBadge) procBadge.remove();
+                                            synthReasoning += cDelta.reasoning_content;
+                                            if (reasoningContent) {
+                                                reasoningContent.innerHTML = marked.parse(stripToolCallsFromText(synthReasoning));
+                                            }
+                                        }
+                                        if (cDelta.content !== undefined) {
+                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (procBadge) procBadge.remove();
+                                            synthRawContent += cDelta.content;
+                                            const part = partitionContentAndThinking(synthRawContent);
+                                            const cleanSynth = stripToolCallsFromText(part.content);
+                                            lastRoundContent = cleanSynth;
+                                            if (cleanSynth.length > 0) {
+                                                renderMarkdownContent(cleanSynth, mainContent);
+                                            }
                                         }
                                     }
                                 } catch (_) {}
                             }
                         }
                     }
-                    if (lastRoundContent) {
-                        chatHistory.push({ role: 'assistant', content: lastRoundContent });
+                    if (reasoningBlock) {
+                        isReasoningDone = true;
+                        reasoningBlock.open = false;
+                        const summary = reasoningBlock.querySelector('summary');
+                        if (summary) summary.innerHTML = 'Thought process';
                     }
+                    if (lastFinishReason === 'stop' && /<\s*tool_call\b/i.test(synthRawContent) && lastRoundContent && lastRoundContent.trim().length > 100) {
+                        lastFinishReason = 'length';
+                    }
+                }
+
+                // Fallback Pass: If synthesis still yielded 0 visible chars (e.g. stripped <tool_call> lock or empty stream),
+                // flatten this turn's gathered tool outputs into plain user context (0 <tool_call> turns) so natural prose is 100% guaranteed!
+                if ((!lastRoundContent || lastRoundContent.trim().length === 0) && !currentAbortController.signal.aborted) {
+                    console.warn('[Turn Synthesis Guard] First synthesis returned empty; running tool-free flattened synthesis fallback...');
+                    const gatheredSnippets = [];
+                    for (let gi = turnHistoryStartIndex + 1; gi < chatHistory.length; gi++) {
+                        const gm = chatHistory[gi];
+                        if (gm && gm.role === 'tool' && typeof gm.content === 'string' && gm.content.trim().length > 0 &&
+                            !gm.content.startsWith('Minnie avatar is now expressing ') &&
+                            !gm.content.startsWith('[Duplicate Tool Call Skipped') &&
+                            !gm.content.startsWith('[Search Limit Reached')) {
+                            gatheredSnippets.push(gm.content.slice(0, 2600));
+                        }
+                    }
+                    const baseMsgs = buildOptimizedMessagesPayload().filter((m, idx, arr) => {
+                        // Strip intermediate tool_calls / tool messages from the tail of the current turn
+                        if (m.role === 'tool' || m.role === 'function') return false;
+                        if (m.role === 'assistant' && m.tool_calls && (!m.content || !m.content.trim())) return false;
+                        return true;
+                    });
+                    const notesBlock = gatheredSnippets.length > 0
+                        ? `\n\n[Collected Search & Tool Results for Your Answer:\n${gatheredSnippets.slice(-5).join('\n---\n')}\n]\n\nUsing the information above and your knowledge, write your complete, helpful response directly to the user now.`
+                        : `\n\nPlease write your complete, helpful response directly to the user now.`;
+                    if (baseMsgs.length > 0 && baseMsgs[baseMsgs.length - 1].role === 'user') {
+                        baseMsgs[baseMsgs.length - 1] = {
+                            role: 'user',
+                            content: (baseMsgs[baseMsgs.length - 1].content || '') + notesBlock
+                        };
+                    } else {
+                        baseMsgs.push({ role: 'user', content: notesBlock.trim() });
+                    }
+                    const flatPayload = Object.assign({}, finalPayload, {
+                        messages: baseMsgs,
+                        temperature: Math.max(0.4, turnTemperature || 0.7)
+                    });
+                    const flatRes = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+                        body: pythonJsonDumps(flatPayload),
+                        signal: currentAbortController.signal
+                    });
+                    if (flatRes.ok) {
+                        const fReader = flatRes.body.getReader();
+                        const fDec = new TextDecoder('utf-8');
+                        let fBuf = '', fRaw = '';
+                        while (true) {
+                            const { done, value } = await fReader.read();
+                            if (done) break;
+                            fBuf += fDec.decode(value, { stream: true });
+                            const fLines = fBuf.split('\n');
+                            fBuf = fLines.pop();
+                            for (const fl of fLines) {
+                                if (!fl.startsWith('data: ')) continue;
+                                const dStr = fl.slice(6);
+                                if (dStr === '[DONE]') break;
+                                try {
+                                    const dJson = JSON.parse(dStr);
+                                    const cDelta = dJson.choices && dJson.choices[0] && dJson.choices[0].delta;
+                                    if (cDelta && cDelta.content !== undefined) {
+                                        const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                        if (procBadge) procBadge.remove();
+                                        fRaw += cDelta.content;
+                                        const part = partitionContentAndThinking(fRaw);
+                                        const cleanF = stripToolCallsFromText(part.content);
+                                        if (cleanF.length > 0) {
+                                            lastRoundContent = cleanF;
+                                            renderMarkdownContent(cleanF, mainContent);
+                                        }
+                                    }
+                                } catch (_) {}
+                            }
+                        }
+                    }
+                }
+
+                if (lastRoundContent && lastRoundContent.trim().length > 0) {
+                    if (turnFallbackMinnieExpr && window.MinnieAvatar &&
+                        window.MinnieAvatar.extractInlineExpressions(lastRoundContent).length === 0) {
+                        lastRoundContent = `[[minnie:${turnFallbackMinnieExpr}]] ` + lastRoundContent.trimStart();
+                        renderMarkdownContent(lastRoundContent, mainContent);
+                    }
+                    chatHistory.push({ role: 'assistant', content: lastRoundContent });
                 }
             } catch (synthErr) {
                 console.warn('[Turn Synthesis Guard] Synthesis request failed:', synthErr);
             }
         }
+
+        // Seamless Context-Limit Auto-Continuation:
+        // When a comprehensive report hits 100% physical KV cache (finish_reason === 'length'),
+        // automatically prune older intermediate history on the server and continue streaming seamlessly!
+        let contAttempt = 0;
+        while (lastFinishReason === 'length' && lastRoundContent && lastRoundContent.trim().length > 0 && contAttempt < 4 && !currentAbortController.signal.aborted) {
+            contAttempt++;
+            console.log(`[Context Auto-Continuation] KV limit reached (pass ${contAttempt}/3); pruning old history and continuing response seamlessly...`);
+            try {
+                const tempUserIdx = chatHistory.length;
+                chatHistory.push({
+                    role: 'user',
+                    content: 'Continue writing your response directly from the exact sentence where you stopped above. Do NOT repeat previous sections or headings, and do NOT invoke any tools.'
+                });
+                const contMessages = buildOptimizedMessagesPayload();
+                // Remove temporary continuation prompt from persistent chatHistory immediately after building payload
+                chatHistory.splice(tempUserIdx, 1);
+
+                const contPayload = {
+                    model: currentModelId || "deepseek-v4-flash",
+                    llm_provider: currentLlmProvider || "local",
+                    messages: contMessages,
+                    max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
+                    temperature: turnTemperature,
+                    repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
+                    stream: true,
+                    enable_thinking: false,
+                    thinking: { type: "disabled", budget_tokens: 0 },
+                    max_thinking_tokens: 0,
+                    reasoning_effort: "none",
+                    tools: [],
+                    mode: effectiveTurnMode,
+                    operational_mode: effectiveTurnMode,
+                    intent_gating: (effectiveTurnMode === 'chat'),
+                    synthesis_only: true,
+                    client_tool_execution: true
+                };
+                const contRes = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+                    body: pythonJsonDumps(contPayload),
+                    signal: currentAbortController.signal
+                });
+                if (!contRes.ok) break;
+
+                const contReader = contRes.body.getReader();
+                const contDecoder = new TextDecoder('utf-8');
+                let contBuf = '';
+                let contRawChunk = '';
+                const prefixBeforeCont = lastRoundContent;
+                lastFinishReason = 'stop';
+
+                while (true) {
+                    const { done, value } = await contReader.read();
+                    if (done) break;
+                    contBuf += contDecoder.decode(value, { stream: true });
+                    const cLines = contBuf.split('\n');
+                    contBuf = cLines.pop();
+                    for (const cl of cLines) {
+                        if (cl.startsWith('data: ')) {
+                            const dStr = cl.slice(6);
+                            if (dStr === '[DONE]') break;
+                            try {
+                                const dJson = JSON.parse(dStr);
+                                if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
+                                    renderKvCacheStatusUI(dJson.kv_cache);
+                                }
+                                if (dJson.choices && dJson.choices.length > 0) {
+                                    if (dJson.choices[0].finish_reason) {
+                                        lastFinishReason = dJson.choices[0].finish_reason;
+                                    }
+                                    const cDelta = dJson.choices[0].delta || {};
+                                    if (cDelta.content !== undefined) {
+                                        contRawChunk += cDelta.content;
+                                        const part = partitionContentAndThinking(contRawChunk);
+                                        const cleanChunk = stripToolCallsFromText(part.content);
+                                        if (cleanChunk.length > 0) {
+                                            const sep = (!prefixBeforeCont.endsWith('\n') && !cleanChunk.startsWith('\n') && !prefixBeforeCont.endsWith(' ')) ? '\n' : '';
+                                            lastRoundContent = prefixBeforeCont + sep + cleanChunk;
+                                            renderMarkdownContent(lastRoundContent, mainContent);
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                    }
+                }
+                if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
+                    chatHistory[chatHistory.length - 1].content = lastRoundContent;
+                }
+            } catch (contErr) {
+                console.warn('[Context Auto-Continuation] Continuation failed:', contErr);
+                break;
+            }
+        }
+
+        // Deterministic Security Audit Citation & Snippet Verifier (Pre-Output Gate)
+        if (!isSecurityAuditTurn || turnToolCallsCount === 0 || !lastRoundContent || lastRoundContent.trim().length < 150 || currentAbortController.signal.aborted) {
+            break;
+        }
+        try {
+            const verifyRes = await fetch(`${getApiBase()}/api/audit/verify`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    markdown: lastRoundContent,
+                    authorized_paths: agenticSettings.authorizedPaths || []
+                }),
+                signal: currentAbortController.signal
+            });
+            if (!verifyRes.ok) break;
+            const verifyData = await verifyRes.json();
+            if (!verifyData.skipped_no_local_repo && (verifyData.checked_citations || 0) === 0) {
+                verifyData.ok = false;
+                verifyData.errors = [
+                    'Draft report contains 0 verifiable file/line citations (e.g. `path/to/File.ext#Lstart-Lend`) or verbatim code quotes. Use `read_file` on the relevant source files and write the complete security report with exact `file#Lstart-Lend` citations and verbatim fenced code blocks.'
+                ];
+            }
+            if (verifyData.ok || verifyData.skipped_no_local_repo || !Array.isArray(verifyData.errors) || verifyData.errors.length === 0) {
+                if (verifyData.checked_citations > 0) {
+                    console.log(`[Audit Verifier] Passed! Verified ${verifyData.checked_citations} citation(s) and ${verifyData.checked_snippets || 0} code quote(s) — 0 errors.`);
+                }
+                break;
+            }
+            if (auditVerifyAttempt >= maxAuditVerifyRetries) {
+                console.warn(`[Audit Verifier] Max self-correction retries (${maxAuditVerifyRetries}) reached with ${verifyData.errors.length} remaining warning(s).`, verifyData.errors);
+                break;
+            }
+
+            console.warn(`[Audit Verifier] Caught ${verifyData.errors.length} citation/snippet mismatch(es) (pass ${auditVerifyAttempt + 1}/${maxAuditVerifyRetries}); triggering corrective pass:`, verifyData.errors);
+            const errBullets = verifyData.errors.map(e => `- ${e}`).join('\n');
+            const corrPrompt =
+                `[Citation & Snippet Verification Gate Failed]\n` +
+                `Deterministic repository verification found ${verifyData.errors.length} inaccurate file/line citation(s) or non-verbatim code quote(s) in your draft report:\n` +
+                `${errBullets}\n\n` +
+                `Instructions:\n` +
+                `1. Call read_file on the flagged file(s) to check exact total line counts, line numbers, and verbatim source lines.\n` +
+                `2. Drop any candidate finding that is disproved by the real code, or fix its exact file#Lstart-Lend citation and verbatim code quote.\n` +
+                `3. Output the complete, corrected final security report.`;
+
+            // Condense superseded draft in chatHistory so a 15K+ char draft doesn't consume half of 16K KV window during verification
+            if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' &&
+                typeof chatHistory[chatHistory.length - 1].content === 'string' &&
+                chatHistory[chatHistory.length - 1].content.length > 2600)
+            {
+                const prevDraft = chatHistory[chatHistory.length - 1].content;
+                chatHistory[chatHistory.length - 1].content =
+                    prevDraft.slice(0, 1200) +
+                    '\n[... Prior draft condensed pending citation verification ...]\n' +
+                    prevDraft.slice(-1000);
+            }
+            if (currentRoundCard) {
+                currentRoundCard.setNote(`Citation Verification Gate caught ${verifyData.errors.length} issue(s):\n` + errBullets);
+                currentRoundCard.complete('gate', `Citation Verification Gate (${verifyData.errors.length} fix${verifyData.errors.length === 1 ? '' : 'es'})`, 0);
+            }
+            turnExecutedToolRounds.clear();
+            chatHistory.push({ role: 'user', content: corrPrompt });
+            round = 0;
+            maxRounds = 25;
+            lastRoundContent = '';
+            lastFinishReason = 'stop';
+            mainContent.innerHTML = '';
+            saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+            const corrBadge = document.createElement('div');
+            corrBadge.className = 'tool-activity-block active tool-processing-badge';
+            corrBadge.id = 'tool-proc-indicator';
+            corrBadge.innerHTML = `
+                <span class="thinking-spinner">progress_activity</span>
+                <span class="tool-action-label">🔍 Verifying repository citations: fixing ${verifyData.errors.length} line/snippet reference(s)...</span>
+                <div class="elaboration-dots"><span></span><span></span><span></span></div>
+            `;
+            mainContent.appendChild(corrBadge);
+            messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+        } catch (verifyErr) {
+            console.warn('[Audit Verifier] Verification check skipped due to error:', verifyErr);
+            break;
+        }
+        } // end for (auditVerifyAttempt)
+        } // end else (standard chat / non-audit agentic loop)
 
         const ttftMs = (round1TtftMs !== null ? round1TtftMs : totalPrefillMs);
         const ttftSec = ttftMs / 1000.0;
@@ -5745,12 +9863,59 @@ async function sendMessage(options = {}) {
 
         updateStatsUI(lastStats);
 
-        if (reasoningBlock) {
-            const summary = reasoningBlock.querySelector('summary');
-            if (summary && summary.querySelector('.thinking-spinner')) {
-                summary.innerHTML = 'Thought process';
+        const totalElapsedSec = (performance.now() - startTime) / 1000.0;
+        const isCloud = !!(currentLlmProvider && currentLlmProvider !== 'local');
+        const turnInferenceMeta = {
+            backend: isCloud ? `Hybrid Cloud (${currentLlmProvider})` : 'Local GPU',
+            isCloud,
+            provider: currentLlmProvider || 'local',
+            modelName: currentModelName || currentModelId || 'Local Model',
+            modelId: currentModelId || '',
+            mode: effectiveTurnMode === 'agentic' ? (isSecurityAuditTurn ? 'Agentic (Security Audit)' : 'Agentic') : 'Chat',
+            decodeTps: Number(decodeTps.toFixed(1)),
+            prefillTps: Number(prefillTps.toFixed(1)),
+            ttftSec: Number(ttftSec.toFixed(2)),
+            prefillSec: Number(prefillSec.toFixed(2)),
+            decodeSec: Number(decodeSec.toFixed(2)),
+            elapsedSec: Number(totalElapsedSec.toFixed(2)),
+            promptTokens: totalPromptTokens,
+            cachedTokens: cachedTokens,
+            evaluatedTokens: evaluatedTokens,
+            completionTokens: actualCompletionTokens,
+            thinking: isThinking ? `On (${turnReasoningEffort}, budget ${budgetVal})` : 'Off',
+            temperature: turnTemperature,
+            repPenalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
+            maxTokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
+            cpuExperts: !isCloud ? ((typeof cpuExpertsEnabled !== 'undefined' && cpuExpertsEnabled && cpuExpertsEnabled.checked) ? 'On' : 'Off') : undefined,
+            speculative: !isCloud ? (
+                speculativeSettings.enableMtp
+                    ? (speculativeSettings.enableTreeMtp ? `Tree MTP (${speculativeSettings.treeNodes} nodes)` : `MTP (k=${speculativeSettings.mtpK})`)
+                    : (speculativeSettings.enablePld ? 'PLD' : 'Off')
+            ) : undefined,
+            antiLoop: (typeof antiLoopEnabled !== 'undefined' && antiLoopEnabled && antiLoopEnabled.checked) ? 'On' : 'Off',
+            toolCalls: turnToolCallsCount
+        };
+
+        if (turnTimelineObj) {
+            turnTimelineObj.updateHeader({
+                state: 'completed',
+                round: totalDisplayStep,
+                filesCount: distinctSourceFilesRead.size,
+                toolCalls: turnToolCallsCount,
+                elapsedSec: totalElapsedSec
+            });
+            // Auto-collapse outer timeline bar once final response is rendered so report is front & center (expandable anytime!)
+            if (lastRoundContent && lastRoundContent.trim().length > 200) {
+                turnTimelineObj.details.open = false;
             }
         }
+        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+            currentTurnUIRecord.assistant.finalContent = lastRoundContent || '';
+            currentTurnUIRecord.assistant.elapsedSec = totalElapsedSec;
+            currentTurnUIRecord.assistant.inferenceMeta = turnInferenceMeta;
+        }
+        activeTurnCompactionState.active = false;
+        saveSessionCheckpoint(buildCurrentCheckpointMeta('completed', false));
 
         // Render sleek ZDB confirmation badge if this turn was completed via Zero Decode Bypass
         if (turnZdbMetadata && turnZdbMetadata.enabled) {
@@ -5768,25 +9933,9 @@ async function sendMessage(options = {}) {
             }
         }
 
-        // Render per-message Backend Provenance Badge (Cloud API vs Local GPU)
-        if (!assistantMsgDiv.querySelector('.backend-provenance-badge')) {
-            const provBadge = document.createElement('div');
-            provBadge.className = 'backend-provenance-badge';
-            const isCloud = (currentLlmProvider && currentLlmProvider !== 'local');
-            const badgeColor = isCloud ? '#38bdf8' : '#4ade80';
-            const badgeBg = isCloud ? 'rgba(56, 189, 248, 0.10)' : 'rgba(34, 197, 94, 0.08)';
-            const badgeBorder = isCloud ? 'rgba(56, 189, 248, 0.32)' : 'rgba(34, 197, 94, 0.25)';
-            const iconName = isCloud ? 'cloud_done' : 'memory';
-            const modeLabel = isCloud ? 'CLOUD API' : 'LOCAL GPU';
-            const tpsStr = decodeTps > 0 ? `${decodeTps.toFixed(1)} tok/s` : '';
-            provBadge.style.cssText = `display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; margin-top: 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor};`;
-            provBadge.innerHTML = `<span class="material-symbols-outlined" style="font-size: 14px;">${iconName}</span><span>${modeLabel}</span><span style="opacity:0.6;">•</span><span style="color: var(--text-primary); font-weight: 500;">${escapeHtml(currentModelName)}</span>${tpsStr ? `<span style="opacity:0.6;">•</span><span style="color: var(--text-secondary); font-weight: 400;">${tpsStr}</span>` : ''}`;
-            mainContent.appendChild(provBadge);
-        }
-
-        // Attach interactive message actions (Read aloud & Copy)
+        // Attach interactive message actions (Read aloud, Copy & subtle expandable tok/s inference details)
         if (typeof attachAssistantMessageActions === 'function') {
-            attachAssistantMessageActions(assistantMsgDiv, lastRoundContent);
+            attachAssistantMessageActions(assistantMsgDiv, lastRoundContent, turnInferenceMeta);
         }
 
         // If Voice Mode / Auto-read is enabled, flush remaining streaming speech or speak full response
@@ -5799,31 +9948,57 @@ async function sendMessage(options = {}) {
         }
 
     } catch (err) {
-        if (err.name === 'AbortError') {
-            console.log('Request aborted by user.');
-            if (reasoningBlock && !isReasoningDone) {
-                isReasoningDone = true;
-                reasoningBlock.open = false;
-                const summaryEl = reasoningBlock.querySelector('summary');
-                if (summaryEl) summaryEl.innerHTML = 'Thought process (stopped)';
+        turnWasInterrupted = true;
+        activeTurnCompactionState.active = false;
+        window.__currentAuditSliceId = '';
+        window.__auditHarvestOnlyMode = false;
+        const interruptedElapsedSec = (performance.now() - startTime) / 1000.0;
+        if (currentRoundCard) {
+            currentRoundCard.complete('interrupted', `Interrupted at Step ${totalDisplayStep}`, 0);
+        }
+        if (turnTimelineObj) {
+            turnTimelineObj.updateHeader({
+                state: 'interrupted',
+                round: Math.max(1, totalDisplayStep),
+                filesCount: distinctSourceFilesRead.size,
+                toolCalls: turnToolCallsCount,
+                elapsedSec: interruptedElapsedSec
+            });
+        }
+        const interruptedMeta = buildCurrentCheckpointMeta('interrupted', true);
+        // Set resume round to last fully completed round (before the interrupted in-flight request)
+        interruptedMeta.round = Math.max(0, round - 1);
+        await saveSessionCheckpoint(interruptedMeta);
+        const resumeSnapshot = Object.assign({
+            id: currentSessionId,
+            title: currentSessionTitle,
+            created_at: currentSessionCreatedAt,
+            chat_history: chatHistory,
+            turns_ui: currentSessionTurnsUI,
+            fact_ledger: activeTurnCompactionState.factLedger || [],
+            compaction_state: {
+                turnStartIdx: activeTurnCompactionState.turnStartIdx || 0,
+                compactedUpToIdx: activeTurnCompactionState.compactedUpToIdx || 0,
+                compactedUpToRound: activeTurnCompactionState.compactedUpToRound || 0,
+                frozenLedgerText: activeTurnCompactionState.frozenLedgerText || ''
             }
+        }, interruptedMeta);
+        appendResumeBannerDOM(assistantMsgDiv.querySelector('.msg-content'), resumeSnapshot);
+
+        if (err.name === 'AbortError') {
+            console.log('Request aborted by user — checkpoint saved on disk.');
             return;
         }
         console.error(err);
         mainContent.innerHTML += `<br><br><b>Error:</b> ${escapeHtml(err.message || "Failed to connect to engine. Make sure it's running.")}`;
     } finally {
+        activeTurnCompactionState.active = false;
         currentAbortController = null;
         setGeneratingState(false);
         const liveEl = assistantMsgDiv.querySelector('#live-status-indicator');
         if (liveEl && liveEl.parentElement) liveEl.remove();
         const procEl = assistantMsgDiv.querySelector('#tool-proc-indicator');
         if (procEl && procEl.parentElement) procEl.remove();
-        if (reasoningBlock) {
-            const summary = reasoningBlock.querySelector('summary');
-            if (summary && summary.querySelector('.thinking-spinner')) {
-                summary.innerHTML = 'Thought process';
-            }
-        }
         updateChatbarPreviewButtonVisibility();
         fetchExpertProfile();
         if (typeof fetchKvCacheStatus === 'function') fetchKvCacheStatus();
@@ -5848,6 +10023,7 @@ function createMessageContainer(role) {
 }
 
 function appendMessage(role, text, attachedImg = null, isVoice = false) {
+    if (welcomeScreen) welcomeScreen.style.display = 'none';
     const div = createMessageContainer(role);
     if (role === 'user') {
         const contentEl = div.querySelector('.msg-content');
@@ -5862,18 +10038,43 @@ function appendMessage(role, text, attachedImg = null, isVoice = false) {
             const thumbCard = document.createElement('div');
             thumbCard.className = 'attachment-thumb-card user-msg-attachment';
             thumbCard.style.marginBottom = '8px';
+            thumbCard.title = 'Click to view full size';
+            thumbCard.dataset.filename = attachedImg.filename || 'image.png';
+            thumbCard.dataset.filesize = attachedImg.filesize || '';
             thumbCard.innerHTML = `
-                <img src="${attachedImg.dataUrl}" alt="Attached thumbnail" style="width: 56px; height: 56px; object-fit: cover; border-radius: 8px;">
+                <img src="${attachedImg.dataUrl}" alt="Attached thumbnail" style="width: 52px; height: 52px; object-fit: cover; border-radius: 4px;">
                 <div class="attachment-meta">
-                    <span style="font-size: 12px; font-weight: 500; color: #fff;">${escapeHtml(attachedImg.filename || 'image.png')}</span>
+                    <span style="font-size: 12px; font-weight: 500; color: var(--text-primary);">${escapeHtml(attachedImg.filename || 'image.png')}</span>
                     <span style="font-size: 11px; color: var(--text-muted);">${escapeHtml(attachedImg.filesize || '')}</span>
                 </div>
             `;
             contentEl.appendChild(thumbCard);
         }
-        const textSpan = document.createElement('div');
-        textSpan.textContent = text;
-        contentEl.appendChild(textSpan);
+        const rawUserStr = String(text || '');
+        if (rawUserStr.length > 0) {
+            const textSpan = document.createElement('div');
+            textSpan.className = 'user-msg-text';
+            // Safely escape HTML first, then style single-line inline `code` tokens cleanly
+            const formattedUserHtml = escapeHtml(rawUserStr).replace(/`([^`\n]{1,120})`/g, '<code class="user-inline-code">$1</code>');
+            textSpan.innerHTML = formattedUserHtml;
+            const isLongPrompt = rawUserStr.length > 380 || rawUserStr.split('\n').length > 6;
+            if (isLongPrompt) {
+                textSpan.classList.add('is-clamped');
+            }
+            contentEl.appendChild(textSpan);
+            if (isLongPrompt) {
+                const expBtn = document.createElement('button');
+                expBtn.type = 'button';
+                expBtn.className = 'user-msg-expand-btn';
+                expBtn.textContent = 'Show full prompt ▾';
+                expBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    const clamped = textSpan.classList.toggle('is-clamped');
+                    expBtn.textContent = clamped ? 'Show full prompt ▾' : 'Show less ▴';
+                });
+                contentEl.appendChild(expBtn);
+            }
+        }
     } else {
         const contentEl = div.querySelector('.msg-content');
         renderMarkdownContent(text, contentEl);
@@ -5895,10 +10096,52 @@ function appendMessage(role, text, attachedImg = null, isVoice = false) {
 let currentExpertProfileData = null;
 let currentExpertFilter = 'all';
 
+function isActiveModelMoE() {
+    const prov = (typeof llmProviderSettings !== 'undefined' && (llmProviderSettings.llm_provider || llmProviderSettings.active_provider))
+        || (typeof currentLlmProvider !== 'undefined' && currentLlmProvider)
+        || 'local';
+    if (prov !== 'local') return false;
+
+    if (typeof localGpuModelData !== 'undefined' && localGpuModelData) {
+        if (typeof localGpuModelData.is_moe === 'boolean') {
+            return localGpuModelData.is_moe;
+        }
+        if (typeof localGpuModelData.n_routed_experts === 'number') {
+            return localGpuModelData.n_routed_experts > 1;
+        }
+    }
+    if (currentExpertProfileData && typeof currentExpertProfileData.is_moe === 'boolean') {
+        return currentExpertProfileData.is_moe;
+    }
+
+    const probe = [
+        (typeof localGpuModelData !== 'undefined' && localGpuModelData && localGpuModelData.architecture) || '',
+        (typeof localGpuModelData !== 'undefined' && localGpuModelData && localGpuModelData.id) || '',
+        (typeof localGpuModelData !== 'undefined' && localGpuModelData && (localGpuModelData.display_name || localGpuModelData.name)) || '',
+        (document.getElementById('model-name') ? document.getElementById('model-name').textContent : '')
+    ].join(' ');
+    return /\bmoe\b|\bexperts?\b|flash[-_\s]?next|deepseek[-\s]?v[34]|nemotron|mixtral|\ba\d+b\b/i.test(probe);
+}
+
+function syncExpertSpecializationVisibility() {
+    const el = document.getElementById('expert-profile-details');
+    if (!el) return;
+    if (isActiveModelMoE()) {
+        el.style.display = '';
+    } else {
+        el.style.display = 'none';
+        el.open = false;
+    }
+}
+
 async function fetchExpertProfile(event) {
     if (event) {
         event.stopPropagation();
         event.preventDefault();
+    }
+    if (typeof localGpuModelData !== 'undefined' && localGpuModelData && localGpuModelData.is_moe === false) {
+        syncExpertSpecializationVisibility();
+        return;
     }
     const apiUrl = `${getApiBase()}/v1/experts/profile`;
     try {
@@ -5906,9 +10149,13 @@ async function fetchExpertProfile(event) {
         if (!res.ok) throw new Error(`HTTP error ${res.status}`);
         const data = await res.json();
         currentExpertProfileData = data;
-        renderExpertProfileUI(data, currentExpertFilter);
+        syncExpertSpecializationVisibility();
+        if (isActiveModelMoE()) {
+            renderExpertProfileUI(data, currentExpertFilter);
+        }
     } catch (err) {
         console.warn('Could not fetch expert profile:', err);
+        syncExpertSpecializationVisibility();
     }
 }
 
@@ -6404,6 +10651,1136 @@ if (menuBtn && sidebar) {
     });
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+//  Minnie Live Header Avatar Engine (M·O·E Neon Eyes + Expressions + Blink)
+//  Defaults: M slant -11, Eye size 77px, Pupil 75%, UI fore color, Soft tip,
+//            Straight M, Silicon Neon (black pupils), Glow On, human blinking
+// ════════════════════════════════════════════════════════════════════════════
+const MinnieAvatar = (function () {
+    const svgEl = document.getElementById('minnie-header-svg');
+    const brandWrap = document.getElementById('minnie-sidebar-brand');
+
+    const yBase = 768;
+    const config = {
+        slantPx: -11,
+        eyeRx: 77,
+        pupilPct: 75,
+        softTip: true,
+        straightMode: true,
+        neonMode: true,
+        glowOn: true,
+        fgColor: '#e3e3e3',
+        bgColor: '#1e1f20',
+        chatBgColor: '#131314'
+    };
+
+    let exprResetTimer = null;
+    let targetNormX = 0.0, targetNormY = 0.08;
+    let humanBlinkTimer = null;
+    let inlineSeq = 0;
+
+    const headerInst = {
+        uid: 'mh',
+        svg: svgEl,
+        isInline: false,
+        expr: 'normal',
+        exprStart: performance.now(),
+        activeUntil: Infinity,
+        curNormX: 0.0,
+        curNormY: 0.08,
+        blinkScale: 1.0,
+        blinking: false,
+        hovered: false,
+        settled: false,
+        lastSeenConnected: performance.now(),
+        refs: {}
+    };
+    const inlineInstances = new Set();
+
+    function syncThemeColors() {
+        try {
+            const cs = getComputedStyle(document.documentElement);
+            const fg = cs.getPropertyValue('--text-primary').trim();
+            const chatBg = cs.getPropertyValue('--bg-main').trim();
+            if (fg) config.fgColor = fg;
+            if (chatBg) {
+                config.bgColor = chatBg;
+                config.chatBgColor = chatBg;
+            }
+        } catch (_) {}
+    }
+
+    function hexToRgbNorm(hex) {
+        const h = (hex || '#e3e3e3').replace('#', '').trim();
+        if (h.length === 3) {
+            return [
+                (parseInt(h[0] + h[0], 16) || 227) / 255,
+                (parseInt(h[1] + h[1], 16) || 227) / 255,
+                (parseInt(h[2] + h[2], 16) || 227) / 255
+            ];
+        }
+        return [
+            (parseInt(h.slice(0, 2), 16) || 227) / 255,
+            (parseInt(h.slice(2, 4), 16) || 227) / 255,
+            (parseInt(h.slice(4, 6), 16) || 227) / 255
+        ];
+    }
+
+    function hexToRgba(hex, alpha) {
+        const [r, g, b] = hexToRgbNorm(hex);
+        return `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${alpha})`;
+    }
+
+    function smoothstep(a, b, x) {
+        const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+        return t * t * (3 - 2 * t);
+    }
+
+    function normalizeExpressionName(raw) {
+        const s = String(raw || 'normal').trim().toLowerCase().replace(/[\s_-]+/g, '');
+        const map = {
+            normal: 'normal', idle: 'normal', neutral: 'normal', reset: 'normal', default: 'normal',
+            wink: 'wink', winking: 'wink', nod: 'wink', nodwink: 'wink',
+            nono: 'nono', nonono: 'nono', no: 'nono', wag: 'nono', fingerwag: 'nono', refuse: 'nono', stop: 'nono',
+            italian: 'italian', mache: 'italian', machevuoi: 'italian', mamamia: 'italian', mammamia: 'italian', pinch: 'italian', pinchedfingers: 'italian', manoaborsa: 'italian', wtf: 'italian',
+            laugh: 'laugh', laughing: 'laugh', happy: 'laugh', joy: 'laugh', haha: 'laugh', lol: 'laugh', giggle: 'laugh', smile: 'laugh',
+            cry: 'cry', crying: 'cry', sad: 'cry', tears: 'cry', sob: 'cry',
+            shock: 'shock', shocked: 'shock', surprise: 'shock', surprised: 'shock', omg: 'shock', wow: 'shock', gasp: 'shock',
+            love: 'love', heart: 'love', hearts: 'love', hearteyes: 'love', adore: 'love', affection: 'love',
+            think: 'think', thinking: 'think', ponder: 'think', hmm: 'think', curious: 'think',
+            fierce: 'fierce', angry: 'fierce', mad: 'fierce', determined: 'fierce', focus: 'fierce', stern: 'fierce',
+            sleep: 'sleep', sleepy: 'sleep', tired: 'sleep', zzz: 'sleep',
+            blink: 'blink'
+        };
+        return map[s] || 'wink';
+    }
+
+    function buildEmojiTintFilterDef(uid, haloCol) {
+        const [r, g, b] = hexToRgbNorm(config.fgColor);
+        const m = 2.35, c = -0.82;
+        const r1 = (r * 0.2126 * m).toFixed(3), r2 = (r * 0.7152 * m).toFixed(3), r3 = (r * 0.0722 * m).toFixed(3), r5 = (r * c + 0.035).toFixed(3);
+        const g1 = (g * 0.2126 * m).toFixed(3), g2 = (g * 0.7152 * m).toFixed(3), g3 = (g * 0.0722 * m).toFixed(3), g5 = (g * c + 0.047).toFixed(3);
+        const b1 = (b * 0.2126 * m).toFixed(3), b2 = (b * 0.7152 * m).toFixed(3), b3 = (b * 0.0722 * m).toFixed(3), b5 = (b * c + 0.055).toFixed(3);
+        return `
+          <filter id="${uid}-ita-tint" x="-35%" y="-35%" width="170%" height="170%" color-interpolation-filters="sRGB">
+            <feColorMatrix in="SourceGraphic" type="matrix"
+              values="${r1} ${r2} ${r3} 0 ${r5}
+                      ${g1} ${g2} ${g3} 0 ${g5}
+                      ${b1} ${b2} ${b3} 0 ${b5}
+                      0 0 0 1 0" result="tinted"/>
+            <feMorphology in="SourceAlpha" operator="dilate" radius="6" result="haloAlpha"/>
+            <feFlood flood-color="${haloCol}" result="haloCol"/>
+            <feComposite in="haloCol" in2="haloAlpha" operator="in" result="halo"/>
+            <feMerge>
+              <feMergeNode in="halo"/>
+              <feMergeNode in="tinted"/>
+            </feMerge>
+          </filter>
+        `;
+    }
+
+    function buildStraightFoxM(uid, expr, strokeCol) {
+        const mW = 30;
+        const xMidLeg = 222;
+        const xFootL = xMidLeg - config.slantPx * 0.42;
+        const xPeakL = xMidLeg + config.slantPx * 0.58;
+        const yPeak = (config.softTip ? 282 : 292) + (expr === 'cry' ? 10 : 0);
+        const yVal = 488 + (expr === 'fierce' ? 24 : 0);
+        const xPeakR = 1024 - xPeakL, xFootR = 1024 - xFootL;
+        const xExtL = xPeakL + (xFootL - xPeakL) * 1.15;
+        const yExt = yPeak + (yBase - yPeak) * 1.15;
+        const xExtR = 1024 - xExtL;
+
+        const fullD = `M ${xExtL.toFixed(1)} ${yExt.toFixed(1)} L ${xPeakL.toFixed(1)} ${yPeak} L 512 ${yVal} L ${xPeakR.toFixed(1)} ${yPeak} L ${xExtR.toFixed(1)} ${yExt.toFixed(1)}`;
+        if (!config.softTip) {
+            return `<path d="${fullD}" fill="none" stroke="${strokeCol}" stroke-width="${mW}" stroke-linejoin="miter" stroke-miterlimit="8" clip-path="url(#${uid}-mcut)"/>`;
+        }
+        const vD = `M ${xPeakL.toFixed(1)} ${yPeak} L 512 ${yVal} L ${xPeakR.toFixed(1)} ${yPeak}`;
+        return `
+          <g clip-path="url(#${uid}-mcut)">
+            <path d="${fullD}" fill="none" stroke="${strokeCol}" stroke-width="${mW}" stroke-linejoin="round"/>
+            <g clip-path="url(#${uid}-vclip)">
+              <path d="${vD}" fill="none" stroke="${strokeCol}" stroke-width="${mW}" stroke-linejoin="miter" stroke-miterlimit="8"/>
+            </g>
+          </g>
+        `;
+    }
+
+    function buildSideLashes(cx, cyLash, dir, kx, ky, col) {
+        function p(ox, oy) { return `${(cx - dir * ox * kx).toFixed(1)} ${(cyLash - oy * ky).toFixed(1)}`; }
+        return `
+          <path d="M ${p(74,134)} C ${p(96,148)}, ${p(110,166)}, ${p(114,184)} C ${p(101,170)}, ${p(85,157)}, ${p(58,148)} Z" fill="${col}"/>
+          <path d="M ${p(92,96)} C ${p(111,104)}, ${p(124,118)}, ${p(128,134)} C ${p(114,123)}, ${p(100,114)}, ${p(80,112)} Z" fill="${col}"/>
+        `;
+    }
+
+    function buildHappyClosedEye(cx, cy, rx, ry, dir, col) {
+        const w = rx * 0.88;
+        const y0 = cy + ry * 0.14;
+        const hOut = ry * 0.88;
+        const hIn = ry * 0.44;
+        const lx = cx - dir * w * 0.82;
+        const ly = y0 - hOut * 0.16;
+        const lashD1 = `M ${lx.toFixed(1)} ${ly.toFixed(1)} Q ${(lx - dir * 24).toFixed(1)} ${(ly - 18).toFixed(1)} ${(lx - dir * 34).toFixed(1)} ${(ly - 38).toFixed(1)} Q ${(lx - dir * 18).toFixed(1)} ${(ly - 10).toFixed(1)} ${(lx + dir * 10).toFixed(1)} ${(ly - 12).toFixed(1)} Z`;
+        const lashD2 = `M ${(lx - dir * 6).toFixed(1)} ${(ly + 14).toFixed(1)} Q ${(lx - dir * 28).toFixed(1)} ${(ly + 8).toFixed(1)} ${(lx - dir * 40).toFixed(1)} ${(ly - 8).toFixed(1)} Q ${(lx - dir * 22).toFixed(1)} ${(ly + 14).toFixed(1)} ${(lx + dir * 4).toFixed(1)} ${(ly + 4).toFixed(1)} Z`;
+        return `
+          <path d="M ${(cx - w).toFixed(1)} ${y0.toFixed(1)} Q ${cx.toFixed(1)} ${(y0 - hOut).toFixed(1)} ${(cx + w).toFixed(1)} ${y0.toFixed(1)} Q ${cx.toFixed(1)} ${(y0 - hIn).toFixed(1)} ${(cx - w).toFixed(1)} ${y0.toFixed(1)} Z"
+                fill="${col}" stroke="${col}" stroke-width="14" stroke-linejoin="round"/>
+          <path d="${lashD1}" fill="${col}"/>
+          <path d="${lashD2}" fill="${col}"/>
+        `;
+    }
+
+    function buildWaggingFingerGlove(col, innerCol, haloCol) {
+        const handD = `
+          M -34 -8
+          C -44 -48, -36 -82, -32 -168
+          C -31 -192, -1 -192, 0 -168
+          L 0 -98
+          C 4 -116, 26 -116, 26 -94
+          C 32 -108, 52 -106, 50 -84
+          C 66 -92, 70 -50, 38 -8
+          Z
+        `;
+        const cuffD = `M -46 8 C -52 34, 52 34, 46 8 C 42 -8, -42 -8, -46 8 Z`;
+        const thumbD = `M -36 -52 C -26 -86, 16 -88, 24 -66 C 28 -50, -6 -40, -32 -44 Z`;
+        return `
+          <g data-mr="noHand">
+            <path d="${handD}" fill="none" stroke="${haloCol}" stroke-width="20" stroke-linejoin="round"/>
+            <path d="${cuffD}" fill="none" stroke="${haloCol}" stroke-width="20" stroke-linejoin="round"/>
+            <path d="${handD}" fill="${col}"/>
+            <path d="M 0 -98 L 0 -64 M 26 -94 L 24 -62 M 48 -84 L 44 -58" fill="none" stroke="${innerCol}" stroke-width="8" stroke-linecap="round"/>
+            <path d="${thumbD}" fill="${col}" stroke="${innerCol}" stroke-width="8.5" stroke-linejoin="round"/>
+            <path d="${cuffD}" fill="${col}" stroke="${innerCol}" stroke-width="9" stroke-linejoin="round"/>
+            <path data-mr="wagArcL" d="M -52 -182 Q -68 -160 -54 -136" fill="none" stroke="${col}" stroke-width="8" stroke-linecap="round" opacity="0.8"/>
+            <path data-mr="wagArcR" d="M 20 -182 Q 36 -160 22 -136" fill="none" stroke="${col}" stroke-width="8" stroke-linecap="round" opacity="0.8"/>
+          </g>
+        `;
+    }
+
+    function buildItalianEmojiHand(uid, col) {
+        return `
+          <g data-mr="itaHand">
+            <g filter="url(#${uid}-ita-tint)">
+              <text x="8" y="-92" font-size="210" text-anchor="middle" dominant-baseline="central"
+                    font-family="'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif">🤌</text>
+            </g>
+            <g data-mr="itaAccents" opacity="0">
+              <path d="M -26 -212 Q 12 -232 52 -210" fill="none" stroke="${col}" stroke-width="8" stroke-linecap="round"/>
+              <path d="M -10 -232 Q 14 -246 42 -230" fill="none" stroke="${col}" stroke-width="6.5" stroke-linecap="round"/>
+            </g>
+          </g>
+        `;
+    }
+
+    function buildSparkPath(s) {
+        const q = (s * 0.24).toFixed(1);
+        return `M 0 ${-s} Q ${q} ${-q} ${s} 0 Q ${q} ${q} 0 ${s} Q ${-q} ${q} ${-s} 0 Q ${-q} ${-q} 0 ${-s} Z`;
+    }
+
+    function buildPupilRightPath(rxP, ryP) {
+        const cosT = 0.9510565, sinT = 0.3090170;
+        const x1 = (-rxP * cosT).toFixed(2);
+        const y1 = (-ryP * sinT).toFixed(2);
+        const y2 = (ryP * sinT).toFixed(2);
+        const xTip = (rxP * 0.26).toFixed(2);
+        return `M ${x1} ${y1} A ${rxP} ${ryP} 0 1 1 ${x1} ${y2} L ${xTip} 0 Z`;
+    }
+
+    function buildHeartPath(s) {
+        return `M 0 ${(0.96*s).toFixed(1)}
+                C ${(-0.16*s).toFixed(1)} ${(0.78*s).toFixed(1)}, ${(-1.14*s).toFixed(1)} ${(0.18*s).toFixed(1)}, ${(-1.14*s).toFixed(1)} ${(-0.42*s).toFixed(1)}
+                C ${(-1.14*s).toFixed(1)} ${(-0.96*s).toFixed(1)}, ${(-0.62*s).toFixed(1)} ${(-1.16*s).toFixed(1)}, 0 ${(-0.54*s).toFixed(1)}
+                C ${(0.62*s).toFixed(1)} ${(-1.16*s).toFixed(1)}, ${(1.14*s).toFixed(1)} ${(-0.96*s).toFixed(1)}, ${(1.14*s).toFixed(1)} ${(-0.42*s).toFixed(1)}
+                C ${(1.14*s).toFixed(1)} ${(0.18*s).toFixed(1)}, ${(0.16*s).toFixed(1)} ${(0.78*s).toFixed(1)}, 0 ${(0.96*s).toFixed(1)} Z`;
+    }
+
+    function buildTeardropPath(s) {
+        return `M 0 ${(-1.2*s).toFixed(1)} C ${(0.55*s).toFixed(1)} ${(-0.2*s).toFixed(1)}, ${(0.85*s).toFixed(1)} ${(0.35*s).toFixed(1)}, ${(0.85*s).toFixed(1)} ${(0.75*s).toFixed(1)} A ${(0.85*s).toFixed(1)} ${(0.85*s).toFixed(1)} 0 1 1 ${(-0.85*s).toFixed(1)} ${(0.75*s).toFixed(1)} C ${(-0.85*s).toFixed(1)} ${(0.35*s).toFixed(1)}, ${(-0.55*s).toFixed(1)} ${(-0.2*s).toFixed(1)}, 0 ${(-1.2*s).toFixed(1)} Z`;
+    }
+
+    function buildEyelidDefsAndBars(uid, expr, cxL, cxR, cy, rx, ry, lidCol) {
+        let polyL = `0,0 1024,0 1024,1024 0,1024`;
+        let polyR = `0,0 1024,0 1024,1024 0,1024`;
+        let bars = '';
+
+        if (expr === 'fierce') {
+            const xL1 = cxL - rx * 1.35, yL1 = cy - ry * 0.85;
+            const xL2 = cxL + rx * 1.25, yL2 = cy - ry * 0.12;
+            const xR1 = cxR - rx * 1.25, yR1 = cy - ry * 0.12;
+            const xR2 = cxR + rx * 1.35, yR2 = cy - ry * 0.85;
+            polyL = `${xL1},${yL1} ${xL2},${yL2} ${xL2},1024 ${xL1},1024`;
+            polyR = `${xR1},${yR1} ${xR2},${yR2} ${xR2},1024 ${xR1},1024`;
+            bars = `
+              <line x1="${(cxL - rx*1.05).toFixed(1)}" y1="${(cy - ry*0.70).toFixed(1)}" x2="${(cxL + rx*1.05).toFixed(1)}" y2="${(cy - ry*0.18).toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+              <line x1="${(cxR - rx*1.05).toFixed(1)}" y1="${(cy - ry*0.18).toFixed(1)}" x2="${(cxR + rx*1.05).toFixed(1)}" y2="${(cy - ry*0.70).toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+            `;
+        } else if (expr === 'cry') {
+            const xL1 = cxL - rx * 1.35, yL1 = cy - ry * 0.18;
+            const xL2 = cxL + rx * 1.25, yL2 = cy - ry * 0.86;
+            const xR1 = cxR - rx * 1.25, yR1 = cy - ry * 0.86;
+            const xR2 = cxR + rx * 1.35, yR2 = cy - ry * 0.18;
+            polyL = `${xL1},${yL1} ${xL2},${yL2} ${xL2},1024 ${xL1},1024`;
+            polyR = `${xR1},${yR1} ${xR2},${yR2} ${xR2},1024 ${xR1},1024`;
+            bars = `
+              <line x1="${(cxL - rx*1.06).toFixed(1)}" y1="${(cy - ry*0.26).toFixed(1)}" x2="${(cxL + rx*0.92).toFixed(1)}" y2="${(cy - ry*0.76).toFixed(1)}" stroke="${lidCol}" stroke-width="20" stroke-linecap="round"/>
+              <line x1="${(cxR - rx*0.92).toFixed(1)}" y1="${(cy - ry*0.76).toFixed(1)}" x2="${(cxR + rx*1.06).toFixed(1)}" y2="${(cy - ry*0.26).toFixed(1)}" stroke="${lidCol}" stroke-width="20" stroke-linecap="round"/>
+            `;
+        } else if (expr === 'sleep') {
+            const yLid = cy + ry * 0.04;
+            polyL = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
+            polyR = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
+            bars = `
+              <line x1="${(cxL - rx*1.08).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxL + rx*1.08).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+              <line x1="${(cxR - rx*1.08).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxR + rx*1.08).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+            `;
+        } else if (expr === 'nono') {
+            const yLid = cy - ry * 0.34;
+            polyL = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
+            polyR = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
+            bars = `
+              <line x1="${(cxL - rx*1.04).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxL + rx*1.04).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>
+              <line x1="${(cxR - rx*1.04).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxR + rx*1.04).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>
+            `;
+        } else if (expr === 'think' || expr === 'italian') {
+            const yLidL = cy - ry * (expr === 'italian' ? 0.34 : 0.42);
+            polyL = `0,${yLidL} 1024,${yLidL} 1024,1024 0,1024`;
+            bars = `<line x1="${(cxL - rx*1.04).toFixed(1)}" y1="${yLidL.toFixed(1)}" x2="${(cxL + rx*1.04).toFixed(1)}" y2="${(yLidL + 14).toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>`;
+        }
+
+        return {
+            defs: `<clipPath id="${uid}-lidL"><polygon points="${polyL}"/></clipPath><clipPath id="${uid}-lidR"><polygon points="${polyR}"/></clipPath>`,
+            bars
+        };
+    }
+
+    function getActiveGeometry(expr) {
+        const exprEyeBoost = expr === 'shock' ? 1.05 : 1.0;
+        const exprPupilMul = expr === 'shock' ? 0.44 : 1.0;
+        const scaleP = (config.pupilPct / 100) * exprPupilMul;
+
+        const rx = Math.round(config.eyeRx * exprEyeBoost);
+        const ry = Math.round(rx * 1.617);
+        const strokeW = 20;
+        const cy = yBase - ry - strokeW / 2;
+        const halfSep = config.eyeRx + 48;
+        const cxL = 512 - halfSep, cxR = 512 + halfSep;
+
+        const rxNeon = rx + 4, ryNeon = ry + 6, cyNeon = yBase - ryNeon;
+        const pRx = Math.max(12, Math.round(rx * 0.595 * scaleP));
+        const pRy = Math.max(20, Math.round(ry * 0.685 * scaleP));
+
+        return { rx, ry, strokeW, cy, cxL, cxR, rxNeon, ryNeon, cyNeon, pRx, pRy, kx: rx / 112, ky: ry / 190 };
+    }
+
+    function buildPupilInnerMarkup(expr, isLeft, pRx, pRy, pupilFill) {
+        if (expr === 'love') {
+            const hs = Math.max(pRx, config.eyeRx * 0.54);
+            return `<g data-mr="${isLeft ? 'hl' : 'hr'}"><path d="${buildHeartPath(hs)}" fill="${pupilFill}"/></g>`;
+        }
+        if (isLeft) {
+            return `<ellipse cx="0" cy="0" rx="${pRx}" ry="${pRy}" fill="${pupilFill}"/>`;
+        }
+        return `<path d="${buildPupilRightPath(pRx, pRy)}" fill="${pupilFill}"/>`;
+    }
+
+    function buildExpressionExtras(expr, cxL, cxR, cy, rx, ry, col) {
+        if (expr === 'wink') {
+            return `<g data-mr="wspark" transform="translate(${(cxR + rx * 1.16).toFixed(1)}, ${(cy - ry * 0.28).toFixed(1)}) scale(0)" opacity="0"><path d="${buildSparkPath(24)}" fill="${col}"/></g>`;
+        }
+        if (expr === 'cry') {
+            const dTear = buildTeardropPath(18);
+            return `
+              <g data-mr="tearL" transform="translate(${(cxL - rx*0.62).toFixed(1)}, ${(cy + ry*0.55).toFixed(1)})"><path d="${dTear}" fill="#38bdf8"/></g>
+              <g data-mr="tearR" transform="translate(${(cxR + rx*0.62).toFixed(1)}, ${(cy + ry*0.55).toFixed(1)})"><path d="${dTear}" fill="#38bdf8"/></g>
+            `;
+        }
+        if (expr === 'love') {
+            return `
+              <g data-mr="floatH1" transform="translate(230, 250)"><path d="${buildHeartPath(18)}" fill="#f472b6"/></g>
+              <g data-mr="floatH2" transform="translate(796, 240)"><path d="${buildHeartPath(15)}" fill="#f472b6"/></g>
+            `;
+        }
+        if (expr === 'sleep') {
+            return `
+              <g data-mr="zzz1" fill="${col}" font-weight="800" font-size="42" font-family="sans-serif"><text x="770" y="275">z</text></g>
+              <g data-mr="zzz2" fill="${col}" font-weight="800" font-size="56" font-family="sans-serif"><text x="815" y="238">Z</text></g>
+            `;
+        }
+        return '';
+    }
+
+    function renderInstanceMarkup(inst) {
+        if (!inst || !inst.svg) return;
+        syncThemeColors();
+        const uid = inst.uid;
+        const expr = inst.expr;
+        const g = getActiveGeometry(expr);
+        const isLightTheme = document.documentElement.getAttribute('data-theme') === 'light';
+        const col = isLightTheme ? '#1f2328' : '#d8dce4';
+        const scleraFill = isLightTheme ? '#ffffff' : col;
+        const scleraStroke = isLightTheme ? ` stroke="${col}" stroke-width="18"` : '';
+        const pupilCol = isLightTheme ? '#1f2328' : '#111215';
+        const tearHighlightCol = isLightTheme ? '#ffffff' : col;
+        const haloCol = inst.isInline ? config.chatBgColor : config.bgColor;
+        const glowBlur = inst.isInline ? 4 : 5;
+        const glowFilter = (!isLightTheme && config.glowOn) ? `filter: drop-shadow(0 0 ${glowBlur}px ${hexToRgba(col, 0.16)});` : '';
+
+        const cY = g.cyNeon, rX = g.rxNeon, rY = g.ryNeon;
+        const clipRx = g.rxNeon - 7, clipRy = g.ryNeon - 9;
+
+        const isLaugh = expr === 'laugh';
+        const isWink = expr === 'wink';
+        const hideLashesL = expr === 'fierce' || expr === 'sleep' || expr === 'nono' || expr === 'italian';
+        const hideLashesR = expr === 'fierce' || expr === 'sleep' || expr === 'nono';
+
+        const mMarkup = buildStraightFoxM(uid, expr, col);
+        const { defs: lidDefs, bars: lidBars } = buildEyelidDefsAndBars(uid, expr, g.cxL, g.cxR, cY, rX, rY, col);
+        const emojiFilterDef = expr === 'italian' ? buildEmojiTintFilterDef(uid, haloCol) : '';
+        const extras = buildExpressionExtras(expr, g.cxL, g.cxR, cY, rX, rY, col);
+
+        let handLayer = '';
+        if (expr === 'nono') {
+            handLayer = `<g style="${glowFilter}">${buildWaggingFingerGlove(col, isLightTheme ? '#ffffff' : pupilCol, haloCol)}</g>`;
+        } else if (expr === 'italian') {
+            handLayer = `<g style="${glowFilter}">${buildItalianEmojiHand(uid, col)}</g>`;
+        }
+
+        let leftEyeGlow = '', leftPupilLayer = '';
+        if (isLaugh) {
+            leftEyeGlow = buildHappyClosedEye(g.cxL, cY, rX, rY, 1, col);
+        } else {
+            const lLashes = hideLashesL ? '' : buildSideLashes(g.cxL, g.cy, 1, g.kx, g.ky, col);
+            leftEyeGlow = `<g data-mr="lOpenG" style="transform-origin:${g.cxL}px ${cY}px" clip-path="url(#${uid}-lidL)">${lLashes}<ellipse cx="${g.cxL}" cy="${cY}" rx="${rX}" ry="${rY}" fill="${scleraFill}"${scleraStroke}/></g>`;
+            leftPupilLayer = `
+              <g data-mr="lOpenP" style="transform-origin:${g.cxL}px ${cY}px" clip-path="url(#${uid}-lidL)">
+                <g clip-path="url(#${uid}-el)">
+                  <g data-mr="pl" transform="translate(${g.cxL}, ${cY})">${buildPupilInnerMarkup(expr, true, g.pRx, g.pRy, pupilCol)}</g>
+                </g>
+                ${expr === 'cry' ? `<circle cx="${(g.cxL - g.pRx*0.42).toFixed(1)}" cy="${(cY + g.pRy*0.45).toFixed(1)}" r="10" fill="${tearHighlightCol}" opacity="0.9"/>` : ''}
+              </g>
+            `;
+        }
+
+        let rightEyeGlow = '', rightPupilLayer = '';
+        if (isLaugh) {
+            rightEyeGlow = buildHappyClosedEye(g.cxR, cY, rX, rY, -1, col);
+        } else {
+            const rLashes = hideLashesR ? '' : buildSideLashes(g.cxR, g.cy, -1, g.kx, g.ky, col);
+            const winkArch = isWink
+                ? `<g data-mr="rWinkArch" style="transform-origin:${g.cxR}px ${cY}px" opacity="0">${buildHappyClosedEye(g.cxR, cY, rX, rY, -1, col)}</g>`
+                : '';
+            rightEyeGlow = `
+              <g data-mr="rOpenG" style="transform-origin:${g.cxR}px ${cY}px" clip-path="url(#${uid}-lidR)">
+                ${rLashes}
+                <ellipse cx="${g.cxR}" cy="${cY}" rx="${rX}" ry="${rY}" fill="${scleraFill}"${scleraStroke}/>
+              </g>
+              ${winkArch}
+            `;
+            rightPupilLayer = `
+              <g data-mr="rOpenP" style="transform-origin:${g.cxR}px ${cY}px" clip-path="url(#${uid}-lidR)">
+                <g clip-path="url(#${uid}-er)">
+                  <g data-mr="pr" transform="translate(${g.cxR}, ${cY})">${buildPupilInnerMarkup(expr, false, g.pRx, g.pRy, pupilCol)}</g>
+                </g>
+                ${expr === 'cry' ? `<circle cx="${(g.cxR + g.pRx*0.42).toFixed(1)}" cy="${(cY + g.pRy*0.45).toFixed(1)}" r="10" fill="${tearHighlightCol}" opacity="0.9"/>` : ''}
+              </g>
+            `;
+        }
+
+        inst.svg.innerHTML = `
+          <defs>
+            <clipPath id="${uid}-mcut"><rect x="0" y="0" width="1024" height="${yBase}"/></clipPath>
+            <clipPath id="${uid}-vclip"><rect x="442" y="428" width="140" height="175"/></clipPath>
+            <clipPath id="${uid}-el"><ellipse cx="${g.cxL}" cy="${cY}" rx="${clipRx}" ry="${clipRy}"/></clipPath>
+            <clipPath id="${uid}-er"><ellipse cx="${g.cxR}" cy="${cY}" rx="${clipRx}" ry="${clipRy}"/></clipPath>
+            ${lidDefs}
+            ${emojiFilterDef}
+          </defs>
+          <g data-mr="whole" style="transform-origin: 512px 540px;">
+            <g data-mr="mgroup" style="${glowFilter} transform-origin: 512px 500px;">
+              ${mMarkup}
+            </g>
+            <g data-mr="blinkG" style="${glowFilter} transform-origin: 512px ${cY}px;">
+              ${leftEyeGlow}
+              ${rightEyeGlow}
+              ${lidBars}
+            </g>
+            <g data-mr="blinkP" style="transform-origin: 512px ${cY}px;">
+              ${leftPupilLayer}
+              ${rightPupilLayer}
+            </g>
+            <g style="${glowFilter}">
+              ${extras}
+            </g>
+          </g>
+          ${handLayer}
+        `;
+
+        const refs = {};
+        inst.svg.querySelectorAll('[data-mr]').forEach(el => {
+            refs[el.getAttribute('data-mr')] = el;
+        });
+        inst.refs = refs;
+        inst.settled = false;
+    }
+
+    function triggerBlink(allowDouble = false) {
+        if (headerInst.blinking || headerInst.expr === 'laugh' || headerInst.expr === 'sleep' || headerInst.expr === 'wink') return;
+        headerInst.blinking = true;
+        const start = performance.now(), dur = 185;
+        function step(now) {
+            const t = Math.min(1, (now - start) / dur);
+            headerInst.blinkScale = t < 0.45 ? 1 - (t / 0.45) * 0.92 : 0.08 + ((t - 0.45) / 0.55) * 0.92;
+            if (t < 1) {
+                requestAnimationFrame(step);
+            } else {
+                headerInst.blinkScale = 1.0;
+                headerInst.blinking = false;
+                if (allowDouble && Math.random() < 0.18) {
+                    setTimeout(() => triggerBlink(false), 140);
+                }
+            }
+        }
+        requestAnimationFrame(step);
+    }
+
+    function scheduleNextHumanBlink() {
+        if (humanBlinkTimer) clearTimeout(humanBlinkTimer);
+        const nextDelayMs = 2400 + Math.random() * 4200;
+        humanBlinkTimer = setTimeout(() => {
+            if (!document.hidden && headerInst.expr === 'normal') {
+                triggerBlink(true);
+            }
+            scheduleNextHumanBlink();
+        }, nextDelayMs);
+    }
+
+    function express(rawExpr, durationSec = 6) {
+        const norm = normalizeExpressionName(rawExpr);
+        if (exprResetTimer) {
+            clearTimeout(exprResetTimer);
+            exprResetTimer = null;
+        }
+        if (norm === 'blink') {
+            if (headerInst.expr !== 'normal') {
+                headerInst.expr = 'normal';
+                renderInstanceMarkup(headerInst);
+            }
+            triggerBlink(true);
+            return 'blink';
+        }
+        headerInst.expr = norm;
+        headerInst.exprStart = performance.now();
+        renderInstanceMarkup(headerInst);
+
+        if (norm !== 'normal') {
+            const sec = (typeof durationSec === 'number' && !isNaN(durationSec) && durationSec > 0)
+                ? Math.min(Math.max(durationSec, 2), 30)
+                : 6;
+            exprResetTimer = setTimeout(() => {
+                headerInst.expr = 'normal';
+                exprResetTimer = null;
+                renderInstanceMarkup(headerInst);
+            }, sec * 1000);
+        }
+        return norm;
+    }
+
+    function computeWinkNodState(elapsedSec) {
+        const u = elapsedSec % 2.35;
+        const closeIn = smoothstep(0.04, 0.16, u);
+        const openOut = 1 - smoothstep(1.02, 1.18, u);
+        const winkAmt = closeIn * openOut;
+
+        let headY = 0, headX = 0, headRot = 0, headScaleY = 1.0, mExtraParallaxY = 0, leftBounceScale = 1.0;
+        if (u < 0.11) {
+            const p = Math.sin((u / 0.11) * Math.PI * 0.5);
+            headY = -9 * p; headRot = 1.8 * p; mExtraParallaxY = -4 * p;
+        } else if (u < 0.46) {
+            const p = smoothstep(0.11, 0.34, u);
+            const settle = smoothstep(0.34, 0.46, u);
+            const nod = p - 0.38 * settle;
+            headY = -9 * (1 - smoothstep(0.11, 0.20, u)) + 24 * nod;
+            headX = 6 * nod;
+            headRot = 1.8 * (1 - smoothstep(0.11, 0.20, u)) - 4.8 * nod;
+            headScaleY = 1 - 0.042 * nod;
+            mExtraParallaxY = 13 * nod;
+            leftBounceScale = 1 + 0.035 * Math.sin(p * Math.PI);
+        } else if (u < 0.78) {
+            const p2 = Math.sin(((u - 0.46) / 0.32) * Math.PI);
+            const base = 0.62 * (1 - smoothstep(0.62, 0.78, u));
+            const nod2 = base + 0.32 * p2;
+            headY = 24 * nod2; headX = 6 * nod2; headRot = -4.8 * nod2;
+            headScaleY = 1 - 0.035 * nod2; mExtraParallaxY = 12 * nod2;
+        } else if (u < 1.25) {
+            const rem = 1 - smoothstep(0.78, 1.18, u);
+            headY = 6 * rem; headRot = -1.4 * rem; mExtraParallaxY = 3 * rem;
+        } else {
+            headY = Math.sin((u - 1.25) * 2.8) * 2.5;
+        }
+
+        let sparkScale = 0, sparkRot = 0, sparkOpacity = 0;
+        if (u > 0.14 && u < 0.70) {
+            const sp = (u - 0.14) / 0.56;
+            sparkOpacity = Math.sin(sp * Math.PI);
+            sparkScale = 0.45 + Math.sin(sp * Math.PI) * 0.65;
+            sparkRot = -25 + sp * 70;
+        }
+        return { winkAmt, headX, headY, headRot, headScaleY, mExtraParallaxY, leftBounceScale, sparkScale, sparkRot, sparkOpacity };
+    }
+
+    function computeItalianState(elapsedSec) {
+        const u = elapsedSec % 1.95;
+        let chop = 0;
+        if (u < 1.26) {
+            const s = Math.sin((u / 1.26) * Math.PI * 3);
+            chop = Math.pow(Math.abs(s), 0.75);
+        }
+        return {
+            handRot: -6 - chop * 20,
+            handX: 835 - chop * 16,
+            handY: 762 + chop * 24,
+            accentOp: chop > 0.55 ? ((chop - 0.55) / 0.45) : 0,
+            headX: -54 - chop * 6,
+            headY: -4 + chop * 8,
+            headRot: -4.2 - chop * 1.8,
+            mExtraY: -8 + chop * 5
+        };
+    }
+
+    function tickInstance(inst, now, resting) {
+        if (!inst || !inst.svg) return;
+        const r = inst.refs || {};
+        const expr = inst.expr;
+        const t = resting ? 0.42 : (now * 0.001);
+        let exprElapsed = (now - inst.exprStart) * 0.001;
+        if (resting) {
+            if (expr === 'wink') exprElapsed = 0.34;
+            else if (expr === 'nono') exprElapsed = 0.16;
+            else if (expr === 'italian') exprElapsed = 0.21;
+            else exprElapsed = 0.0;
+        }
+
+        let goalX = inst.isInline ? 0.18 : targetNormX;
+        let goalY = inst.isInline ? 0.0 : targetNormY;
+        if (expr === 'think') {
+            goalX = resting ? 0.52 : (Math.sin(t * 1.6) * 0.72);
+            goalY = resting ? -0.60 : (-0.62 + Math.cos(t * 3.2) * 0.1);
+        } else if (expr === 'nono') {
+            goalX = resting ? -0.32 : (Math.sin(exprElapsed * 12.5) * 0.65);
+            goalY = 0.08;
+        } else if (expr === 'italian') {
+            goalX = 0.38;
+            goalY = -0.06;
+        } else if (expr === 'cry') {
+            goalX = (inst.isInline ? 0.1 : targetNormX) * 0.35;
+            goalY = 0.35;
+        } else if (expr === 'sleep') {
+            goalX = 0.0;
+            goalY = 0.45;
+        }
+
+        if (resting) {
+            inst.curNormX = goalX;
+            inst.curNormY = goalY;
+        } else {
+            inst.curNormX += (goalX - inst.curNormX) * 0.18;
+            inst.curNormY += (goalY - inst.curNormY) * 0.18;
+        }
+
+        const g = getActiveGeometry(expr);
+        const boundRx = g.rxNeon - 10;
+        const boundRy = g.ryNeon - 14;
+        const centerY = g.cyNeon;
+
+        const maxDx = Math.max(4, boundRx - g.pRx);
+        const maxDy = Math.max(6, boundRy - g.pRy);
+
+        let jitX = 0, jitY = 0;
+        if (!resting) {
+            if (expr === 'shock') {
+                jitX = Math.sin(t * 55) * 3.2;
+                jitY = Math.cos(t * 63) * 3.2;
+            } else if (expr === 'cry') {
+                jitX = Math.sin(t * 32) * 1.8;
+                jitY = Math.cos(t * 27) * 1.5;
+            }
+        }
+
+        const dx = inst.curNormX * maxDx + jitX;
+        const dy = inst.curNormY * maxDy + jitY;
+
+        let mTrans = '';
+        let wholeTrans = '';
+        let winkState = null;
+        let itaState = null;
+
+        if (expr === 'wink') {
+            winkState = computeWinkNodState(exprElapsed);
+            wholeTrans = `translate(${winkState.headX.toFixed(1)}px, ${winkState.headY.toFixed(1)}px) rotate(${winkState.headRot.toFixed(2)}deg) scale(1, ${winkState.headScaleY.toFixed(3)})`;
+            mTrans = `translate(0px, ${winkState.mExtraParallaxY.toFixed(1)}px)`;
+        } else if (expr === 'nono') {
+            if (resting) {
+                wholeTrans = `translate(-6px, 0px) rotate(-1.2deg)`;
+            } else {
+                const uNo = exprElapsed % 1.85;
+                const env = uNo < 1.25 ? Math.sin((uNo / 1.25) * Math.PI) : 0;
+                const shakeX = Math.sin(uNo * 17.5) * 26 * (0.25 + 0.75 * env);
+                const shakeRot = Math.sin(uNo * 17.5) * 3.2 * (0.25 + 0.75 * env);
+                wholeTrans = `translate(${shakeX.toFixed(1)}px, 0px) rotate(${shakeRot.toFixed(2)}deg)`;
+            }
+        } else if (expr === 'italian') {
+            itaState = computeItalianState(exprElapsed);
+            wholeTrans = `translate(${itaState.headX.toFixed(1)}px, ${itaState.headY.toFixed(1)}px) rotate(${itaState.headRot.toFixed(2)}deg)`;
+            mTrans = `translate(0px, ${itaState.mExtraY.toFixed(1)}px)`;
+        } else if (expr === 'laugh') {
+            const bounce = resting ? -4 : (-Math.abs(Math.sin(t * 10.5)) * 18);
+            const sq = resting ? 1.01 : (1 + Math.abs(Math.sin(t * 10.5)) * 0.035);
+            wholeTrans = `translate(0px, ${bounce.toFixed(1)}px) scale(${sq.toFixed(3)}, ${(2 - sq).toFixed(3)})`;
+            mTrans = `translate(0px, ${(bounce * 0.35).toFixed(1)}px)`;
+        } else if (expr === 'shock') {
+            mTrans = `translate(0px, -22px)`;
+        } else if (expr === 'think') {
+            mTrans = `rotate(2.4deg) translate(0px, -6px)`;
+        } else if (expr === 'fierce') {
+            mTrans = `translate(0px, 8px)`;
+        } else if (expr === 'sleep') {
+            const breath = resting ? 0 : (Math.sin(t * 1.8) * 5);
+            wholeTrans = `translate(0px, ${breath.toFixed(1)}px)`;
+        }
+
+        const beatPhase = (t * 2.1) % 1;
+        const heartPulse = expr === 'love'
+            ? (resting ? 1.06 : (1 + (beatPhase < 0.14 ? Math.sin((beatPhase / 0.14) * Math.PI) * 0.22 : (beatPhase > 0.22 && beatPhase < 0.36 ? Math.sin(((beatPhase - 0.22) / 0.14) * Math.PI) * 0.15 : 0))))
+            : 1;
+
+        if (r.whole) r.whole.style.transform = wholeTrans;
+        if (r.mgroup) r.mgroup.style.transform = mTrans;
+        if (r.pl) r.pl.setAttribute('transform', `translate(${(g.cxL + dx).toFixed(2)}, ${(centerY + dy).toFixed(2)})`);
+        if (r.pr) r.pr.setAttribute('transform', `translate(${(g.cxR + dx).toFixed(2)}, ${(centerY + dy).toFixed(2)})`);
+
+        if (expr === 'nono') {
+            const wagSin = resting ? -0.48 : Math.sin(exprElapsed * 15.5);
+            if (r.noHand) r.noHand.setAttribute('transform', `translate(530, 792) rotate(${(wagSin * 24).toFixed(1)}) scale(1.12)`);
+            if (r.wagArcL) r.wagArcL.setAttribute('opacity', resting ? '0.45' : (wagSin > 0.2 ? '0.85' : '0.12'));
+            if (r.wagArcR) r.wagArcR.setAttribute('opacity', resting ? '0.45' : (wagSin < -0.2 ? '0.85' : '0.12'));
+        }
+
+        if (itaState) {
+            if (r.itaHand) r.itaHand.setAttribute('transform', `translate(${itaState.handX.toFixed(1)}, ${itaState.handY.toFixed(1)}) rotate(${itaState.handRot.toFixed(1)})`);
+            if (r.itaAccents) r.itaAccents.setAttribute('opacity', resting ? '0.65' : itaState.accentOp.toFixed(2));
+        }
+
+        if (winkState) {
+            if (winkState.winkAmt > 0.62) {
+                if (r.rOpenG) r.rOpenG.setAttribute('opacity', '0');
+                if (r.rOpenP) r.rOpenP.setAttribute('opacity', '0');
+                if (r.rWinkArch) {
+                    const sqX = 1 + 0.06 * winkState.winkAmt;
+                    const sqY = 0.88 + 0.12 * winkState.winkAmt;
+                    r.rWinkArch.setAttribute('opacity', '1');
+                    r.rWinkArch.style.transform = `scale(${sqX.toFixed(3)}, ${sqY.toFixed(3)})`;
+                }
+            } else {
+                const openSy = Math.max(0.08, 1 - (winkState.winkAmt / 0.62) * 0.90);
+                if (r.rOpenG) { r.rOpenG.setAttribute('opacity', '1'); r.rOpenG.style.transform = `scale(1, ${openSy.toFixed(3)})`; }
+                if (r.rOpenP) { r.rOpenP.setAttribute('opacity', '1'); r.rOpenP.style.transform = `scale(1, ${openSy.toFixed(3)})`; }
+                if (r.rWinkArch) r.rWinkArch.setAttribute('opacity', '0');
+            }
+            if (r.lOpenG) r.lOpenG.style.transform = `scale(${winkState.leftBounceScale.toFixed(3)})`;
+            if (r.wspark) {
+                r.wspark.setAttribute('opacity', winkState.sparkOpacity.toFixed(2));
+                r.wspark.setAttribute('transform', `translate(${(g.cxR + g.rxNeon * 1.15).toFixed(1)}, ${(centerY - g.ryNeon * 0.30).toFixed(1)}) rotate(${winkState.sparkRot.toFixed(1)}) scale(${winkState.sparkScale.toFixed(2)})`);
+            }
+        }
+
+        if (expr === 'love') {
+            if (r.hl) r.hl.setAttribute('transform', `scale(${heartPulse.toFixed(3)})`);
+            if (r.hr) r.hr.setAttribute('transform', `scale(${heartPulse.toFixed(3)})`);
+            const p1 = resting ? 0.45 : ((t * 0.7) % 1);
+            const p2 = resting ? 0.68 : (((t * 0.7) + 0.5) % 1);
+            if (r.floatH1) {
+                r.floatH1.setAttribute('transform', `translate(226, ${(265 - p1 * 55).toFixed(1)}) scale(${(0.7 + p1 * 0.4).toFixed(2)})`);
+                r.floatH1.setAttribute('opacity', `${Math.sin(p1 * Math.PI).toFixed(2)}`);
+            }
+            if (r.floatH2) {
+                r.floatH2.setAttribute('transform', `translate(798, ${(258 - p2 * 55).toFixed(1)}) scale(${(0.7 + p2 * 0.4).toFixed(2)})`);
+                r.floatH2.setAttribute('opacity', `${Math.sin(p2 * Math.PI).toFixed(2)}`);
+            }
+        }
+
+        if (expr === 'cry') {
+            const pL = resting ? 0.42 : ((t * 1.15) % 1);
+            const pR = resting ? 0.68 : (((t * 1.15) + 0.48) % 1);
+            if (r.tearL) {
+                r.tearL.setAttribute('transform', `translate(${(g.cxL - g.rxNeon * 0.65).toFixed(1)}, ${(centerY + g.ryNeon * 0.35 + pL * 140).toFixed(1)}) scale(${(0.75 + pL * 0.3).toFixed(2)})`);
+                r.tearL.setAttribute('opacity', `${Math.sin(pL * Math.PI).toFixed(2)}`);
+            }
+            if (r.tearR) {
+                r.tearR.setAttribute('transform', `translate(${(g.cxR + g.rxNeon * 0.65).toFixed(1)}, ${(centerY + g.ryNeon * 0.35 + pR * 140).toFixed(1)}) scale(${(0.75 + pR * 0.3).toFixed(2)})`);
+                r.tearR.setAttribute('opacity', `${Math.sin(pR * Math.PI).toFixed(2)}`);
+            }
+        }
+
+        if (expr === 'sleep') {
+            const pz1 = resting ? 0.42 : ((t * 0.55) % 1);
+            const pz2 = resting ? 0.68 : (((t * 0.55) + 0.5) % 1);
+            if (r.zzz1) {
+                r.zzz1.setAttribute('transform', `translate(${(pz1 * 18).toFixed(1)}, ${(-pz1 * 36).toFixed(1)})`);
+                r.zzz1.setAttribute('opacity', `${Math.sin(pz1 * Math.PI).toFixed(2)}`);
+            }
+            if (r.zzz2) {
+                r.zzz2.setAttribute('transform', `translate(${(pz2 * 22).toFixed(1)}, ${(-pz2 * 42).toFixed(1)})`);
+                r.zzz2.setAttribute('opacity', `${Math.sin(pz2 * Math.PI).toFixed(2)}`);
+            }
+        }
+
+        if (r.blinkG) r.blinkG.style.transform = `scaleY(${inst.blinkScale.toFixed(3)})`;
+        if (r.blinkP) r.blinkP.style.transform = `scaleY(${inst.blinkScale.toFixed(3)})`;
+    }
+
+    function tick(now) {
+        if (headerInst.svg) {
+            tickInstance(headerInst, now, false);
+        }
+        if (inlineInstances.size > 0) {
+            for (const inst of inlineInstances) {
+                if (!inst.svg || !inst.svg.isConnected) {
+                    if (now - inst.lastSeenConnected > 15000) {
+                        inlineInstances.delete(inst);
+                    }
+                    continue;
+                }
+                inst.lastSeenConnected = now;
+                if (now < inst.activeUntil || inst.hovered) {
+                    inst.settled = false;
+                    tickInstance(inst, now, false);
+                } else if (!inst.settled) {
+                    tickInstance(inst, now, true);
+                    inst.settled = true;
+                }
+            }
+        }
+        requestAnimationFrame(tick);
+    }
+
+    function createInlineBadge(rawExpr, mode = 'flow') {
+        const expr = normalizeExpressionName(rawExpr);
+        const uid = 'mi' + (++inlineSeq);
+        const span = document.createElement('span');
+        span.className = `minnie-inline-expr minnie-inline-${mode}`;
+        span.setAttribute('aria-hidden', 'true');
+        span.title = `Minnie (${expr}) — click to replay`;
+
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('viewBox', '115 205 794 635');
+        svg.setAttribute('class', 'minnie-inline-svg');
+        span.appendChild(svg);
+
+        const now = performance.now();
+        const inst = {
+            uid,
+            svg,
+            isInline: true,
+            expr,
+            exprStart: now,
+            activeUntil: now + 8500,
+            curNormX: 0.18,
+            curNormY: 0.0,
+            blinkScale: 1.0,
+            blinking: false,
+            hovered: false,
+            settled: false,
+            lastSeenConnected: now,
+            refs: {}
+        };
+
+        renderInstanceMarkup(inst);
+        tickInstance(inst, now, false);
+        inlineInstances.add(inst);
+
+        span.addEventListener('pointerenter', () => {
+            inst.hovered = true;
+            inst.settled = false;
+            inst.exprStart = performance.now();
+        });
+        span.addEventListener('pointerleave', () => {
+            inst.hovered = false;
+            inst.activeUntil = performance.now() + 1800;
+        });
+        span.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const tNow = performance.now();
+            inst.exprStart = tNow;
+            inst.activeUntil = tNow + 6500;
+            inst.settled = false;
+            express(expr, 5);
+        });
+
+        span._minnieInst = inst;
+        return span;
+    }
+
+    function transformOutsideCodeBlocks(rawText, fn) {
+        if (!rawText || typeof rawText !== 'string') return '';
+        const parts = rawText.split(/(```[\s\S]*?(?:```|$)|`[^`\n]+`)/g);
+        let out = '';
+        for (let i = 0; i < parts.length; i++) {
+            if (i % 2 === 1) {
+                out += parts[i];
+            } else {
+                out += fn(parts[i], i === parts.length - 1);
+            }
+        }
+        return out;
+    }
+
+    const COMPLETE_MINNIE_TAG_RE = /(?:\[\[\s*minnie\s*:\s*([a-zA-Z_-]+)\s*\]\]|\[\s*minnie\s*:\s*([a-zA-Z_-]+)\s*\]|<\s*minnie\s*:\s*([a-zA-Z_-]+)\s*\/?>)/gi;
+    const TRAILING_PARTIAL_MINNIE_TAG_RE = /(?:\[\[\s*(?:m(?:i(?:n(?:n(?:i(?:e(?:\s*:\s*[a-zA-Z_-]*)?)?)?)?)?)?)?\s*\]?|\[\s*minnie(?:\s*:\s*[a-zA-Z_-]*)?|<\s*minnie(?:\s*:\s*[a-zA-Z_-]*)?\s*\/?)$/i;
+
+    function extractInlineExpressions(rawText) {
+        const found = [];
+        if (!rawText || typeof rawText !== 'string') return found;
+        transformOutsideCodeBlocks(rawText, (seg) => {
+            COMPLETE_MINNIE_TAG_RE.lastIndex = 0;
+            let m;
+            while ((m = COMPLETE_MINNIE_TAG_RE.exec(seg)) !== null) {
+                const rawName = m[1] || m[2] || m[3];
+                if (rawName) found.push(normalizeExpressionName(rawName));
+            }
+            return seg;
+        });
+        return found;
+    }
+
+    function stripInlineExpressions(rawText) {
+        return transformOutsideCodeBlocks(rawText, (seg, isLast) => {
+            let s = seg.replace(COMPLETE_MINNIE_TAG_RE, '');
+            if (isLast) s = s.replace(TRAILING_PARTIAL_MINNIE_TAG_RE, '');
+            return s;
+        });
+    }
+
+    function prepareMarkdownWithSlots(rawText) {
+        if (!rawText || typeof rawText !== 'string') return '';
+        let slotIdx = 0;
+        return transformOutsideCodeBlocks(rawText, (seg, isLast) => {
+            let s = seg;
+            if (isLast) {
+                s = s.replace(TRAILING_PARTIAL_MINNIE_TAG_RE, '');
+            }
+            return s.replace(COMPLETE_MINNIE_TAG_RE, (fullMatch, g1, g2, g3, offset, wholeSeg) => {
+                const expr = normalizeExpressionName(g1 || g2 || g3 || 'wink');
+                const before = wholeSeg.slice(0, offset);
+                const lastParaBreak = before.lastIndexOf('\n\n');
+                const sinceBreak = lastParaBreak === -1 ? before : before.slice(lastParaBreak + 2);
+                const isLead = sinceBreak.trim().length === 0;
+                const idx = slotIdx++;
+                return `<span class="minnie-inline-slot" data-minnie-slot="${idx}" data-minnie-expr="${expr}" data-minnie-lead="${isLead ? '1' : '0'}"></span>`;
+            });
+        });
+    }
+
+    function hydrateInlineSlots(containerEl) {
+        if (!containerEl) return;
+        const slots = containerEl.querySelectorAll('.minnie-inline-slot');
+        if (!slots.length) return;
+        if (!containerEl._minnieLiveCache) {
+            containerEl._minnieLiveCache = new Map();
+        }
+        const cache = containerEl._minnieLiveCache;
+
+        slots.forEach(slotEl => {
+            const slotIdx = slotEl.getAttribute('data-minnie-slot') || '0';
+            const expr = slotEl.getAttribute('data-minnie-expr') || 'wink';
+            const isLead = slotEl.getAttribute('data-minnie-lead') === '1';
+
+            let isSolo = false;
+            const parent = slotEl.parentElement;
+            if (parent && parent.tagName === 'P') {
+                const siblingText = Array.from(parent.childNodes)
+                    .filter(n => n !== slotEl)
+                    .map(n => n.textContent || '')
+                    .join('')
+                    .trim();
+                const otherEls = Array.from(parent.children).filter(el => el !== slotEl && el.tagName !== 'BR');
+                if (siblingText.length === 0 && otherEls.length === 0) {
+                    isSolo = true;
+                }
+            }
+            const mode = (isSolo || isLead) ? 'lead' : 'flow';
+            const key = `${slotIdx}:${expr}`;
+
+            let badge = cache.get(key);
+            if (badge) {
+                badge.className = `minnie-inline-expr minnie-inline-${mode}`;
+            } else {
+                badge = createInlineBadge(expr, mode);
+                cache.set(key, badge);
+            }
+
+            // If the LLM placed [[minnie:expr]] on its own paragraph above or below text, merge it inline!
+            if (isSolo && parent) {
+                const nextEl = parent.nextElementSibling;
+                const prevEl = parent.previousElementSibling;
+                let inlineHost = null;
+                let prependToHost = true;
+
+                if (nextEl) {
+                    if (/^(?:P|H[1-6]|BLOCKQUOTE)$/.test(nextEl.tagName)) {
+                        inlineHost = (nextEl.tagName === 'BLOCKQUOTE' && nextEl.firstElementChild) ? nextEl.firstElementChild : nextEl;
+                        prependToHost = true;
+                    } else if ((nextEl.tagName === 'UL' || nextEl.tagName === 'OL') && nextEl.firstElementChild) {
+                        inlineHost = nextEl.firstElementChild;
+                        prependToHost = true;
+                    }
+                } else if (prevEl && /^(?:P|H[1-6])$/.test(prevEl.tagName)) {
+                    inlineHost = prevEl;
+                    prependToHost = false;
+                }
+
+                if (inlineHost) {
+                    if (prependToHost) {
+                        inlineHost.insertBefore(document.createTextNode(' '), inlineHost.firstChild);
+                        inlineHost.insertBefore(badge, inlineHost.firstChild);
+                    } else {
+                        badge.className = 'minnie-inline-expr minnie-inline-flow';
+                        inlineHost.appendChild(document.createTextNode(' '));
+                        inlineHost.appendChild(badge);
+                    }
+                    parent.remove();
+                    return;
+                }
+            }
+
+            slotEl.replaceWith(badge);
+
+            // Also strip any immediate line-break (<br>) after a leading inline Minnie badge so text stays on the same line
+            let sib = badge.nextSibling;
+            while (sib && sib.nodeType === Node.TEXT_NODE && !(sib.nodeValue || '').trim()) {
+                sib = sib.nextSibling;
+            }
+            if (sib && sib.nodeType === Node.ELEMENT_NODE && sib.tagName === 'BR') {
+                sib.remove();
+                if (!badge.nextSibling || badge.nextSibling.nodeType !== Node.TEXT_NODE || !/^\s/.test(badge.nextSibling.nodeValue || '')) {
+                    badge.after(document.createTextNode(' '));
+                }
+            }
+        });
+    }
+
+    if (svgEl) {
+        window.addEventListener('pointermove', (e) => {
+            const rect = svgEl.getBoundingClientRect();
+            if (!rect.width) return;
+            const rawX = (e.clientX - (rect.left + rect.width * 0.5)) / 360;
+            const rawY = (e.clientY - (rect.top + rect.height * 0.62)) / 300;
+            const mag = Math.hypot(rawX, rawY);
+            const scale = mag > 1 ? 1 / mag : 1;
+            targetNormX = rawX * scale;
+            targetNormY = rawY * scale;
+        }, { passive: true });
+
+        document.addEventListener('mouseleave', () => {
+            targetNormX = 0.0;
+            targetNormY = 0.08;
+        });
+
+        if (brandWrap) {
+            brandWrap.addEventListener('click', () => {
+                if (headerInst.expr === 'normal') triggerBlink(false);
+                else headerInst.exprStart = performance.now();
+            });
+        }
+
+        renderInstanceMarkup(headerInst);
+        scheduleNextHumanBlink();
+    }
+    requestAnimationFrame(tick);
+
+    function refreshTheme() {
+        const now = performance.now();
+        if (svgEl) {
+            renderInstanceMarkup(headerInst);
+            tickInstance(headerInst, now, false);
+        }
+        for (const inst of inlineInstances) {
+            if (inst && inst.svg && inst.svg.isConnected) {
+                renderInstanceMarkup(inst);
+                tickInstance(inst, now, now >= inst.activeUntil && !inst.hovered);
+            }
+        }
+    }
+
+    return {
+        express,
+        refreshTheme,
+        blink: () => triggerBlink(false),
+        getExpression: () => headerInst.expr,
+        normalize: normalizeExpressionName,
+        createInlineBadge,
+        extractInlineExpressions,
+        stripInlineExpressions,
+        prepareMarkdownWithSlots,
+        hydrateInlineSlots
+    };
+})();
+window.MinnieAvatar = MinnieAvatar;
+
+// ── UI Theme Switcher (Dark & Light) ──
+function getUiTheme() {
+    const attr = document.documentElement.getAttribute('data-theme');
+    if (attr === 'light' || attr === 'dark') return attr;
+    try {
+        return localStorage.getItem('moecher_ui_theme') === 'light' ? 'light' : 'dark';
+    } catch (_) {
+        return 'dark';
+    }
+}
+
+function syncUiThemeControls(theme) {
+    const isLight = (theme === 'light');
+    const topIcon = document.getElementById('theme-toggle-icon');
+    const topBtn = document.getElementById('theme-toggle-btn');
+    if (topIcon) {
+        topIcon.textContent = isLight ? 'dark_mode' : 'light_mode';
+    }
+    if (topBtn) {
+        topBtn.title = isLight ? 'Switch to Dark theme' : 'Switch to Light theme';
+    }
+    const btnDark = document.getElementById('theme-btn-dark');
+    const btnLight = document.getElementById('theme-btn-light');
+    if (btnDark) btnDark.classList.toggle('active', !isLight);
+    if (btnLight) btnLight.classList.toggle('active', isLight);
+}
+
+function setUiTheme(theme) {
+    const resolved = (theme === 'light') ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', resolved);
+    try {
+        localStorage.setItem('moecher_ui_theme', resolved);
+    } catch (_) {}
+    syncUiThemeControls(resolved);
+    if (window.MinnieAvatar && typeof window.MinnieAvatar.refreshTheme === 'function') {
+        window.MinnieAvatar.refreshTheme();
+    }
+    if (typeof ThreeStudio !== 'undefined' && typeof ThreeStudio.syncViewportTheme === 'function') {
+        ThreeStudio.syncViewportTheme();
+    }
+}
+
+function toggleUiTheme() {
+    setUiTheme(getUiTheme() === 'light' ? 'dark' : 'light');
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    syncUiThemeControls(getUiTheme());
+    if (window.MinnieAvatar && typeof window.MinnieAvatar.refreshTheme === 'function') {
+        window.MinnieAvatar.refreshTheme();
+    }
+});
+
 // Clean up any legacy Service Worker interceptors
 function initProxyServiceWorker() {
     if ('serviceWorker' in navigator) {
@@ -6456,12 +11833,12 @@ function setGoogleAuthModeUI(mode) {
     const isCli = (selectedGoogleAuthMode === 'gemini_cli');
 
     if (btnApiKey) {
-        btnApiKey.style.borderColor = !isCli ? '#38bdf8' : 'rgba(255,255,255,0.14)';
-        btnApiKey.style.background = !isCli ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255,255,255,0.04)';
+        btnApiKey.style.borderColor = !isCli ? 'var(--accent)' : 'var(--border-strong)';
+        btnApiKey.style.background = !isCli ? 'var(--accent-soft)' : 'var(--bg-input)';
     }
     if (btnCli) {
-        btnCli.style.borderColor = isCli ? '#38bdf8' : 'rgba(255,255,255,0.14)';
-        btnCli.style.background = isCli ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255,255,255,0.04)';
+        btnCli.style.borderColor = isCli ? 'var(--accent)' : 'var(--border-strong)';
+        btnCli.style.background = isCli ? 'var(--accent-soft)' : 'var(--bg-input)';
     }
     if (panelApiKey) panelApiKey.style.display = !isCli ? '' : 'none';
     if (panelCli) panelCli.style.display = isCli ? '' : 'none';
@@ -6619,8 +11996,8 @@ function setLlmProviderFormSelection(provider) {
         if (btn) {
             const isSel = (p === selectedFormLlmProvider);
             btn.classList.toggle('active', isSel);
-            btn.style.borderColor = isSel ? '#38bdf8' : 'rgba(255,255,255,0.14)';
-            btn.style.background = isSel ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255,255,255,0.05)';
+            btn.style.borderColor = '';
+            btn.style.background = '';
         }
     });
 }
@@ -6698,6 +12075,9 @@ function syncLlmProviderSettingsUI() {
     setLlmProviderFormSelection(p);
     setGoogleAuthModeUI(llmProviderSettings.google_auth_mode || 'api_key');
     updateGeminiCliBadgeUI();
+    if (typeof syncExpertSpecializationVisibility === 'function') {
+        syncExpertSpecializationVisibility();
+    }
 
     // Update Settings form inputs (preserve typed keys if user is currently editing)
     const geminiKeyInput = document.getElementById('gemini-api-key-input');
@@ -6823,13 +12203,13 @@ function syncLlmProviderSettingsUI() {
     }
     if (modelNameEl) {
         const pillBadge = isCloud
-            ? `<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;margin-right:6px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(56,189,248,0.18);color:#38bdf8;border:1px solid rgba(56,189,248,0.4);">☁️ CLOUD</span>`
-            : `<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;margin-right:6px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(34,197,94,0.15);color:#4ade80;border:1px solid rgba(34,197,94,0.35);">⚡ LOCAL</span>`;
+            ? `<span class="topbar-provider-badge is-cloud">CLOUD</span>`
+            : `<span class="topbar-provider-badge is-local">LOCAL</span>`;
         modelNameEl.innerHTML = `${pillBadge}${escapeHtml(currentModelName)}`;
     }
     if (selectorEl) {
-        selectorEl.style.borderColor = isCloud ? 'rgba(56, 189, 248, 0.5)' : '';
-        selectorEl.style.boxShadow = isCloud ? '0 0 12px rgba(56, 189, 248, 0.18)' : '';
+        selectorEl.style.borderColor = '';
+        selectorEl.style.boxShadow = '';
     }
     updateVisionUploadVisibility();
 }
@@ -8308,6 +13688,8 @@ function is3DContent(code, lang) {
 
     const trimmed = code.trim();
     if (trimmed.length < 20) return false;
+    // Full standalone HTML documents (`<!DOCTYPE html>` / `<html>...</html>`) belong in Live Preview (`tab-preview`)
+    if (isFullHtmlDocument(trimmed)) return false;
 
     // Check for an explicit 3D scene/model creation function (createScene, createModel, initModel)
     const funcPattern = /(?:(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+(?:createModel|createScene|initModel)\s*\(|(?:const|let|var)\s+(?:createModel|createScene|initModel)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[a-zA-Z0-9_$]+\s*=>))/i;
@@ -8406,6 +13788,130 @@ function removeImageAttachment() {
     if (chip) chip.classList.add('hidden');
 }
 
+// ── Full-Size Image Lightbox Viewer (Dropped / Attached / Chat Images) ──
+function openImageLightbox(src, filename = 'image.png', dimensionsStr = '') {
+    if (!src) return;
+    const modal = document.getElementById('image-lightbox-modal');
+    const stage = document.getElementById('image-lightbox-stage');
+    const imgEl = document.getElementById('image-lightbox-img');
+    const nameEl = document.getElementById('lightbox-filename');
+    const dimsEl = document.getElementById('lightbox-dimensions');
+    const zoomBtn = document.getElementById('lightbox-zoom-btn');
+    if (!modal || !imgEl || !stage) return;
+
+    stage.classList.remove('actual-size');
+    if (zoomBtn) {
+        zoomBtn.classList.remove('active');
+        zoomBtn.textContent = '1:1';
+    }
+    if (nameEl) nameEl.textContent = filename || 'image.png';
+    if (dimsEl) dimsEl.textContent = dimensionsStr ? `· ${dimensionsStr}` : '';
+
+    imgEl.onload = () => {
+        if (dimsEl && imgEl.naturalWidth && imgEl.naturalHeight) {
+            dimsEl.textContent = `· ${imgEl.naturalWidth}×${imgEl.naturalHeight}`;
+        }
+    };
+    imgEl.src = src;
+    imgEl.dataset.downloadName = filename || 'image.png';
+    modal.classList.remove('hidden');
+}
+
+function closeImageLightbox() {
+    const modal = document.getElementById('image-lightbox-modal');
+    const imgEl = document.getElementById('image-lightbox-img');
+    if (!modal) return;
+    modal.classList.add('hidden');
+    if (imgEl) imgEl.removeAttribute('src');
+}
+
+function toggleLightboxActualSize() {
+    const stage = document.getElementById('image-lightbox-stage');
+    const zoomBtn = document.getElementById('lightbox-zoom-btn');
+    if (!stage) return;
+    const isActual = stage.classList.toggle('actual-size');
+    if (zoomBtn) {
+        zoomBtn.classList.toggle('active', isActual);
+        zoomBtn.textContent = isActual ? 'Fit' : '1:1';
+    }
+}
+
+function downloadLightboxImage() {
+    const imgEl = document.getElementById('image-lightbox-img');
+    if (!imgEl || !imgEl.src) return;
+    const a = document.createElement('a');
+    a.href = imgEl.src;
+    a.download = imgEl.dataset.downloadName || 'image.png';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+}
+
+document.addEventListener('click', (ev) => {
+    const target = ev.target;
+    if (!target || !target.closest) return;
+
+    // 1. Inside lightbox: clicking backdrop closes; clicking image toggles 1:1 native pixel size
+    const lbStage = target.closest('#image-lightbox-stage');
+    if (lbStage) {
+        if (target.id === 'image-lightbox-img') {
+            ev.stopPropagation();
+            toggleLightboxActualSize();
+        } else {
+            closeImageLightbox();
+        }
+        return;
+    }
+
+    // 2. Dropped/attached image preview chip above prompt box (ignore action buttons)
+    const pendingPreview = target.closest('#image-attachment-preview');
+    if (pendingPreview && !target.closest('button')) {
+        if (activeImageAttachment && activeImageAttachment.dataUrl) {
+            ev.preventDefault();
+            openImageLightbox(
+                activeImageAttachment.dataUrl,
+                activeImageAttachment.filename || 'image.png',
+                activeImageAttachment.filesize || ''
+            );
+        }
+        return;
+    }
+
+    // 3. Sent user message image attachment card
+    const userImgCard = target.closest('.user-msg-attachment');
+    if (userImgCard) {
+        const img = userImgCard.querySelector('img');
+        if (img && img.src) {
+            ev.preventDefault();
+            openImageLightbox(
+                img.src,
+                userImgCard.dataset.filename || 'image.png',
+                userImgCard.dataset.filesize || ''
+            );
+        }
+        return;
+    }
+
+    // 4. Standalone images rendered inside chat content (excluding Minnie avatar slots & linked thumbnails)
+    if (target.tagName === 'IMG' && target.closest('.msg-content') &&
+        !target.closest('a, button, .minnie-inline-slot, .minnie-avatar-wrap, .yt-card')) {
+        if (target.src) {
+            ev.preventDefault();
+            openImageLightbox(target.src, target.alt || 'image.png', '');
+        }
+    }
+});
+
+document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+        const modal = document.getElementById('image-lightbox-modal');
+        if (modal && !modal.classList.contains('hidden')) {
+            ev.preventDefault();
+            closeImageLightbox();
+        }
+    }
+});
+
 function getLastUploadedPhoto() {
     if (window.__lastUploadedImage) return window.__lastUploadedImage;
     if (typeof chatHistory !== 'undefined' && Array.isArray(chatHistory)) {
@@ -8421,7 +13927,7 @@ function getLastUploadedPhoto() {
             }
         }
     }
-    const imgs = document.querySelectorAll('.msg-user img');
+    const imgs = document.querySelectorAll('.user-msg-attachment img, .message.user img, #attachment-thumb, .msg-user img');
     if (imgs.length > 0) {
         const lastImg = imgs[imgs.length - 1];
         if (lastImg.src && lastImg.src.startsWith('data:image/')) {
@@ -8437,7 +13943,7 @@ function quickPromptModel3D() {
     if (!isPreviewOpen) openPreviewPanel();
     switchPreviewTab('tab-3d');
     if (chatInput) {
-        chatInput.value = 'Reconstruct an accurate, watertight 3D model matching the exact shape, silhouette, and contours of the object in this image. Apply the photo texture using `new THREE.TextureLoader().load(inputImage)` with RepeatWrapping and DoubleSide on the primary mesh.\n\nGEOMETRIC QUALITY RULES (AVOID HOLES):\n1. Watertight Solid: Zero holes. Lathe profiles must start and end at x=0 (or use helpers.createWatertightLathe). Open vessels (cups, bowls, vases) must have solid wall thickness (use helpers.createHollowVessel).\n2. Capped Ends: Tubes, pipes, handles, and spouts must have closed ends (use helpers.createCappedTube).\n3. Deep Embedding: Attachments (handles, spouts, limbs) must penetrate 5-10% deep into parent meshes so there are no floating gaps or seam cracks.\n4. Smooth Shading: Use 32-64 radial segments for curves and call geometry.computeVertexNormals().\n\nReturn Three.js function createModel(scene, THREE, inputImage, helpers) in a ```javascript block.';
+        chatInput.value = 'Reconstruct an accurate, watertight 3D model matching the exact shape, silhouette, proportions, and layout of every object visible in this attached image (do not add flat background wall planes unless part of the object).\n\nMODELING & TEXTURING RULES:\n1. Semantic Part Decomposition: Model every distinct object and structural part (body, stem, tip, handle, base, etc.) as a separate named Mesh (`helpers.createPart(name, geometry, material, scene)`).\n2. Part-Specific Textures & Safe Color Sampling: Crop clean sub-regions with `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax)` or sample regions with `helpers.sampleRegionColor(inputImage, uMin, vMin, uMax, vMax)`. For tiny/thin parts (<5% width like stems/tips) assign realistic PBR colors directly rather than risking background pixel hits.\n3. Organic Tapering & Zero Double-Translation: Use `helpers.createCappedSweep(pts, { radialSegments: 48 })` (tapering `r -> 0.025` at tips/necks), `helpers.createWatertightLathe`, or `helpers.createCappedTube`. NEVER set `mesh.position` on sweep/tube geometries whose `pts` are already in parent coordinates (keep `mesh.position.set(0,0,0)`), and attach origin-centered primitives at the exact `pts[0]` / `pts[pts.length - 1]` endpoints embedded 5-10% into the body.\n\nOutput Three.js `function createModel(scene, THREE, inputImage, helpers) { ... }` directly inside a ```javascript code block.';
         chatInput.focus();
         sendBtn.disabled = false;
     }
@@ -8592,6 +14098,203 @@ const ThreeStudio = {
          * Creates a tube along a 3D curve with sealed hemispherical/disc end caps.
          * Solves the open-ended tube problem for handles, spouts, wires, and pipes.
          */
+        /**
+         * Sweeps a variable-radius circular/elliptical cross-section along an array of spine points
+         * [{x, y, z?, r?, rx?, ry?}, ...] or [THREE.Vector3, ...] with watertight end caps and clean cylindrical UVs.
+         */
+        createCappedSweep(points, options = {}) {
+            if (!Array.isArray(points) || points.length < 2) {
+                return new THREE.CylinderGeometry(0.15, 0.15, 1.0, 24);
+            }
+            const opts = (typeof options === 'number') ? { radialSegments: options } : (options || {});
+            const radialSegments = Math.max(8, Math.floor(opts.radialSegments || opts.segments || 32));
+            const defaultR = typeof opts.radius === 'number' ? opts.radius : 0.15;
+
+            const spine = points.map((p, idx) => {
+                const t = points.length > 1 ? idx / (points.length - 1) : 0;
+                if (Array.isArray(p)) {
+                    return {
+                        pos: new THREE.Vector3(Number(p[0]) || 0, Number(p[1]) || 0, Number(p[2]) || 0),
+                        rx: Number(p[3] !== undefined ? p[3] : defaultR),
+                        ry: Number(p[4] !== undefined ? p[4] : (p[3] !== undefined ? p[3] : defaultR))
+                    };
+                }
+                const pos = p.isVector3 ? p.clone() : new THREE.Vector3(Number(p.x) || 0, Number(p.y) || 0, Number(p.z) || 0);
+                let rVal = (typeof opts.radiusFn === 'function') ? opts.radiusFn(t, idx) : (p.r !== undefined ? Number(p.r) : (p.radius !== undefined ? Number(p.radius) : defaultR));
+                if (!Number.isFinite(rVal) || rVal < 0) rVal = defaultR;
+                const rx = p.rx !== undefined ? Number(p.rx) : rVal;
+                const ry = p.ry !== undefined ? Number(p.ry) : rVal;
+                return { pos, rx: Math.max(1e-4, rx), ry: Math.max(1e-4, ry) };
+            });
+
+            // Smoothly subdivide sparse control cages (3..28 points) via Catmull-Rom so 8-12 point curves render silky-smooth
+            if (opts.smooth !== false && spine.length >= 3 && spine.length <= 28) {
+                const targetSamples = Math.max(48, spine.length * 5);
+                const posCurve = new THREE.CatmullRomCurve3(spine.map(s => s.pos), false, 'centripetal');
+                const sampleScalar = (arr, tNorm) => {
+                    const f = tNorm * (arr.length - 1);
+                    const i1 = Math.min(arr.length - 1, Math.max(0, Math.floor(f)));
+                    const i0 = Math.max(0, i1 - 1);
+                    const i2 = Math.min(arr.length - 1, i1 + 1);
+                    const i3 = Math.min(arr.length - 1, i1 + 2);
+                    const u = f - i1;
+                    const p0 = arr[i0], p1 = arr[i1], p2 = arr[i2], p3 = arr[i3];
+                    // Monotone-safe Catmull-Rom clamped to local segment bounds so radii never overshoot negative
+                    const cr = 0.5 * ((2 * p1) + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (-p0 + 3 * p1 - 3 * p2 + p3) * u * u * u);
+                    const lo = Math.min(p0, p1, p2) * 0.85;
+                    const hi = Math.max(p0, p1, p2) * 1.15;
+                    return Math.max(1e-4, Math.min(hi, Math.max(lo, cr)));
+                };
+                const rxArr = spine.map(s => s.rx);
+                const ryArr = spine.map(s => s.ry);
+                const smoothSpine = [];
+                for (let k = 0; k <= targetSamples; k++) {
+                    const tNorm = k / targetSamples;
+                    smoothSpine.push({
+                        pos: posCurve.getPoint(tNorm),
+                        rx: sampleScalar(rxArr, tNorm),
+                        ry: sampleScalar(ryArr, tNorm)
+                    });
+                }
+                spine.length = 0;
+                spine.push(...smoothSpine);
+            }
+
+            // Auto-round blunt open-cut ends (rx/ry > 0.035) with smooth hemispherical dome rings unless flatCaps: true
+            if (opts.flatCaps !== true && spine.length >= 2) {
+                const s0 = spine[0];
+                const s1 = spine[1];
+                const startDir = new THREE.Vector3().subVectors(s0.pos, s1.pos);
+                if (startDir.lengthSq() > 1e-10) startDir.normalize(); else startDir.set(0, -1, 0);
+                const r0Avg = 0.5 * (s0.rx + s0.ry);
+                if (r0Avg > 0.035) {
+                    const b1 = { pos: s0.pos.clone().addScaledVector(startDir, r0Avg * 0.30), rx: s0.rx * 0.74, ry: s0.ry * 0.74 };
+                    const b2 = { pos: s0.pos.clone().addScaledVector(startDir, r0Avg * 0.54), rx: s0.rx * 0.38, ry: s0.ry * 0.38 };
+                    spine.unshift(b2, b1);
+                }
+
+                const sLast = spine[spine.length - 1];
+                const sPrev = spine[spine.length - 2];
+                const endDir = new THREE.Vector3().subVectors(sLast.pos, sPrev.pos);
+                if (endDir.lengthSq() > 1e-10) endDir.normalize(); else endDir.set(0, 1, 0);
+                const rEndAvg = 0.5 * (sLast.rx + sLast.ry);
+                if (rEndAvg > 0.035) {
+                    const e1 = { pos: sLast.pos.clone().addScaledVector(endDir, rEndAvg * 0.30), rx: sLast.rx * 0.74, ry: sLast.ry * 0.74 };
+                    const e2 = { pos: sLast.pos.clone().addScaledVector(endDir, rEndAvg * 0.54), rx: sLast.rx * 0.38, ry: sLast.ry * 0.38 };
+                    spine.push(e1, e2);
+                }
+            }
+
+            const N = spine.length;
+            const tangents = [];
+            for (let i = 0; i < N; i++) {
+                const prev = spine[Math.max(0, i - 1)].pos;
+                const next = spine[Math.min(N - 1, i + 1)].pos;
+                const tan = new THREE.Vector3().subVectors(next, prev);
+                if (tan.lengthSq() < 1e-10) tan.set(0, 1, 0);
+                else tan.normalize();
+                tangents.push(tan);
+            }
+
+            // Parallel-transport frames so curved sweeps (like bananas, horns, handles) never twist or flip
+            const normals = [];
+            const binormals = [];
+            let initUp = new THREE.Vector3(0, 0, 1);
+            if (Math.abs(tangents[0].dot(initUp)) > 0.92) initUp.set(1, 0, 0);
+            let curN = new THREE.Vector3().crossVectors(initUp, tangents[0]).normalize();
+            let curB = new THREE.Vector3().crossVectors(tangents[0], curN).normalize();
+            normals.push(curN.clone());
+            binormals.push(curB.clone());
+
+            for (let i = 1; i < N; i++) {
+                const prevT = tangents[i - 1];
+                const curT = tangents[i];
+                const axis = new THREE.Vector3().crossVectors(prevT, curT);
+                if (axis.lengthSq() > 1e-10) {
+                    axis.normalize();
+                    const angle = Math.acos(Math.max(-1, Math.min(1, prevT.dot(curT))));
+                    curN = curN.clone().applyAxisAngle(axis, angle).normalize();
+                }
+                curB = new THREE.Vector3().crossVectors(curT, curN).normalize();
+                curN = new THREE.Vector3().crossVectors(curB, curT).normalize();
+                normals.push(curN);
+                binormals.push(curB);
+            }
+
+            const positions = [];
+            const uvs = [];
+            const indices = [];
+            const ringStride = radialSegments + 1;
+
+            for (let i = 0; i < N; i++) {
+                const v = i / (N - 1);
+                const { pos, rx, ry } = spine[i];
+                const nVec = normals[i];
+                const bVec = binormals[i];
+                for (let j = 0; j <= radialSegments; j++) {
+                    const u = j / radialSegments;
+                    const theta = u * Math.PI * 2;
+                    const ct = Math.cos(theta);
+                    const st = Math.sin(theta);
+                    positions.push(
+                        pos.x + ct * rx * nVec.x + st * ry * bVec.x,
+                        pos.y + ct * rx * nVec.y + st * ry * bVec.y,
+                        pos.z + ct * rx * nVec.z + st * ry * bVec.z
+                    );
+                    uvs.push(u, v);
+                }
+            }
+
+            for (let i = 0; i < N - 1; i++) {
+                for (let j = 0; j < radialSegments; j++) {
+                    const a = i * ringStride + j;
+                    const b = (i + 1) * ringStride + j;
+                    const c = (i + 1) * ringStride + (j + 1);
+                    const d = i * ringStride + (j + 1);
+                    indices.push(a, b, d);
+                    indices.push(b, c, d);
+                }
+            }
+
+            // Start cap
+            const startCapOut = opts.flatCaps === true ? 0 : (0.32 * (spine[0].rx + spine[0].ry) * 0.5);
+            const startPole = spine[0].pos.clone().addScaledVector(tangents[0], -startCapOut);
+            const startCenterIdx = positions.length / 3;
+            positions.push(startPole.x, startPole.y, startPole.z);
+            uvs.push(0.5, 0.0);
+            for (let j = 0; j < radialSegments; j++) {
+                indices.push(startCenterIdx, j + 1, j);
+            }
+
+            // End cap
+            const endCapOut = opts.flatCaps === true ? 0 : (0.32 * (spine[N - 1].rx + spine[N - 1].ry) * 0.5);
+            const endPole = spine[N - 1].pos.clone().addScaledVector(tangents[N - 1], endCapOut);
+            const endCenterIdx = positions.length / 3;
+            const lastRingOffset = (N - 1) * ringStride;
+            positions.push(endPole.x, endPole.y, endPole.z);
+            uvs.push(0.5, 1.0);
+            for (let j = 0; j < radialSegments; j++) {
+                indices.push(endCenterIdx, lastRingOffset + j, lastRingOffset + j + 1);
+            }
+
+            const geom = new THREE.BufferGeometry();
+            geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+            geom.setIndex(indices);
+            geom.computeVertexNormals();
+            // Self-alias .geometry so both `const geo = createCappedSweep(...)` AND `const { geometry } = createCappedSweep(...)` work!
+            try { Object.defineProperty(geom, 'geometry', { value: geom, configurable: true }); } catch (_) {}
+            return geom;
+        },
+
+        createTaperedTube(points, options = {}) {
+            return this.createCappedSweep(points, options);
+        },
+
+        createSweptTube(points, options = {}) {
+            return this.createCappedSweep(points, options);
+        },
+
         createCappedTube(curveOrRadius, tubularSegmentsOrHeight = 64, radiusOrMat = 0.1, radialSegments = 16, closed = false, targetScene = null) {
             // Handle numeric cylinder / capped tube invocation: helpers.createCappedTube(radius, height, material, scene)
             if (typeof curveOrRadius === 'number') {
@@ -8610,11 +14313,69 @@ const ThreeStudio = {
                 return cylGeom;
             }
 
-            const curve = curveOrRadius;
-            const tubularSegments = typeof tubularSegmentsOrHeight === 'number' ? tubularSegmentsOrHeight : 64;
-            const radius = typeof radiusOrMat === 'number' ? radiusOrMat : 0.1;
-            const tubeGeom = new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, closed);
-            if (closed) {
+            // Handle variable-radius point objects passed to createCappedTube
+            if (Array.isArray(curveOrRadius) && curveOrRadius.length >= 2 && curveOrRadius[0] && !curveOrRadius[0].isVector3 && (curveOrRadius[0].r !== undefined || curveOrRadius[0].radius !== undefined)) {
+                const opts = (typeof radiusOrMat === 'object' && radiusOrMat !== null) ? radiusOrMat : (typeof tubularSegmentsOrHeight === 'object' && tubularSegmentsOrHeight !== null ? tubularSegmentsOrHeight : {});
+                return this.createCappedSweep(curveOrRadius, opts);
+            }
+
+            // Convert Array of points ([Vector3, ...] or [{x,y,z}, ...] or [[x,y,z], ...]) into a THREE.Curve automatically!
+            let curve = curveOrRadius;
+            if (Array.isArray(curveOrRadius)) {
+                const vecs = curveOrRadius.map(p => {
+                    if (p && p.isVector3) return p.clone();
+                    if (Array.isArray(p)) return new THREE.Vector3(Number(p[0]) || 0, Number(p[1]) || 0, Number(p[2]) || 0);
+                    if (p && typeof p === 'object') return new THREE.Vector3(Number(p.x) || 0, Number(p.y) || 0, Number(p.z) || 0);
+                    return new THREE.Vector3();
+                });
+                if (vecs.length < 2) {
+                    return new THREE.CylinderGeometry(0.1, 0.1, 0.5, 16);
+                } else if (vecs.length === 2) {
+                    curve = new THREE.LineCurve3(vecs[0], vecs[1]);
+                } else {
+                    curve = new THREE.CatmullRomCurve3(vecs);
+                }
+            }
+
+            if (!curve || typeof curve.getPoint !== 'function') {
+                return new THREE.CylinderGeometry(0.1, 0.1, 0.5, 16);
+            }
+
+            // Smart signature resolution:
+            // Standard: (curve, tubularSegments = 64, radius = 0.1, radialSegments = 16, closed = false)
+            // LLM shorthand: (curveOrPts, radiusFloat, { radialSegments, tubularSegments, closed })
+            let tubularSegments = 64;
+            let radius = 0.1;
+            let radSegs = 16;
+            let isClosed = Boolean(closed);
+
+            if (typeof tubularSegmentsOrHeight === 'object' && tubularSegmentsOrHeight !== null) {
+                const o = tubularSegmentsOrHeight;
+                tubularSegments = Math.max(4, Math.floor(o.tubularSegments || o.segments || 48));
+                radius = typeof o.radius === 'number' ? o.radius : 0.1;
+                radSegs = Math.max(6, Math.floor(o.radialSegments || 20));
+                isClosed = Boolean(o.closed);
+            } else if (typeof tubularSegmentsOrHeight === 'number' && (!Number.isInteger(tubularSegmentsOrHeight) || tubularSegmentsOrHeight < 4) &&
+                       (radiusOrMat === undefined || typeof radiusOrMat === 'object')) {
+                // 2nd arg is float radius, e.g. createCappedTube(pts, 0.07, { radialSegments: 24 })
+                radius = Math.max(0.002, tubularSegmentsOrHeight);
+                const o = (typeof radiusOrMat === 'object' && radiusOrMat !== null) ? radiusOrMat : {};
+                tubularSegments = Math.max(4, Math.floor(o.tubularSegments || o.segments || (Array.isArray(curveOrRadius) && curveOrRadius.length === 2 ? 8 : 48)));
+                radSegs = Math.max(6, Math.floor(o.radialSegments || (typeof radialSegments === 'number' ? radialSegments : 20)));
+                if (o.closed !== undefined) isClosed = Boolean(o.closed);
+            } else {
+                tubularSegments = typeof tubularSegmentsOrHeight === 'number' ? Math.max(4, Math.floor(tubularSegmentsOrHeight)) : 64;
+                radius = typeof radiusOrMat === 'number' ? Math.max(0.002, radiusOrMat) : 0.1;
+                if (typeof radialSegments === 'object' && radialSegments !== null) {
+                    radSegs = Math.max(6, Math.floor(radialSegments.radialSegments || 16));
+                    if (radialSegments.closed !== undefined) isClosed = Boolean(radialSegments.closed);
+                } else {
+                    radSegs = typeof radialSegments === 'number' ? Math.max(6, Math.floor(radialSegments)) : 16;
+                }
+            }
+
+            const tubeGeom = new THREE.TubeGeometry(curve, tubularSegments, radius, radSegs, isClosed);
+            if (isClosed) {
                 tubeGeom.computeVertexNormals();
                 return tubeGeom;
             }
@@ -8624,10 +14385,10 @@ const ThreeStudio = {
                 const p0 = curve.getPointAt(0);
                 const p1 = curve.getPointAt(1);
 
-                const cap0 = new THREE.SphereGeometry(radius, radialSegments, Math.max(4, Math.floor(radialSegments / 2)));
+                const cap0 = new THREE.SphereGeometry(radius, radSegs, Math.max(4, Math.floor(radSegs / 2)));
                 cap0.translate(p0.x, p0.y, p0.z);
 
-                const cap1 = new THREE.SphereGeometry(radius, radialSegments, Math.max(4, Math.floor(radialSegments / 2)));
+                const cap1 = new THREE.SphereGeometry(radius, radSegs, Math.max(4, Math.floor(radSegs / 2)));
                 cap1.translate(p1.x, p1.y, p1.z);
 
                 if (THREE.BufferGeometryUtils && typeof THREE.BufferGeometryUtils.mergeBufferGeometries === 'function') {
@@ -8870,37 +14631,180 @@ const ThreeStudio = {
         /**
          * Samples pixel RGB color from the input photo or image.
          */
-        sampleColor(inputImage, u = 0.5, v = 0.5) {
-            try {
-                const src = inputImage || (typeof getLastUploadedPhoto === 'function' ? getLastUploadedPhoto() : window.__lastUploadedImage);
-                if (!src || typeof document === 'undefined') return new THREE.Color(0xC41E3E);
-
-                if (!ThreeStudio._sampleCanvas) {
-                    ThreeStudio._sampleCanvas = document.createElement('canvas');
-                    ThreeStudio._sampleCtx = ThreeStudio._sampleCanvas.getContext('2d', { willReadFrequently: true });
+        _findReadyImageElement(src) {
+            if (!src || typeof document === 'undefined') return null;
+            if (ThreeStudio._cachedSampleImg && ThreeStudio._cachedSampleImg.src === src && ThreeStudio._cachedSampleImg.complete && ThreeStudio._cachedSampleImg.naturalWidth > 0) {
+                return ThreeStudio._cachedSampleImg;
+            }
+            const domImgs = document.querySelectorAll('.user-msg-attachment img, .message.user img, #attachment-thumb, .msg-user img');
+            for (let i = domImgs.length - 1; i >= 0; i--) {
+                const el = domImgs[i];
+                if (el && el.src === src && el.complete && el.naturalWidth > 0) {
+                    ThreeStudio._cachedSampleImg = el;
+                    return el;
                 }
-                if (ThreeStudio._cachedSampleImg && ThreeStudio._cachedSampleImg.src === src && ThreeStudio._cachedSampleImg.complete) {
-                    const w = ThreeStudio._sampleCanvas.width;
-                    const h = ThreeStudio._sampleCanvas.height;
-                    const px = Math.min(w - 1, Math.max(0, Math.floor(u * w)));
-                    const py = Math.min(h - 1, Math.max(0, Math.floor(v * h)));
-                    const pixel = ThreeStudio._sampleCtx.getImageData(px, py, 1, 1).data;
-                    return new THREE.Color(pixel[0] / 255, pixel[1] / 255, pixel[2] / 255);
-                } else if (typeof src === 'string' && src.startsWith('data:image/')) {
-                    const img = new Image();
-                    img.crossOrigin = 'anonymous';
-                    img.onload = () => {
-                        ThreeStudio._sampleCanvas.width = img.naturalWidth || 256;
-                        ThreeStudio._sampleCanvas.height = img.naturalHeight || 256;
-                        ThreeStudio._sampleCtx.drawImage(img, 0, 0);
-                        ThreeStudio._cachedSampleImg = img;
-                    };
-                    img.src = src;
+            }
+            return null;
+        },
+
+        _ensureSampleCanvas(inputImage) {
+            const src = inputImage || (typeof getLastUploadedPhoto === 'function' ? getLastUploadedPhoto() : window.__lastUploadedImage);
+            if (!src || typeof document === 'undefined') return null;
+            if (!ThreeStudio._sampleCanvas) {
+                ThreeStudio._sampleCanvas = document.createElement('canvas');
+                ThreeStudio._sampleCtx = ThreeStudio._sampleCanvas.getContext('2d', { willReadFrequently: true });
+            }
+            const readyImg = this._findReadyImageElement(src);
+            if (readyImg) {
+                const iw = readyImg.naturalWidth || 256;
+                const ih = readyImg.naturalHeight || 256;
+                if (ThreeStudio._sampleDrawnSrc !== src || ThreeStudio._sampleCanvas.width !== iw) {
+                    ThreeStudio._sampleCanvas.width = iw;
+                    ThreeStudio._sampleCanvas.height = ih;
+                    ThreeStudio._sampleCtx.drawImage(readyImg, 0, 0);
+                    ThreeStudio._sampleDrawnSrc = src;
+                }
+                return { ctx: ThreeStudio._sampleCtx, iw, ih, src };
+            }
+            if (typeof src === 'string' && src.startsWith('data:image/') && ThreeStudio._pendingSampleSrc !== src) {
+                ThreeStudio._pendingSampleSrc = src;
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                img.onload = () => {
+                    ThreeStudio._sampleCanvas.width = img.naturalWidth || 256;
+                    ThreeStudio._sampleCanvas.height = img.naturalHeight || 256;
+                    ThreeStudio._sampleCtx.drawImage(img, 0, 0);
+                    ThreeStudio._sampleDrawnSrc = src;
+                    ThreeStudio._cachedSampleImg = img;
+                    ThreeStudio._pendingSampleSrc = '';
+                    if (ThreeStudio.currentCode && ThreeStudio._reloadAfterImageDecode !== src) {
+                        ThreeStudio._reloadAfterImageDecode = src;
+                        ThreeStudio.loadModelCode(ThreeStudio.currentCode);
+                    }
+                };
+                img.src = src;
+            }
+            return null;
+        },
+
+        _readPatchRGB(ctx, iw, ih, u, v, halfPatch = 1) {
+            const clU = Math.max(0, Math.min(1, Number(u) || 0));
+            const clV = Math.max(0, Math.min(1, Number(v) || 0));
+            const cx = Math.min(iw - 1, Math.max(0, Math.floor(clU * iw)));
+            const cy = Math.min(ih - 1, Math.max(0, Math.floor(clV * ih)));
+            const x0 = Math.max(0, cx - halfPatch);
+            const y0 = Math.max(0, cy - halfPatch);
+            const w = Math.min(iw - x0, halfPatch * 2 + 1);
+            const h = Math.min(ih - y0, halfPatch * 2 + 1);
+            const data = ctx.getImageData(x0, y0, w, h).data;
+            let r = 0, g = 0, b = 0, n = 0;
+            for (let i = 0; i < data.length; i += 4) {
+                r += data[i]; g += data[i + 1]; b += data[i + 2]; n++;
+            }
+            return n > 0 ? [r / (255 * n), g / (255 * n), b / (255 * n)] : [0.9, 0.9, 0.9];
+        },
+
+        _measureCornerBackground(ctx, iw, ih) {
+            const corners = [
+                this._readPatchRGB(ctx, iw, ih, 0.03, 0.03, 2),
+                this._readPatchRGB(ctx, iw, ih, 0.97, 0.03, 2),
+                this._readPatchRGB(ctx, iw, ih, 0.03, 0.97, 2),
+                this._readPatchRGB(ctx, iw, ih, 0.97, 0.97, 2)
+            ];
+            const mean = [
+                (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) * 0.25,
+                (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) * 0.25,
+                (corners[0][2] + corners[1][2] + corners[2][2]) * 0.25 + corners[3][2] * 0.25
+            ];
+            let maxDev = 0;
+            for (const c of corners) {
+                const d = Math.hypot(c[0] - mean[0], c[1] - mean[1], c[2] - mean[2]);
+                if (d > maxDev) maxDev = d;
+            }
+            return { rgb: mean, uniform: maxDev < 0.32 };
+        },
+
+        sampleBackgroundColor(inputImage) {
+            try {
+                const state = this._ensureSampleCanvas(inputImage);
+                if (state) {
+                    const bg = this._measureCornerBackground(state.ctx, state.iw, state.ih);
+                    return new THREE.Color(bg.rgb[0], bg.rgb[1], bg.rgb[2]);
+                }
+            } catch (e) {}
+            return new THREE.Color(0xf2f2f2);
+        },
+
+        sampleRegionColor(inputImage, uMin = 0.2, vMin = 0.2, uMax = 0.8, vMax = 0.8) {
+            try {
+                const state = this._ensureSampleCanvas(inputImage);
+                if (state) {
+                    const bg = this._measureCornerBackground(state.ctx, state.iw, state.ih);
+                    let fgR = 0, fgG = 0, fgB = 0, fgN = 0;
+                    let allR = 0, allG = 0, allB = 0, allN = 0;
+                    const steps = 7;
+                    for (let iu = 0; iu < steps; iu++) {
+                        for (let iv = 0; iv < steps; iv++) {
+                            const uu = uMin + ((iu + 0.5) / steps) * (uMax - uMin);
+                            const vv = vMin + ((iv + 0.5) / steps) * (vMax - vMin);
+                            const rgb = this._readPatchRGB(state.ctx, state.iw, state.ih, uu, vv, 1);
+                            allR += rgb[0]; allG += rgb[1]; allB += rgb[2]; allN++;
+                            const distBg = Math.hypot(rgb[0] - bg.rgb[0], rgb[1] - bg.rgb[1], rgb[2] - bg.rgb[2]);
+                            if (!bg.uniform || distBg > 0.10) {
+                                fgR += rgb[0]; fgG += rgb[1]; fgB += rgb[2]; fgN++;
+                            }
+                        }
+                    }
+                    if (fgN > 0) return new THREE.Color(fgR / fgN, fgG / fgN, fgB / fgN);
+                    if (allN > 0) return new THREE.Color(allR / allN, allG / allN, allB / allN);
+                }
+            } catch (e) {}
+            return new THREE.Color(0xd6d3d1);
+        },
+
+        sampleColor(inputImage, u = 0.5, v = 0.5, options = {}) {
+            try {
+                const state = this._ensureSampleCanvas(inputImage);
+                if (state) {
+                    const clU = Math.max(0, Math.min(1, Number(u) || 0));
+                    const clV = Math.max(0, Math.min(1, Number(v) || 0));
+                    let rgb = this._readPatchRGB(state.ctx, state.iw, state.ih, clU, clV, 2);
+
+                    // If caller sampled an interior coordinate (0.07..0.93 — aiming for an object part like a stem/tip)
+                    // and accidentally hit uniform background, spiral outward up to ±10% to snap onto foreground!
+                    const isInterior = (clU > 0.07 && clU < 0.93 && clV > 0.07 && clV < 0.93);
+                    if (isInterior && (!options || options.allowBackground !== true)) {
+                        const bg = this._measureCornerBackground(state.ctx, state.iw, state.ih);
+                        const distToBg = Math.hypot(rgb[0] - bg.rgb[0], rgb[1] - bg.rgb[1], rgb[2] - bg.rgb[2]);
+                        if (bg.uniform && distToBg < 0.09) {
+                            const radii = [0.02, 0.04, 0.06, 0.08, 0.10];
+                            let foundFg = null;
+                            for (const rad of radii) {
+                                let accR = 0, accG = 0, accB = 0, hits = 0;
+                                for (let k = 0; k < 12; k++) {
+                                    const ang = (k / 12) * Math.PI * 2;
+                                    const su = clU + Math.cos(ang) * rad;
+                                    const sv = clV + Math.sin(ang) * rad;
+                                    if (su < 0.02 || su > 0.98 || sv < 0.02 || sv > 0.98) continue;
+                                    const cand = this._readPatchRGB(state.ctx, state.iw, state.ih, su, sv, 1);
+                                    if (Math.hypot(cand[0] - bg.rgb[0], cand[1] - bg.rgb[1], cand[2] - bg.rgb[2]) > 0.12) {
+                                        accR += cand[0]; accG += cand[1]; accB += cand[2]; hits++;
+                                    }
+                                }
+                                if (hits > 0) {
+                                    foundFg = [accR / hits, accG / hits, accB / hits];
+                                    break;
+                                }
+                            }
+                            if (foundFg) rgb = foundFg;
+                        }
+                    }
+                    return new THREE.Color(rgb[0], rgb[1], rgb[2]);
                 }
             } catch(e) {
                 console.warn('[3D Studio sampleColor]', e);
             }
-            return new THREE.Color(0xC41E3E);
+            return new THREE.Color(0xe5e5e5);
         },
 
         /**
@@ -8911,28 +14815,36 @@ const ThreeStudio = {
             canvas.width = 512;
             canvas.height = 512;
             const ctx = canvas.getContext('2d');
-            ctx.fillStyle = '#C41E3E';
+            ctx.fillStyle = '#e5e5e5';
             ctx.fillRect(0, 0, 512, 512);
 
             const texture = new THREE.CanvasTexture(canvas);
             texture.wrapS = options.wrapS !== undefined ? options.wrapS : THREE.ClampToEdgeWrapping;
             texture.wrapT = options.wrapT !== undefined ? options.wrapT : THREE.ClampToEdgeWrapping;
 
+            const drawCropped = (img) => {
+                const iw = img.naturalWidth || 512;
+                const ih = img.naturalHeight || 512;
+                const sx = Math.max(0, uMin * iw);
+                const sy = Math.max(0, vMin * ih);
+                const sw = Math.max(1, (uMax - uMin) * iw);
+                const sh = Math.max(1, (vMax - vMin) * ih);
+                canvas.width = Math.min(1024, Math.max(64, Math.round(sw)));
+                canvas.height = Math.min(1024, Math.max(64, Math.round(sh)));
+                ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+                texture.needsUpdate = true;
+            };
+
             const src = inputImage || (typeof getLastUploadedPhoto === 'function' ? getLastUploadedPhoto() : window.__lastUploadedImage);
-            if (src && typeof src === 'string' && src.startsWith('data:image/')) {
+            const readyImg = this._findReadyImageElement(src);
+            if (readyImg) {
+                drawCropped(readyImg);
+            } else if (src && typeof src === 'string' && src.startsWith('data:image/')) {
                 const img = new Image();
                 img.crossOrigin = 'anonymous';
                 img.onload = () => {
-                    const iw = img.naturalWidth || 512;
-                    const ih = img.naturalHeight || 512;
-                    const sx = Math.max(0, uMin * iw);
-                    const sy = Math.max(0, vMin * ih);
-                    const sw = Math.max(1, (uMax - uMin) * iw);
-                    const sh = Math.max(1, (vMax - vMin) * ih);
-                    canvas.width = Math.min(1024, Math.max(64, sw));
-                    canvas.height = Math.min(1024, Math.max(64, sh));
-                    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-                    texture.needsUpdate = true;
+                    ThreeStudio._cachedSampleImg = img;
+                    drawCropped(img);
                 };
                 img.src = src;
             }
@@ -8942,8 +14854,17 @@ const ThreeStudio = {
         /**
          * Creates and returns a named THREE.Mesh.
          */
-        createPart(name, geometry, material, targetScene) {
-            const mesh = new THREE.Mesh(geometry, material || this.createPBRMaterial());
+        createPart(name, geometryOrMesh, material, targetScene) {
+            let mesh;
+            if (geometryOrMesh && geometryOrMesh.isObject3D) {
+                mesh = geometryOrMesh;
+                if (material && material.isMaterial && mesh.isMesh) mesh.material = material;
+            } else {
+                const geom = (geometryOrMesh && geometryOrMesh.geometry && geometryOrMesh.geometry.isBufferGeometry)
+                    ? geometryOrMesh.geometry
+                    : geometryOrMesh;
+                mesh = new THREE.Mesh(geom, material || this.createPBRMaterial());
+            }
             if (name) mesh.name = name;
             if (targetScene && typeof targetScene.add === 'function') {
                 targetScene.add(mesh);
@@ -8957,15 +14878,20 @@ const ThreeStudio = {
         return new Proxy(target, {
             get(t, prop, receiver) {
                 if (prop in t) {
-                    return t[prop];
-                }
-                return function(...args) {
-                    console.warn(`[3D Studio Helpers] Undefined helper called: helpers.${String(prop)}`, args);
-                    if (args[0] && (args[0].isBufferGeometry || args[0].isGeometry || args[0].isObject3D)) {
-                        return args[0];
+                    const val = t[prop];
+                    if (typeof val === 'function') {
+                        return function(...args) {
+                            const res = val.apply(t, args);
+                            if (res && res.isBufferGeometry && !('geometry' in res)) {
+                                try { Object.defineProperty(res, 'geometry', { value: res, configurable: true }); } catch (_) {}
+                            }
+                            return res;
+                        };
                     }
-                    return null;
-                };
+                    return val;
+                }
+                // Return undefined so standard JS feature checks like `helpers.foo ? helpers.foo() : fallback` work properly!
+                return undefined;
             }
         });
     },
@@ -8986,11 +14912,62 @@ const ThreeStudio = {
 
     postProcessModelGeometries(rootGroup) {
         if (!rootGroup) return;
+
+        // Pass 0: Prune empty 0-vertex ghost meshes & accidental duplicate `createPart(...) + scene.add(mesh)` clones!
+        const emptyMeshes = [];
+        rootGroup.traverse(obj => {
+            if (obj.isMesh && (!obj.children || obj.children.length === 0)) {
+                const posAttr = obj.geometry && obj.geometry.attributes ? obj.geometry.attributes.position : null;
+                if (!posAttr || posAttr.count === 0) {
+                    emptyMeshes.push(obj);
+                }
+            }
+        });
+        for (const em of emptyMeshes) {
+            if (em.parent) em.parent.remove(em);
+        }
+
+        rootGroup.traverse(parent => {
+            if (!parent.children || parent.children.length < 2) return;
+            const byKey = new Map();
+            for (const c of parent.children) {
+                if (!c.isMesh || !c.name || !c.geometry || !c.geometry.attributes?.position) continue;
+                const key = `${c.name}::${c.geometry.uuid || c.geometry.attributes.position.count}`;
+                if (!byKey.has(key)) byKey.set(key, []);
+                byKey.get(key).push(c);
+            }
+            for (const [, list] of byKey.entries()) {
+                if (list.length < 2) continue;
+                const isIdentityTransform = (m) =>
+                    m.position.lengthSq() < 1e-7 &&
+                    Math.abs(m.rotation.x) < 1e-5 && Math.abs(m.rotation.y) < 1e-5 && Math.abs(m.rotation.z) < 1e-5 &&
+                    Math.abs(m.scale.x - 1) < 1e-5 && Math.abs(m.scale.y - 1) < 1e-5 && Math.abs(m.scale.z - 1) < 1e-5;
+                const transformed = list.filter(m => !isIdentityTransform(m));
+                if (transformed.length > 0) {
+                    // Keep the positioned mesh(es) and remove untransformed (0,0,0) duplicate(s) from redundant createPart() calls!
+                    for (const m of list) {
+                        if (isIdentityTransform(m) && m.parent) {
+                            console.log(`[3D Studio Healer] Removed redundant origin-clone of "${m.name}"`);
+                            m.parent.remove(m);
+                        }
+                    }
+                } else {
+                    // All copies sit at the exact same transform — keep the first, remove z-fighting duplicates!
+                    for (let i = 1; i < list.length; i++) {
+                        if (list[i].parent) {
+                            console.log(`[3D Studio Healer] Removed overlapping duplicate of "${list[i].name}"`);
+                            list[i].parent.remove(list[i]);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Pass A: Weld vertices, smooth normals, double-sided PBR materials
         rootGroup.traverse(child => {
             if (child.isMesh && child.geometry) {
                 let geom = child.geometry;
 
-                // 1. Auto-weld duplicate/split vertices to seal cracks and holes
                 if (typeof THREE.BufferGeometryUtils !== 'undefined' && typeof THREE.BufferGeometryUtils.mergeVertices === 'function') {
                     try {
                         const welded = THREE.BufferGeometryUtils.mergeVertices(geom, 1e-4);
@@ -9003,12 +14980,11 @@ const ThreeStudio = {
                     }
                 }
 
-                // 2. Compute smooth vertex normals
                 try {
                     geom.computeVertexNormals();
+                    geom.computeBoundingBox();
                 } catch(e) {}
 
-                // 3. Ensure double-sided material rendering
                 if (child.material) {
                     const mats = Array.isArray(child.material) ? child.material : [child.material];
                     mats.forEach(m => {
@@ -9021,6 +14997,135 @@ const ThreeStudio = {
                 child.receiveShadow = true;
             }
         });
+
+        // Helper: sample up to maxSamples transformed vertices of a sibling mesh in parent-group coordinates
+        const sampleLocalVerts = (mesh, maxSamples = 260) => {
+            const pts = [];
+            const posAttr = mesh.geometry && mesh.geometry.attributes ? mesh.geometry.attributes.position : null;
+            if (!posAttr || posAttr.count === 0) return pts;
+            mesh.updateMatrix();
+            const mat4 = mesh.matrix;
+            const stride = Math.max(1, Math.floor(posAttr.count / maxSamples));
+            for (let i = 0; i < posAttr.count; i += stride) {
+                pts.push(new THREE.Vector3(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i)).applyMatrix4(mat4));
+            }
+            if ((posAttr.count - 1) % stride !== 0) {
+                const last = posAttr.count - 1;
+                pts.push(new THREE.Vector3(posAttr.getX(last), posAttr.getY(last), posAttr.getZ(last)).applyMatrix4(mat4));
+            }
+            return pts;
+        };
+
+        const isBackdropName = (n) => /(?:^|_|-)(?:board|floor|ground|wall|backdrop|background|plane|table|baseplate)(?:$|_|-)/i.test(n || '');
+        const isAttachmentName = (n) => /(?:^|_|-)(?:stem|tip|cap|knob|handle|spout|leaf|neck|stalk|finial|lid|ear|nose|tail|top)(?:$|_|-)/i.test(n || '');
+
+        // Pass B: Heal Double-Translated Tube/Sweep Parts & Snap Detached Sibling Attachments onto Parent Body
+        rootGroup.traverse(grp => {
+            if (!grp.children || grp.children.length < 2) return;
+            // Only inspect single-object assembly groups whose direct children are Meshes (not multi-object scene containers)
+            const directSubGroups = grp.children.filter(c => c.isGroup && !c.isMesh);
+            const directMeshes = grp.children.filter(c => c.isMesh && c.geometry && !isBackdropName(c.name));
+            if (directSubGroups.length > 0 || directMeshes.length < 2) return;
+
+            // Identify primary body mesh (explicit *_body name or largest bounding-box diagonal)
+            let bodyMesh = directMeshes.find(m => /(?:^|_|-)(?:body|hull|torso|vessel|shell|main|trunk)(?:$|_|-)/i.test(m.name || ''));
+            let maxDiag = 0;
+            for (const m of directMeshes) {
+                m.geometry.computeBoundingBox();
+                const sz = m.geometry.boundingBox ? m.geometry.boundingBox.getSize(new THREE.Vector3()).multiply(m.scale).length() : 0;
+                if (sz > maxDiag) {
+                    maxDiag = sz;
+                    if (!bodyMesh) bodyMesh = m;
+                }
+            }
+            if (!bodyMesh || maxDiag <= 1e-4) return;
+
+            const bodyVerts = sampleLocalVerts(bodyMesh, 320);
+            if (bodyVerts.length === 0) return;
+            const bodyCenter = new THREE.Vector3();
+            for (const v of bodyVerts) bodyCenter.add(v);
+            bodyCenter.multiplyScalar(1 / bodyVerts.length);
+
+            for (const att of directMeshes) {
+                if (att === bodyMesh) continue;
+                att.geometry.computeBoundingBox();
+                const gBox = att.geometry.boundingBox;
+                if (!gBox) continue;
+                const geomCenter = gBox.getCenter(new THREE.Vector3());
+                const attDiag = gBox.getSize(new THREE.Vector3()).multiply(att.scale).length();
+                if (attDiag > maxDiag * 0.75) continue;
+
+                // Measure current minimum vertex-to-vertex surface gap to bodyMesh
+                const minSurfaceGap = () => {
+                    const attVerts = sampleLocalVerts(att, 120);
+                    let bestDist = Infinity, bestAtt = null, bestBody = null;
+                    for (const va of attVerts) {
+                        for (const vb of bodyVerts) {
+                            const d = va.distanceTo(vb);
+                            if (d < bestDist) {
+                                bestDist = d;
+                                bestAtt = va;
+                                bestBody = vb;
+                            }
+                        }
+                    }
+                    return { dist: bestDist, vAtt: bestAtt, vBody: bestBody };
+                };
+
+                let gapInfo = minSurfaceGap();
+
+                // 1. Undo Double-Translation: geometry vertices were already built at offset `geomCenter`
+                //    AND `att.position` pushed it a second time in the same direction!
+                if (gapInfo.dist > maxDiag * 0.05 && geomCenter.length() > maxDiag * 0.10 && att.position.length() > maxDiag * 0.10) {
+                    const align = geomCenter.clone().normalize().dot(att.position.clone().normalize());
+                    if (align > 0.65) {
+                        const savedPos = att.position.clone();
+                        att.position.set(0, 0, 0);
+                        const zeroGap = minSurfaceGap();
+                        if (zeroGap.dist < gapInfo.dist * 0.55) {
+                            console.log(`[3D Studio Healer] Removed double-translation on "${att.name}" (gap ${gapInfo.dist.toFixed(3)} -> ${zeroGap.dist.toFixed(3)})`);
+                            gapInfo = zeroGap;
+                        } else {
+                            att.position.copy(savedPos);
+                        }
+                    }
+                }
+
+                // 2. Snap still-detached semantic attachments (stems, tips, handles, caps) flush + 5% embedded into body
+                if (isAttachmentName(att.name) && gapInfo.dist > maxDiag * 0.025 && gapInfo.vAtt && gapInfo.vBody) {
+                    const delta = new THREE.Vector3().subVectors(gapInfo.vBody, gapInfo.vAtt);
+                    const inward = new THREE.Vector3().subVectors(bodyCenter, gapInfo.vBody);
+                    if (inward.lengthSq() > 1e-8) {
+                        inward.normalize().multiplyScalar(Math.min(attDiag * 0.15, maxDiag * 0.02));
+                        delta.add(inward);
+                    }
+                    att.position.add(delta);
+                    att.updateMatrix();
+                    console.log(`[3D Studio Healer] Snapped detached attachment "${att.name}" onto "${bodyMesh.name}"`);
+                }
+            }
+        });
+
+        // Pass C: Heal Backdrop/Board Planes That Accidentally Sampled the Center Subject (0.5, 0.5) Instead of Photo Corners
+        try {
+            const state = this.helpers && this.helpers._ensureSampleCanvas ? this.helpers._ensureSampleCanvas(null) : null;
+            if (state) {
+                const bg = this.helpers._measureCornerBackground(state.ctx, state.iw, state.ih);
+                if (bg.uniform) {
+                    rootGroup.traverse(child => {
+                        if (child.isMesh && isBackdropName(child.name) && child.material && !child.material.map && child.material.color) {
+                            const c = child.material.color;
+                            const dist = Math.hypot(c.r - bg.rgb[0], c.g - bg.rgb[1], c.b - bg.rgb[2]);
+                            if (dist > 0.25) {
+                                c.setRGB(bg.rgb[0], bg.rgb[1], bg.rgb[2]);
+                                child.material.needsUpdate = true;
+                                console.log(`[3D Studio Healer] Restored backdrop "${child.name}" color to true photo corner background`);
+                            }
+                        }
+                    });
+                }
+            }
+        } catch (e) {}
     },
 
     init() {
@@ -9077,10 +15182,11 @@ const ThreeStudio = {
         fillLight.position.set(-6, -4, -6);
         this.scene.add(fillLight);
 
-        // Ground Grid
-        this.gridHelper = new THREE.GridHelper(20, 20, 0x3b82f6, 0x334155);
+        // Ground Grid (calm studio slate; updated dynamically by syncViewportTheme)
+        this.gridHelper = new THREE.GridHelper(20, 20, 0x384152, 0x22262e);
         this.gridHelper.position.y = -0.01;
         this.scene.add(this.gridHelper);
+        this.syncViewportTheme();
 
         // Model Group Container
         this.modelGroup = new THREE.Group();
@@ -9132,15 +15238,50 @@ const ThreeStudio = {
 
     animate() {
         requestAnimationFrame(() => this.animate());
+        if (this.modelGroup) {
+            if (this.modelGroup.userData && typeof this.modelGroup.userData.animate === 'function') {
+                try { this.modelGroup.userData.animate(); } catch (_) {}
+            }
+            for (let i = 0; i < this.modelGroup.children.length; i++) {
+                const ch = this.modelGroup.children[i];
+                if (ch && ch.userData && typeof ch.userData.animate === 'function') {
+                    try { ch.userData.animate(); } catch (_) {}
+                }
+            }
+        }
         if (this.controls) this.controls.update();
         if (this.renderer && this.scene && this.camera) {
             this.renderer.render(this.scene, this.camera);
         }
     },
 
+    syncViewportTheme() {
+        if (!this.scene || typeof THREE === 'undefined') return;
+        const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+        if (!this._hasCustomSceneBg) {
+            this.scene.background = new THREE.Color(isLight ? 0xeef0f4 : 0x131519);
+        }
+        if (this.gridHelper) {
+            const wasVisible = this.gridHelper.visible;
+            this.scene.remove(this.gridHelper);
+            if (this.gridHelper.geometry) this.gridHelper.geometry.dispose();
+            this.gridHelper = new THREE.GridHelper(
+                20,
+                20,
+                isLight ? 0xb8c0cc : 0x384152,
+                isLight ? 0xd8dde6 : 0x22262e
+            );
+            this.gridHelper.position.y = -0.01;
+            this.gridHelper.visible = wasVisible;
+            this.scene.add(this.gridHelper);
+        }
+    },
+
     onTabActivated() {
         if (!this.isInitialized) {
             this.init();
+        } else {
+            this.syncViewportTheme();
         }
         setTimeout(() => this.onResize(), 60);
     },
@@ -9964,7 +16105,10 @@ const ThreeStudio = {
 
     toggleInspector() {
         const drawer = document.getElementById('three-inspector-drawer');
-        if (drawer) drawer.classList.toggle('collapsed');
+        if (drawer) {
+            drawer.classList.toggle('collapsed');
+            setTimeout(() => this.onResize(), 260);
+        }
     },
 
     isModelGroupEmpty() {
@@ -10064,8 +16208,21 @@ const ThreeStudio = {
         if (!code) return '';
         let cleaned = code.trim();
 
-        // If markdown code block exists, strip fences
-        cleaned = cleaned.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/\n?```$/, '').trim();
+        // Extract embedded ```javascript / ``` code block even when surrounded by Markdown prose/headings
+        if (cleaned.includes('```')) {
+            const fenceRegex = /```(?:javascript|js|ts|html)?[ \t]*\r?\n([\s\S]*?)(?:```|$)/gi;
+            let fm, bestBlock = '';
+            while ((fm = fenceRegex.exec(cleaned)) !== null) {
+                const candidateBlock = (fm[1] || '').trim();
+                if (candidateBlock.includes('createModel') || candidateBlock.includes('THREE')) {
+                    bestBlock = candidateBlock;
+                    break;
+                }
+                if (!bestBlock && candidateBlock.length > 0) bestBlock = candidateBlock;
+            }
+            if (bestBlock) cleaned = bestBlock;
+            else cleaned = cleaned.replace(/^```[a-zA-Z0-9_-]*\r?\n?/, '').replace(/\r?\n?```$/, '').trim();
+        }
 
         // If it's a full HTML document or contains <script> tags, extract the Three.js script body
         if (cleaned.includes('<script') || cleaned.includes('<!DOCTYPE') || cleaned.includes('<html')) {
@@ -10265,6 +16422,56 @@ const ThreeStudio = {
                 if (prop === 'LineCurve' && target.LineCurve3) return target.LineCurve3;
                 if (prop === 'Geometry' && target.BufferGeometry) return target.BufferGeometry;
 
+                // Polyfill THREE.CapsuleGeometry (introduced in Three.js r139, missing in r128!)
+                if (prop === 'CapsuleGeometry' || prop === 'CapsuleBufferGeometry') {
+                    if (typeof target[prop] === 'function') return target[prop];
+                    return function(radius = 1, length = 1, capSegments = 8, radialSegments = 16) {
+                        const r = Math.max(1e-4, Number(radius) || 1);
+                        const len = Math.max(0, Number(length) || 0);
+                        const capSegs = Math.max(4, Math.floor(Number(capSegments) || 8));
+                        const radSegs = Math.max(8, Math.floor(Number(radialSegments) || 16));
+                        const halfLen = len * 0.5;
+                        const profile = [];
+                        for (let i = 0; i <= capSegs; i++) {
+                            const a = -Math.PI * 0.5 + (i / capSegs) * (Math.PI * 0.5);
+                            profile.push(new THREE.Vector2(i === 0 ? 0 : Math.cos(a) * r, -halfLen + Math.sin(a) * r));
+                        }
+                        for (let i = 0; i <= capSegs; i++) {
+                            const a = (i / capSegs) * (Math.PI * 0.5);
+                            if (i === 0 && len <= 1e-6) continue;
+                            profile.push(new THREE.Vector2(i === capSegs ? 0 : Math.cos(a) * r, halfLen + Math.sin(a) * r));
+                        }
+                        const ctor = target.LatheBufferGeometry || target.LatheGeometry;
+                        const geom = new ctor(profile, radSegs);
+                        geom.computeVertexNormals();
+                        return geom;
+                    };
+                }
+
+                // Polyfill THREE.RoundedBoxGeometry via helpers.createRoundedBox
+                if (prop === 'RoundedBoxGeometry') {
+                    if (typeof target.RoundedBoxGeometry === 'function') return target.RoundedBoxGeometry;
+                    return function(width = 1, height = 1, depth = 1, segments = 4, radius = 0.08) {
+                        return ThreeStudio.helpers.createRoundedBox(width, height, depth, radius, segments);
+                    };
+                }
+
+                // Route MeshStandardMaterial with clearcoat/transmission/sheen/ior to MeshPhysicalMaterial in r128
+                if (prop === 'MeshStandardMaterial' && typeof target.MeshPhysicalMaterial === 'function') {
+                    return function(params) {
+                        if (params && typeof params === 'object' &&
+                            (params.clearcoat !== undefined || params.clearcoatRoughness !== undefined ||
+                             params.transmission !== undefined || params.ior !== undefined ||
+                             params.sheen !== undefined || params.thickness !== undefined)) {
+                            const cleanedParams = Object.assign({}, params);
+                            delete cleanedParams.thickness;
+                            delete cleanedParams.specularIntensity;
+                            return new target.MeshPhysicalMaterial(cleanedParams);
+                        }
+                        return new target.MeshStandardMaterial(params);
+                    };
+                }
+
                 // Auto-close open Lathe profiles to prevent holes
                 if (prop === 'LatheGeometry' || prop === 'LatheBufferGeometry') {
                     return function(points, segments, phiStart, phiLength) {
@@ -10335,7 +16542,7 @@ const ThreeStudio = {
 
         try {
             const runner = new Function(
-                '__studioScene', '__studioThree', '__studioInputImage', '__studioHelpers', 'document', 'window', 'requestAnimationFrame',
+                '__studioScene', '__studioThree', '__studioInputImage', '__studioHelpers', 'document', 'window', 'requestAnimationFrame', '__reportRuntimeErr',
                 `
                 try {
                     ${threeInjection}
@@ -10362,13 +16569,16 @@ const ThreeStudio = {
                     }
                 } catch(e) {
                     console.error('[3D Studio Runtime Error]', e);
-                    if (typeof ThreeStudio !== 'undefined' && ThreeStudio.showErrorNotification) {
-                        ThreeStudio.showErrorNotification('3D Runtime Error: ' + (e.message || e));
-                    }
+                    __reportRuntimeErr(e);
                 }
                 `
             );
-            runner(targetGroup, ThreeProxy, inputPhoto, (this.getSafeHelpers ? this.getSafeHelpers() : this.helpers), fakeDoc, fakeWin, fakeRaf);
+            let runtimeErr = null;
+            runner(targetGroup, ThreeProxy, inputPhoto, (this.getSafeHelpers ? this.getSafeHelpers() : this.helpers), fakeDoc, fakeWin, fakeRaf, (e) => { runtimeErr = e; });
+            if (runtimeErr && this.modelGroup.children.length === 0) {
+                this.showErrorNotification('3D Runtime Error: ' + (runtimeErr.message || runtimeErr));
+                return;
+            }
         } catch (err) {
             console.error('[3D Studio Compilation Error]', err);
             this.showErrorNotification(`3D Code Syntax Error: ${err.message}`);
@@ -11012,6 +17222,10 @@ function cleanTextForSpeech(raw) {
     // Never speak raw tool calls, DSML, or JSON tool signatures
     text = stripToolCallsFromText(text);
 
+    // Strip inline Minnie expression tags ([[minnie:...]], [minnie:...], <minnie:...>)
+    text = text.replace(/\[\[?\s*minnie\s*:\s*[a-zA-Z_-]+\s*\]?\]/gi, ' ');
+    text = text.replace(/<\s*minnie\s*:\s*[a-zA-Z_-]+\s*\/?>/gi, ' ');
+
     // Replace full code blocks with a brief spoken placeholder
     text = text.replace(/```[\s\S]*?```/g, ' [code snippet omitted] ');
     text = text.replace(/```[\s\S]*$/g, '');
@@ -11329,8 +17543,13 @@ function toggleReadAloudMessage(btn) {
         return;
     }
 
-    const contentEl = msgDiv.querySelector('.msg-content');
-    const textToSpeak = contentEl ? contentEl.innerText : '';
+    const contentEl = msgDiv.querySelector('.final-response-container') || msgDiv.querySelector('.msg-content');
+    let textToSpeak = '';
+    if (contentEl) {
+        const clone = contentEl.cloneNode(true);
+        clone.querySelectorAll('.minnie-inline-expr').forEach(el => el.remove());
+        textToSpeak = clone.innerText;
+    }
     if (textToSpeak) {
         speakAssistantMessage(textToSpeak, msgDiv);
     }
@@ -11342,10 +17561,9 @@ function copyMessageText(btn) {
     const contentEl = msgDiv.querySelector('.msg-content');
     if (!contentEl) return;
 
-    // Get plain text but omit footer actions
+    // Get plain text of the final response, omitting timeline traces, badges, inline Minnie SVGs, and footer actions
     const clone = contentEl.cloneNode(true);
-    const footer = clone.querySelector('.msg-footer-actions');
-    if (footer) footer.remove();
+    clone.querySelectorAll('.msg-footer-actions, .agentic-process-timeline, .session-resume-banner, .backend-provenance-badge, .minnie-inline-expr').forEach(el => el.remove());
     const text = clone.innerText.trim();
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -11361,13 +17579,29 @@ function copyMessageText(btn) {
     }
 }
 
-function attachAssistantMessageActions(assistantMsgDiv, rawContent) {
+function attachAssistantMessageActions(assistantMsgDiv, rawContent, inferenceMeta = null) {
     if (!assistantMsgDiv) return;
     const contentWrapper = assistantMsgDiv.querySelector('.msg-content');
     if (!contentWrapper) return;
 
     // Avoid duplicate actions bar
     if (contentWrapper.querySelector('.msg-footer-actions')) return;
+
+    const meta = inferenceMeta || {
+        backend: (currentLlmProvider && currentLlmProvider !== 'local') ? `Hybrid Cloud (${currentLlmProvider})` : 'Local GPU',
+        isCloud: !!(currentLlmProvider && currentLlmProvider !== 'local'),
+        provider: currentLlmProvider || 'local',
+        modelName: currentModelName || currentModelId || 'Local Model',
+        mode: (typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') ? 'Agentic' : 'Chat'
+    };
+
+    const hasTps = typeof meta.decodeTps === 'number' && meta.decodeTps > 0;
+    const tpsBtnLabel = hasTps
+        ? `${meta.decodeTps.toFixed(1)} tok/s`
+        : (typeof meta.elapsedSec === 'number' && meta.elapsedSec > 0 ? `${formatElapsedDuration(meta.elapsedSec)}` : 'Details');
+
+    const footerWrap = document.createElement('div');
+    footerWrap.className = 'msg-footer-wrap';
 
     const footer = document.createElement('div');
     footer.className = 'msg-footer-actions';
@@ -11380,8 +17614,70 @@ function attachAssistantMessageActions(assistantMsgDiv, rawContent) {
             <span class="material-symbols-outlined">content_copy</span>
             <span>Copy</span>
         </button>
+        <span class="msg-footer-sep">&middot;</span>
+        <button type="button" class="msg-tps-toggle-btn" title="Show inference backend, model &amp; parameters">
+            <span>${escapeHtml(tpsBtnLabel)}</span>
+            <svg class="msg-tps-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+        </button>
     `;
-    contentWrapper.appendChild(footer);
+
+    const infoPanel = document.createElement('div');
+    infoPanel.className = 'msg-inference-panel';
+    infoPanel.style.display = 'none';
+
+    const rows = [];
+    rows.push(['Execution', meta.backend || (meta.isCloud ? 'Hybrid Cloud' : 'Local GPU')]);
+    if (meta.modelName) {
+        rows.push(['Model', meta.modelId && meta.modelId !== meta.modelName ? `${meta.modelName} (${meta.modelId})` : meta.modelName]);
+    }
+    const perfParts = [];
+    if (hasTps) perfParts.push(`${meta.decodeTps.toFixed(1)} tok/s decode`);
+    if (typeof meta.prefillTps === 'number' && meta.prefillTps > 0) perfParts.push(`${meta.prefillTps.toFixed(1)} tok/s prefill`);
+    if (typeof meta.ttftSec === 'number' && meta.ttftSec > 0) perfParts.push(`TTFT ${meta.ttftSec.toFixed(2)}s`);
+    if (typeof meta.elapsedSec === 'number' && meta.elapsedSec > 0) perfParts.push(`Total ${formatElapsedDuration(meta.elapsedSec)}`);
+    if (perfParts.length > 0) rows.push(['Performance', perfParts.join(' · ')]);
+
+    if (typeof meta.promptTokens === 'number' && meta.promptTokens > 0) {
+        const kvDetail = (typeof meta.cachedTokens === 'number' && meta.cachedTokens > 0)
+            ? ` (${meta.cachedTokens.toLocaleString()} KV cached, ${(meta.evaluatedTokens || 0).toLocaleString()} evaluated)`
+            : '';
+        const outDetail = (typeof meta.completionTokens === 'number' && meta.completionTokens > 0)
+            ? ` · Output ${meta.completionTokens.toLocaleString()} tok`
+            : '';
+        rows.push(['Tokens', `Prompt ${meta.promptTokens.toLocaleString()} tok${kvDetail}${outDetail}`]);
+    }
+
+    const paramParts = [];
+    if (meta.mode) paramParts.push(`Mode: ${meta.mode}`);
+    if (meta.thinking !== undefined) paramParts.push(`Thinking: ${meta.thinking}`);
+    if (meta.temperature !== undefined) paramParts.push(`Temp: ${meta.temperature}`);
+    if (meta.repPenalty !== undefined) paramParts.push(`Rep penalty: ${Number(meta.repPenalty).toFixed(2)}`);
+    if (meta.maxTokens !== undefined) paramParts.push(`Max tokens: ${Number(meta.maxTokens).toLocaleString()}`);
+    if (meta.cpuExperts !== undefined) paramParts.push(`CPU experts: ${meta.cpuExperts}`);
+    if (meta.speculative !== undefined) paramParts.push(`Speculative: ${meta.speculative}`);
+    if (meta.antiLoop !== undefined) paramParts.push(`Anti-loop: ${meta.antiLoop}`);
+    if (typeof meta.toolCalls === 'number' && meta.toolCalls > 0) paramParts.push(`Tool calls: ${meta.toolCalls}`);
+    if (paramParts.length > 0) rows.push(['Parameters', paramParts.join(' · ')]);
+
+    infoPanel.innerHTML = rows.map(([k, v]) => `
+        <div class="msg-inf-row">
+            <span class="msg-inf-key">${escapeHtml(k)}</span>
+            <span class="msg-inf-val">${escapeHtml(String(v))}</span>
+        </div>
+    `).join('');
+
+    const toggleBtn = footer.querySelector('.msg-tps-toggle-btn');
+    if (toggleBtn) {
+        toggleBtn.addEventListener('click', () => {
+            const openNow = infoPanel.style.display === 'none';
+            infoPanel.style.display = openNow ? 'grid' : 'none';
+            toggleBtn.classList.toggle('open', openNow);
+        });
+    }
+
+    footerWrap.appendChild(footer);
+    footerWrap.appendChild(infoPanel);
+    contentWrapper.appendChild(footerWrap);
 }
 
 // Run initialization on DOM load
@@ -11398,5 +17694,6 @@ document.addEventListener('DOMContentLoaded', () => {
     setupVisionDragAndDrop();
     ThreeStudio.init();
     initVoiceRecognitionUI();
+    fetchSessionsList();
 });
 

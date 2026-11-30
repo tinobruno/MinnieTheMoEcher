@@ -4,6 +4,7 @@
 #include "logging.hpp"
 #include "version.hpp"
 #include "agentic.hpp"
+#include "audit_v2.hpp"
 #include "multimodal.hpp"
 #include "mcp_client.hpp"
 #include "tool_exec.hpp"
@@ -465,6 +466,10 @@ int main(int argc, char** argv) {
             g_allow_file_write = true;
         } else if (std::string(argv[i]) == "--workspace" && i + 1 < argc) {
             g_workspace_root = argv[++i];
+        } else if (std::string(argv[i]) == "--verify-poc" || std::string(argv[i]) == "--enable-verify-poc") {
+            g_verify_poc = true;
+        } else if (std::string(argv[i]) == "--no-verify-poc" || std::string(argv[i]) == "--disable-verify-poc") {
+            g_verify_poc = false;
         } else if (std::string(argv[i]) == "--headless-browsing" || std::string(argv[i]) == "-headless-browsing" || std::string(argv[i]) == "--enable-headless-browsing") {
             g_headless_browsing = true;
             g_server_exec = true;

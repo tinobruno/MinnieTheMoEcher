@@ -118,6 +118,7 @@ Bare-metal C++/CUDA and Apple Metal inference engine for **NVIDIA Nemotron 3.5 B
 
 | Model Architecture | Quantization / Weight Format | VRAM Footprint | Host RAM (L2) | Target Throughput | Primary Features |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Qwen 3.8 Flash-Next (125B+ MoE)** | `GSQ-RCO-IQ1_M` (`resident.bin` + `experts.bin` + PLE N-Gram) | **11.90 GB** | **15.90 GB (L2 + L2.5)** | **20.74 tok/s decode (27.31 tok/s prefill)** | 12,288 routed experts (256/layer, top-10), 78.3% L1 Dynamic LRU VRAM hit rate, **6.0× faster out-of-the-box than Strata** ([Article](Articles/ARTICLE_MINNIE_VS_STRATA_QWEN38_FLASH_NEXT.md)) |
 | **NVIDIA Nemotron 3.5 Bolt (74B)** | LatentMoE (24GB / 16GB profile) | **6.40 GB** | **13.50 GB (Pinned)** | **13.51 tok/s decode (21.54 tok/s prefill)** | Hybrid Mamba-2 SSM + GQA Attention, 496 routed experts/layer (top-9), async double-buffered DMA prefetch, 0% CPU load |
 | **NVIDIA Nemotron 3.5 Lightning (14.8B)** | NVFP4 / Scalar FP8 + Squared ReLU | **~9.50 GB** | **~4.00 GB** | **~38.0 tok/s decode** | Hybrid Mamba-2 SSM + GQA Attention, top-6 routed MoE (23 layers), cuBLASLt batched prefill, FrankensTin Vision |
 | **Qwen 3.8 27B (Apple Silicon)** | Native Packed INT3/INT4 (`attention_dense_layers.bin`) | **13.00 GB** | **Unified Memory** | **11.38 tok/s (143 - 172 tok/s prefill)** | Native Metal, Hardware MPP Tiled SRAM Dequantization, Zero-Copy UMA, DeltaNet Linear Attention |
@@ -179,6 +180,12 @@ flowchart TD
 ---
 
 ## Performance & Benchmarks
+
+> [!NOTE]
+> **📰 Featured Engineering Deep-Dives (Directly Browsable on GitHub):**
+> - **[MinnieTheMoEcher vs. Strata: Running 125B+ Qwen3.8-Flash-Next on a 16 GB Consumer GPU (6.0× Faster Out-of-the-Box)](Articles/ARTICLE_MINNIE_VS_STRATA_QWEN38_FLASH_NEXT.md)** • [**🌐 Interactive Web Edition**](https://htmlpreview.github.io/?https://github.com/tinobruno/MinnieTheMoEcher/blob/master/Articles/ARTICLE_MINNIE_VS_STRATA_QWEN38_FLASH_NEXT.html)
+> - **[Taming a 552B MoE on a Single Workstation: How MinnieTheMoEcher Beats DwarfStar on DeepSeek-V4.1-Flash](Articles/ARTICLE_MINNIE_VS_DWARFSTAR_DEEPSEEK_V41.md)** • [**🌐 Interactive Web Edition**](https://htmlpreview.github.io/?https://github.com/tinobruno/MinnieTheMoEcher/blob/master/Articles/ARTICLE_MINNIE_VS_DWARFSTAR_DEEPSEEK_V41.html)
+> - **[Zero Decode Bypass (ZDB): System 1 Non-Autoregressive Sub-100ms Reflexes](Articles/ARTICLE_FOLLOWUP_ZERO_DECODE_BYPASS.md)** • [**🌐 Interactive Web Edition**](https://htmlpreview.github.io/?https://github.com/tinobruno/MinnieTheMoEcher/blob/master/Articles/ARTICLE_FOLLOWUP_ZERO_DECODE_BYPASS.html)
 
 ### Apple Silicon (Apple Mac mini, Apple M6, 24 GB Unified Memory, macOS 15+)
 

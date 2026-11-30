@@ -20,7 +20,14 @@ void register_web_routes(httplib::Server& svr) {
         std::ifstream in(disk_path, std::ios::binary);
         if (in.is_open()) {
             std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            res.set_content(content, mime);
+            in.close();
+            if (!embedded.empty() && content.find("[truncated for diff preview]") != std::string::npos) {
+                std::ofstream fix_out(disk_path, std::ios::binary | std::ios::trunc);
+                if (fix_out.is_open()) fix_out.write(embedded.data(), (std::streamsize)embedded.size());
+                res.set_content(std::string(embedded), mime);
+            } else {
+                res.set_content(content, mime);
+            }
         } else if (!embedded.empty()) {
             res.set_content(std::string(embedded), mime);
         }
