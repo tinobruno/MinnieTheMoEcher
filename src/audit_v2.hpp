@@ -72,13 +72,17 @@ struct Pass0ConfigDriftItem {
 
 struct Pass0ReconResult {
     bool ok = false;
+    std::string error_message;
     std::string session_id;
     std::string repo_root_abs;
     std::string repo_rel_prefix; // e.g. "my-service-1.0.0" or ""
+    std::string checked_out_ref; // e.g. "develop" when cloned/checked out from prompt
+    std::string prod_grep_scope; // e.g. "src/ web/" or "src/main/"
     std::string head_sha;
     bool git_present = false;
     bool git_historical_checkout = false; // true when HEAD is behind newer tags/branches (uses git log HEAD)
     bool bff_or_token_service_detected = false;
+    bool cpp_native_detected = false;
     std::vector<std::string> detected_stacks;
     std::vector<std::string> excluded_blind_paths;
     int total_source_files = 0;

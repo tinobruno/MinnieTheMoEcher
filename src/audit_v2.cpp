@@ -539,9 +539,255 @@ bool is_dir_within_or_authorized(const fs::path& target_dir, const fs::path& ws_
     return false;
 }
 
-fs::path resolve_audit_repo_root_unlocked(const std::string& session_id, const std::string& user_prompt = "", const std::vector<std::string>& authorized_paths = {}) {
+struct GitPromptTarget {
+    bool valid = false;
+    std::string clone_url;
+    std::string repo_name;
+    std::string branch_or_ref;
+};
+
+bool is_safe_git_ref_token(const std::string& ref) {
+    if (ref.empty() || ref.size() > 120 || ref[0] == '-') return false;
+    if (ref.find("..") != std::string::npos || ref.find("//") != std::string::npos) return false;
+    for (char c : ref) {
+        if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '/')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string extract_branch_hint_from_prompt(const std::string& user_prompt) {
+    if (user_prompt.empty()) return "";
+    static const std::unordered_set<std::string> kBranchStop = {
+        "the", "a", "an", "this", "that", "my", "our", "your", "default", "current",
+        "same", "every", "all", "any", "git", "local", "remote", "target", "active",
+        "and", "or", "in", "on", "of", "to", "for", "with", "from", "only", "repo", "repository"
+    };
+    auto clean_ref = [&](std::string s) -> std::string {
+        while (!s.empty() && (s.back() == '.' || s.back() == ',' || s.back() == ';' || s.back() == ')' || s.back() == '\'' || s.back() == '"' || s.back() == '`')) {
+            s.pop_back();
+        }
+        while (!s.empty() && (s.front() == '\'' || s.front() == '"' || s.front() == '`')) {
+            s.erase(0, 1);
+        }
+        if (!is_safe_git_ref_token(s)) return "";
+        if (kBranchStop.count(to_lower_ascii(s))) return "";
+        return s;
+    };
+
+    std::smatch m;
+    // 1. CLI-style "-b <ref>" or "--branch <ref>"
+    static const std::regex re_cli_br(R"((?:^|\s)(?:-b|--branch)\s+['"`]?([A-Za-z0-9_./-]+)['"`]?)");
+    if (std::regex_search(user_prompt, m, re_cli_br)) {
+        std::string r = clean_ref(m[1].str());
+        if (!r.empty()) return r;
+    }
+    // 2. "branch <ref>" / "branch: <ref>" / "branch=<ref>"
+    static const std::regex re_br_after(R"(\bbranch\s*(?:is|=|:)?\s*['"`]?([A-Za-z0-9_./-]+)['"`]?)", std::regex::icase);
+    if (std::regex_search(user_prompt, m, re_br_after)) {
+        std::string r = clean_ref(m[1].str());
+        if (!r.empty()) return r;
+    }
+    // 3. "<ref> branch" (e.g. "develop branch", "main branch")
+    static const std::regex re_br_before(R"(['"`]?([A-Za-z0-9_./-]+)['"`]?\s+branch\b)", std::regex::icase);
+    if (std::regex_search(user_prompt, m, re_br_before)) {
+        std::string r = clean_ref(m[1].str());
+        if (!r.empty()) return r;
+    }
+    return "";
+}
+
+GitPromptTarget extract_git_target_from_prompt(const std::string& user_prompt) {
+    GitPromptTarget out;
+    if (user_prompt.empty()) return out;
+
+    auto sanitize_repo_dir_name = [](std::string s) -> std::string {
+        while (!s.empty() && (s.back() == '.' || s.back() == ',' || s.back() == ';' || s.back() == ')' || s.back() == ']' || s.back() == '/' || s.back() == '\'' || s.back() == '"')) {
+            s.pop_back();
+        }
+        if (s.size() > 4 && to_lower_ascii(s.substr(s.size() - 4)) == ".git") {
+            s.resize(s.size() - 4);
+        }
+        std::string clean;
+        for (char c : s) {
+            if (std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.') clean.push_back(c);
+        }
+        if (clean == "." || clean == ".." || (!clean.empty() && clean[0] == '-')) return "";
+        return clean;
+    };
+
+    std::smatch m;
+    // 1. HTTPS / HTTP Git hosting URLs (GitHub, GitLab, Bitbucket, Codeberg, Gitea, or explicit *.git URL)
+    static const std::regex re_https_git(
+        R"((https?://(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|[A-Za-z0-9.-]+(?::\d+)?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/(?:tree|commits?|src/branch)/([A-Za-z0-9_./-]+))?)(?:[\s,;)>"'`]|$))",
+        std::regex::icase
+    );
+    if (std::regex_search(user_prompt, m, re_https_git)) {
+        std::string full_match = m[1].str();
+        std::string owner_path = m[2].str();
+        std::string raw_repo = m[3].str();
+        std::string url_ref = m[4].matched ? m[4].str() : "";
+        while (!url_ref.empty() && (url_ref.back() == '.' || url_ref.back() == ',' || url_ref.back() == '/')) url_ref.pop_back();
+
+        // Extract scheme://host
+        size_t scheme_end = full_match.find("://");
+        size_t host_end = (scheme_end != std::string::npos) ? full_match.find('/', scheme_end + 3) : std::string::npos;
+        std::string origin = (host_end != std::string::npos) ? full_match.substr(0, host_end) : "";
+        std::string low_origin = to_lower_ascii(origin);
+        bool is_known_git_host =
+            low_origin.find("github.com") != std::string::npos ||
+            low_origin.find("gitlab.") != std::string::npos ||
+            low_origin.find("bitbucket.org") != std::string::npos ||
+            low_origin.find("codeberg.org") != std::string::npos ||
+            to_lower_ascii(full_match).find(".git") != std::string::npos;
+
+        std::string repo_clean = sanitize_repo_dir_name(raw_repo);
+        if (is_known_git_host && !origin.empty() && !owner_path.empty() && !repo_clean.empty()) {
+            out.valid = true;
+            out.repo_name = repo_clean;
+            out.clone_url = origin + "/" + owner_path + "/" + repo_clean + ".git";
+            if (!url_ref.empty() && is_safe_git_ref_token(url_ref)) {
+                out.branch_or_ref = url_ref;
+            } else {
+                out.branch_or_ref = extract_branch_hint_from_prompt(user_prompt);
+            }
+            return out;
+        }
+    }
+
+    // 2. SSH git@host:owner/repo(.git)
+    static const std::regex re_ssh_git(R"((git@([A-Za-z0-9.-]+):([A-Za-z0-9_./-]+)/([A-Za-z0-9_.-]+))(?:[\s,;)>"'`]|$))");
+    if (std::regex_search(user_prompt, m, re_ssh_git)) {
+        std::string host = m[2].str();
+        std::string owner = m[3].str();
+        std::string repo_clean = sanitize_repo_dir_name(m[4].str());
+        if (!host.empty() && !owner.empty() && !repo_clean.empty() && host[0] != '-') {
+            out.valid = true;
+            out.repo_name = repo_clean;
+            out.clone_url = "git@" + host + ":" + owner + "/" + repo_clean + ".git";
+            out.branch_or_ref = extract_branch_hint_from_prompt(user_prompt);
+            return out;
+        }
+    }
+
+    return out;
+}
+
+fs::path materialize_git_target_in_workspace(
+    const GitPromptTarget& gt,
+    const fs::path& ws_root,
+    std::string* out_checked_out_ref,
+    std::string* out_error)
+{
     std::error_code ec;
-    if (!session_id.empty()) {
+    fs::path ws = ws_root.empty() ? (fs::current_path() / "workspace") : ws_root;
+    fs::create_directories(ws, ec);
+    fs::path dst = ws / gt.repo_name;
+
+    // Strict safety validation against git option/protocol injection
+    if (gt.clone_url.empty() || gt.clone_url[0] == '-' ||
+        (gt.clone_url.rfind("https://", 0) != 0 && gt.clone_url.rfind("http://", 0) != 0 && gt.clone_url.rfind("git@", 0) != 0)) {
+        if (out_error) *out_error = "Rejected unsafe or unsupported Git repository URL: " + gt.clone_url;
+        return {};
+    }
+    for (char c : gt.clone_url) {
+        if ((unsigned char)c <= 0x20 || c == '"' || c == '\'' || c == '`' || c == ';' || c == '|' || c == '&') {
+            if (out_error) *out_error = "Rejected invalid characters in Git repository URL.";
+            return {};
+        }
+    }
+    std::string ref = is_safe_git_ref_token(gt.branch_or_ref) ? gt.branch_or_ref : "";
+
+    if (!fs::exists(dst / ".git", ec)) {
+        // Remove empty or incomplete directory if left behind by an aborted clone
+        if (fs::exists(dst, ec) && fs::is_empty(dst, ec)) {
+            fs::remove(dst, ec);
+        } else if (fs::exists(dst, ec)) {
+            dst = ws / (gt.repo_name + "_repo");
+        }
+
+        int clone_rc = -1;
+        std::string clone_out;
+        if (!ref.empty()) {
+            std::string cmd = "git clone --no-recurse-submodules --branch " + ref + " -- \"" + gt.clone_url + "\" \"" + dst.string() + "\"";
+            clone_out = run_process_capture(cmd, ws.string(), 120000, 16384, &clone_rc);
+            if (clone_rc == 0 && fs::exists(dst / ".git", ec) && out_checked_out_ref) {
+                *out_checked_out_ref = ref;
+            }
+        }
+        if (clone_rc != 0 || !fs::exists(dst / ".git", ec)) {
+            std::string cmd = "git clone --no-recurse-submodules -- \"" + gt.clone_url + "\" \"" + dst.string() + "\"";
+            clone_out = run_process_capture(cmd, ws.string(), 120000, 16384, &clone_rc);
+            if (clone_rc == 0 && fs::exists(dst / ".git", ec) && !ref.empty()) {
+                int co_rc = -1;
+                run_process_capture("git checkout " + ref, dst.string(), 20000, 4096, &co_rc);
+                if (co_rc == 0 && out_checked_out_ref) *out_checked_out_ref = ref;
+            }
+        }
+
+        // Offline fallback when auditing the local host repository itself without internet access
+        if (!fs::exists(dst / ".git", ec)) {
+            fs::path host_cwd = fs::current_path(ec);
+            if (!ec && fs::exists(host_cwd / ".git", ec) &&
+                to_lower_ascii(host_cwd.filename().string()) == to_lower_ascii(gt.repo_name)) {
+                int loc_rc = -1;
+                run_process_capture("git clone --no-recurse-submodules -- \"" + host_cwd.string() + "\" \"" + dst.string() + "\"", ws.string(), 60000, 8192, &loc_rc);
+                if (loc_rc == 0 && !ref.empty()) {
+                    int co_rc = -1;
+                    run_process_capture("git checkout " + ref, dst.string(), 15000, 4096, &co_rc);
+                    if (co_rc == 0 && out_checked_out_ref) *out_checked_out_ref = ref;
+                }
+            }
+        }
+
+        if (!fs::exists(dst / ".git", ec)) {
+            if (out_error) {
+                *out_error = "Failed to clone target repository '" + gt.clone_url + "'" +
+                             (ref.empty() ? "" : (" (branch/ref '" + ref + "')")) +
+                             ". Git output: " + trim_ws(clone_out).substr(0, 320);
+            }
+            return {};
+        }
+    } else {
+        // Existing clone inside workspace/: fetch latest remote refs and checkout requested branch/ref
+        run_process_capture("git fetch --tags --prune origin", dst.string(), 35000, 8192, nullptr);
+        if (!ref.empty()) {
+            int rev_rc = -1;
+            run_process_capture("git rev-parse --verify --quiet refs/remotes/origin/" + ref, dst.string(), 5000, 512, &rev_rc);
+            if (rev_rc == 0) {
+                int co_rc = -1;
+                run_process_capture("git checkout -B " + ref + " refs/remotes/origin/" + ref, dst.string(), 15000, 4096, &co_rc);
+                if (co_rc == 0 && out_checked_out_ref) *out_checked_out_ref = ref;
+            } else {
+                int co_rc = -1;
+                run_process_capture("git checkout " + ref, dst.string(), 15000, 4096, &co_rc);
+                if (co_rc == 0 && out_checked_out_ref) *out_checked_out_ref = ref;
+            }
+        } else {
+            run_process_capture("git pull --ff-only", dst.string(), 25000, 4096, nullptr);
+        }
+    }
+
+    if (out_checked_out_ref && out_checked_out_ref->empty()) {
+        std::string cur_br = trim_ws(run_process_capture("git rev-parse --abbrev-ref HEAD", dst.string(), 4000, 256, nullptr));
+        if (!cur_br.empty() && cur_br != "HEAD") *out_checked_out_ref = cur_br;
+    }
+
+    fs::path canon = fs::canonical(dst, ec);
+    return ec ? dst : canon;
+}
+
+fs::path resolve_audit_repo_root_unlocked(
+    const std::string& session_id,
+    const std::string& user_prompt = "",
+    const std::vector<std::string>& authorized_paths = {},
+    std::string* out_checked_out_ref = nullptr,
+    std::string* out_error = nullptr)
+{
+    std::error_code ec;
+    // When called mid-session by ledger/critic/render tools (empty user_prompt), always use pass0_recon.json!
+    if (user_prompt.empty() && !session_id.empty()) {
         fs::path p0 = get_audit_session_dir(session_id) / "pass0_recon.json";
         if (fs::exists(p0, ec)) {
             std::ifstream in(p0, std::ios::binary);
@@ -557,10 +803,108 @@ fs::path resolve_audit_repo_root_unlocked(const std::string& session_id, const s
 
     fs::path ws = fs::path(moecher::tooling::get_workspace_directory());
 
-    // Prefer an explicit directory mentioned in user_prompt (e.g. "scan d:myrepo" / "D:\repos\app") when inside workspace or authorized_paths
+    // 1. Explicit Git repository URL in user_prompt (e.g. "https://github.com/tinobruno/MinnieTheMoEcher , develop branch")
+    if (!user_prompt.empty()) {
+        GitPromptTarget gt = extract_git_target_from_prompt(user_prompt);
+        if (gt.valid) {
+            return materialize_git_target_in_workspace(gt, ws, out_checked_out_ref, out_error);
+        }
+    }
+
+    // 2. Explicit local directory path mentioned in user_prompt (e.g. "scan d:myrepo" / "D:\repos\app")
     fs::path prompt_dir = extract_explicit_dir_from_prompt(user_prompt);
     if (!prompt_dir.empty() && is_dir_within_or_authorized(prompt_dir, ws, authorized_paths)) {
+        std::string br = extract_branch_hint_from_prompt(user_prompt);
+        if (!br.empty() && out_checked_out_ref) *out_checked_out_ref = br;
         return prompt_dir;
+    }
+
+    // 3. Subdirectory in workspace/ OR host repository name explicitly mentioned in user_prompt
+    std::string low_prompt = to_lower_ascii(user_prompt);
+    std::vector<fs::path> subdirs;
+    if (fs::exists(ws, ec) && fs::is_directory(ws, ec)) {
+        for (const auto& entry : fs::directory_iterator(ws, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            std::string dname = entry.path().filename().string();
+            if (dname.empty() || dname[0] == '.') continue;
+            if (!low_prompt.empty() && low_prompt.find(to_lower_ascii(dname)) != std::string::npos) {
+                std::string br = extract_branch_hint_from_prompt(user_prompt);
+                if (!br.empty() && fs::exists(entry.path() / ".git", ec)) {
+                    int co_rc = -1;
+                    run_process_capture("git checkout " + br, entry.path().string(), 15000, 4096, &co_rc);
+                    if (co_rc == 0 && out_checked_out_ref) *out_checked_out_ref = br;
+                }
+                return fs::canonical(entry.path(), ec);
+            }
+            subdirs.push_back(entry.path());
+        }
+    }
+
+    // Check if user_prompt explicitly mentions the host parent repository name (e.g. "audit MinnieTheMoEcher")
+    if (!low_prompt.empty()) {
+        fs::path host_cwd = fs::current_path(ec);
+        std::string host_name = host_cwd.filename().string();
+        if (!ec && host_name.size() >= 3 && fs::exists(host_cwd / ".git", ec) &&
+            low_prompt.find(to_lower_ascii(host_name)) != std::string::npos) {
+            if (is_dir_within_or_authorized(host_cwd, ws, authorized_paths)) {
+                return fs::canonical(host_cwd, ec);
+            }
+            // Clone local host repo cleanly into workspace/<host_name> so all sandbox tools work with zero external auth friction
+            fs::create_directories(ws, ec);
+            fs::path local_dst = ws / host_name;
+            std::string br = extract_branch_hint_from_prompt(user_prompt);
+            if (!fs::exists(local_dst / ".git", ec)) {
+                run_process_capture("git clone --no-recurse-submodules -- \"" + host_cwd.string() + "\" \"" + local_dst.string() + "\"", ws.string(), 60000, 8192, nullptr);
+            } else {
+                run_process_capture("git fetch --tags --prune origin", local_dst.string(), 20000, 4096, nullptr);
+            }
+            if (!br.empty() && fs::exists(local_dst / ".git", ec)) {
+                int co_rc = -1;
+                run_process_capture("git checkout " + br, local_dst.string(), 15000, 4096, &co_rc);
+                if (co_rc == 0 && out_checked_out_ref) *out_checked_out_ref = br;
+            }
+            if (fs::exists(local_dst, ec)) return fs::canonical(local_dst, ec);
+        }
+
+        // Anti-Wrong-Subdir Guard: if the user asked for a specific named target ("assessment of FooBarService")
+        // that does NOT exist in workspace/, NEVER silently fall back to an unrelated folder in workspace/!
+        static const std::regex re_named_target(
+            R"((?:assessment|audit|vulnerabilit[a-z]*|scan|review)(?:\s+and\s+[a-z_\s]{2,30})?\s+(?:of|on|for)\s+['"`]?([A-Za-z0-9_.-]{3,})['"`]?)",
+            std::regex::icase
+        );
+        static const std::unordered_set<std::string> kGenericTargetWords = {
+            "this", "the", "my", "our", "your", "current", "local", "active", "entire", "whole", "full",
+            "project", "repo", "repository", "codebase", "workspace", "app", "application", "service",
+            "folder", "directory", "files", "code", "source", "progetto", "codice", "questo", "questa"
+        };
+        std::smatch nm;
+        if (std::regex_search(user_prompt, nm, re_named_target)) {
+            std::string named = nm[1].str();
+            while (!named.empty() && (named.back() == '.' || named.back() == ',')) named.pop_back();
+            std::string low_named = to_lower_ascii(named);
+            if (!low_named.empty() && !kGenericTargetWords.count(low_named)) {
+                if (out_error) {
+                    *out_error = "Target repository '" + named + "' was not found in workspace ('" + ws.generic_string() +
+                                 "'). Provide a full Git URL (e.g. https://github.com/owner/" + named + ") or an authorized local path.";
+                }
+                return {};
+            }
+        }
+    }
+
+    // 4. Reuse session pass0_recon.json if no explicit new target was specified
+    if (!session_id.empty()) {
+        fs::path p0 = get_audit_session_dir(session_id) / "pass0_recon.json";
+        if (fs::exists(p0, ec)) {
+            std::ifstream in(p0, std::ios::binary);
+            try {
+                json j = json::parse(in);
+                std::string r = j.value("repo_root_abs", "");
+                if (!r.empty() && fs::exists(r, ec) && fs::is_directory(r, ec)) {
+                    return fs::canonical(r, ec);
+                }
+            } catch (...) {}
+        }
     }
 
     for (const auto& ap : authorized_paths) {
@@ -579,27 +923,18 @@ fs::path resolve_audit_repo_root_unlocked(const std::string& session_id, const s
 
     if (!fs::exists(ws, ec) || !fs::is_directory(ws, ec)) return ws;
 
-    std::string low_prompt = to_lower_ascii(user_prompt);
-    std::vector<fs::path> subdirs;
-    for (const auto& entry : fs::directory_iterator(ws, ec)) {
-        if (!entry.is_directory(ec)) continue;
-        std::string dname = entry.path().filename().string();
-        if (dname.empty() || dname[0] == '.') continue;
-        if (!low_prompt.empty() && low_prompt.find(to_lower_ascii(dname)) != std::string::npos) {
-            return fs::canonical(entry.path(), ec);
-        }
-        subdirs.push_back(entry.path());
-    }
-    // If workspace itself is a project root (pom.xml, package.json, .git, src/)
-    if (fs::exists(ws / ".git", ec) || fs::exists(ws / "pom.xml", ec) || fs::exists(ws / "src", ec)) {
+    // If workspace itself is a project root (CMakeLists.txt, pom.xml, package.json, Cargo.toml, .git, src/)
+    if (fs::exists(ws / ".git", ec) || fs::exists(ws / "CMakeLists.txt", ec) ||
+        fs::exists(ws / "pom.xml", ec) || fs::exists(ws / "package.json", ec) ||
+        fs::exists(ws / "Cargo.toml", ec) || fs::exists(ws / "pyproject.toml", ec) || fs::exists(ws / "src", ec)) {
         return fs::canonical(ws, ec);
     }
     if (subdirs.size() == 1) {
         return fs::canonical(subdirs[0], ec);
     }
     for (const auto& sd : subdirs) {
-        if (fs::exists(sd / ".git", ec) || fs::exists(sd / "pom.xml", ec) || fs::exists(sd / "build.gradle", ec) ||
-            fs::exists(sd / "package.json", ec) || fs::exists(sd / "src", ec)) {
+        if (fs::exists(sd / ".git", ec) || fs::exists(sd / "CMakeLists.txt", ec) || fs::exists(sd / "pom.xml", ec) ||
+            fs::exists(sd / "build.gradle", ec) || fs::exists(sd / "package.json", ec) || fs::exists(sd / "src", ec)) {
             return fs::canonical(sd, ec);
         }
     }
@@ -1201,11 +1536,19 @@ std::string record_finding_tool(const json& args, const std::string& session_id,
             low_rf.find(".properties") != std::string::npos ||
             low_rf.find(".json") != std::string::npos ||
             low_rf.find(".xml") != std::string::npos ||
+            low_rf.find(".toml") != std::string::npos ||
+            low_rf.find(".cmake") != std::string::npos ||
+            low_rf.find("cmakelists.txt") != std::string::npos ||
+            low_rf.find(".ps1") != std::string::npos ||
+            low_rf.find(".sh") != std::string::npos ||
+            low_rf.find(".bat") != std::string::npos ||
+            low_rf.find(".iss") != std::string::npos ||
+            low_rf.find(".gitignore") != std::string::npos ||
             low_rf.find("dockerfile") != std::string::npos;
         if (is_cfg_or_manifest) {
-            caller_trace = "Runtime configuration / deployment manifest bound at startup";
+            caller_trace = "Build / installer / runtime configuration manifest";
         } else {
-            return "[Error: 'caller_trace' cannot be empty. Run grep across src/main/ to verify production callers before calling record_finding.]";
+            return "[Error: 'caller_trace' cannot be empty. Run grep across production source files (e.g. src/ or web/) to verify live callers before calling record_finding.]";
         }
     }
 
@@ -1240,7 +1583,7 @@ std::string record_finding_tool(const json& args, const std::string& session_id,
         // Note: when git_sha exists but did NOT touch canonical_rel, `git show <sha> -- <file>` exits 0 with ONLY the 1-line commit subject (no "@@" diff hunk)!
         if (git_ec != 0 || diff_out.find("@@") == std::string::npos) {
             std::string full_commit_diff = run_process_capture(
-                "git show --no-color --oneline -U3 " + git_sha + " -- src/ config/ helm/ deploy/ k8s/",
+                "git show --no-color --oneline -U3 " + git_sha + " -- . \":(exclude)src/embedded_web.hpp\" \":(exclude)Articles\" \":(exclude)benchmarks\"",
                 repo_root.string(), 8000, 24000, &git_ec);
             if (git_ec != 0 || full_commit_diff.find("@@") == std::string::npos) {
                 full_commit_diff = run_process_capture(
@@ -2185,11 +2528,37 @@ Pass0ReconResult run_pass0_recon(
 
     fs::path audit_dir = get_audit_session_dir(out.session_id);
     fs::path ws_root = fs::path(moecher::tooling::get_workspace_directory());
-    fs::path repo_root = resolve_audit_repo_root_unlocked(out.session_id, user_prompt, authorized_paths);
+
+    // Remember previous session repo_root_abs so switching repos in the same session resets stale ledgers cleanly
+    std::error_code ec;
+    std::string prev_repo_abs;
+    if (fs::exists(audit_dir / "pass0_recon.json", ec)) {
+        try {
+            std::ifstream pin(audit_dir / "pass0_recon.json", std::ios::binary);
+            json pj_old = json::parse(pin);
+            prev_repo_abs = pj_old.value("repo_root_abs", "");
+        } catch (...) {}
+    }
+
+    fs::path repo_root = resolve_audit_repo_root_unlocked(
+        out.session_id, user_prompt, authorized_paths, &out.checked_out_ref, &out.error_message
+    );
+    if (repo_root.empty() || !fs::exists(repo_root, ec) || !fs::is_directory(repo_root, ec)) {
+        out.ok = false;
+        if (out.error_message.empty()) {
+            out.error_message = "Unable to resolve or clone target repository for security audit.";
+        }
+        return out;
+    }
+
     g_active_audit_repo_abs = repo_root.generic_string();
     out.repo_root_abs = g_active_audit_repo_abs;
 
-    std::error_code ec;
+    if (!prev_repo_abs.empty() && to_lower_ascii(prev_repo_abs) != to_lower_ascii(out.repo_root_abs)) {
+        fs::remove(audit_dir / "findings_ledger.jsonl", ec);
+        fs::remove(audit_dir / "ruled_out_ledger.jsonl", ec);
+    }
+
     fs::path rel_to_ws = fs::relative(repo_root, ws_root, ec);
     if (!ec && !rel_to_ws.empty()) {
         std::string rel_s = rel_to_ws.generic_string();
@@ -2206,6 +2575,17 @@ Pass0ReconResult run_pass0_recon(
         while (!out.repo_rel_prefix.empty() && out.repo_rel_prefix.back() == '/') out.repo_rel_prefix.pop_back();
     }
 
+    // Detect primary production grep scope for caller-trace checks ("src/main/" for Maven/Gradle, "src/ web/" for C++/Web, etc.)
+    if (fs::exists(repo_root / "src/main", ec) && fs::is_directory(repo_root / "src/main", ec)) {
+        out.prod_grep_scope = "src/main/";
+    } else if (fs::exists(repo_root / "src", ec) && fs::exists(repo_root / "web", ec)) {
+        out.prod_grep_scope = "src/ web/";
+    } else if (fs::exists(repo_root / "src", ec) && fs::is_directory(repo_root / "src", ec)) {
+        out.prod_grep_scope = "src/";
+    } else {
+        out.prod_grep_scope = ".";
+    }
+
     auto prefix_path = [&](const std::string& rel_in_repo) -> std::string {
         return out.repo_rel_prefix.empty() ? rel_in_repo : (out.repo_rel_prefix + "/" + rel_in_repo);
     };
@@ -2214,12 +2594,13 @@ Pass0ReconResult run_pass0_recon(
     out.head_sha = get_git_head_sha(repo_root, &out.git_present, &out.git_historical_checkout);
     if (out.git_present) {
         std::string ref_scope = out.git_historical_checkout ? "HEAD" : "--all";
-        // Matches both quoted AND unquoted non-template YAML/.properties secrets (excluding {{ Helm }} and ${ENV} placeholders!)
+        std::string git_path_excl = " -- . \":(exclude)Articles\" \":(exclude)benchmarks\" \":(exclude)minniebench\" \":(exclude)docs\" \":(exclude)graphics\" \":(exclude)whitepaper\" \":(exclude)presentations\" \":(exclude)src/embedded_web.hpp\"";
+        // Matches both quoted AND unquoted non-template YAML/.properties/code secrets (excluding {{ Helm }} and ${ENV} placeholders!)
         std::string pickaxe_cmd =
             "git log " + ref_scope +
-            " -G\"(vpce-[0-9a-f]+|arn:aws|amazonaws\\.com|BEGIN [A-Z0-9 ]*(PRIVATE KEY|CERTIFICATE)|password[[:space:]]*[:=][[:space:]]*['\\\"]?[A-Za-z0-9+/=._!@-]{6,}|secret[[:space:]]*[:=][[:space:]]*['\\\"]?[A-Za-z0-9+/=._!@-]{6,}|api[_-]?key[[:space:]]*[:=][[:space:]]*['\\\"]?[A-Za-z0-9+/=._!@-]{8,})\""
-            " --oneline -n 35 -- src/ config/ helm/ deploy/ k8s/";
-        std::string pickaxe_out = run_process_capture(pickaxe_cmd, repo_root.string(), 10000, 16384, nullptr);
+            " -G\"(vpce-[0-9a-f]+|arn:aws|amazonaws\\.com|BEGIN [A-Z0-9 ]*(PRIVATE KEY|CERTIFICATE)|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9_]{30,}|password[[:space:]]*[:=][[:space:]]*['\\\"]?[A-Za-z0-9+/=._!@-]{6,}|secret[[:space:]]*[:=][[:space:]]*['\\\"]?[A-Za-z0-9+/=._!@-]{6,}|api[_-]?key[[:space:]]*[:=][[:space:]]*['\\\"]?[A-Za-z0-9+/=._!@-]{8,})\""
+            " --oneline -n 35" + git_path_excl;
+        std::string pickaxe_out = run_process_capture(pickaxe_cmd, repo_root.string(), 12000, 16384, nullptr);
         std::istringstream pss(pickaxe_out);
         std::string gl;
         while (std::getline(pss, gl)) {
@@ -2231,7 +2612,7 @@ Pass0ReconResult run_pass0_recon(
             bool hex_ok = sha.size() >= 7;
             for (char c : sha) if (!std::isxdigit((unsigned char)c)) hex_ok = false;
             if (!hex_ok) continue;
-            out.git_hits.push_back({sha, trim_ws(gl.substr(sp + 1)), "secret_or_infra_regex", "Matched secret/infra pickaxe in src/config/helm"});
+            out.git_hits.push_back({sha, trim_ws(gl.substr(sp + 1)), "secret_or_infra_regex", "Matched secret/infra pickaxe in repository history"});
         }
 
         // Deleted sensitive file extensions across history
@@ -2261,10 +2642,9 @@ Pass0ReconResult run_pass0_recon(
             }
         }
 
-        // Enrich top Pass-0 Git candidate hits with compact non-empty diff excerpts (<0.5s) so Slice D sees immediately
-        // whether a commit contains real leaked infra/credentials vs benign empty YAML keys
+        // Enrich top Pass-0 Git candidate hits with compact non-empty diff excerpts (<0.5s)
         static const std::regex re_git_interesting(
-            R"((vpce-[0-9a-f]+|arn:aws|amazonaws\.com|PRIVATE KEY|BEGIN CERTIFICATE|trustStore|keyStore|password|secret|apiKey|clientSecret))",
+            R"((vpce-[0-9a-f]+|arn:aws|amazonaws\.com|PRIVATE KEY|BEGIN CERTIFICATE|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9_]{30,}|trustStore|keyStore|password|secret|apiKey|api_key|clientSecret))",
             std::regex::icase
         );
         static const std::regex re_blank_yaml_key(R"(^[+-]\s*[A-Za-z0-9_.-]+\s*:\s*(?:""|''|\{\{.*)?$)");
@@ -2273,8 +2653,8 @@ Pass0ReconResult run_pass0_recon(
             auto& gh = out.git_hits[gi];
             if (gh.match_kind != "secret_or_infra_regex") continue;
             std::string diff_txt = run_process_capture(
-                "git show --no-color --unified=0 " + gh.sha + " -- src/ config/ helm/ deploy/ k8s/",
-                repo_root.string(), 4000, 24576, nullptr);
+                "git show --no-color --unified=0 " + gh.sha + git_path_excl,
+                repo_root.string(), 4500, 24576, nullptr);
             std::istringstream dls(diff_txt);
             std::string dl, cur_diff_file, preview;
             while (std::getline(dls, dl)) {
@@ -2299,20 +2679,27 @@ Pass0ReconResult run_pass0_recon(
         }
     }
 
-    // 2. Walk Repo Tree: Categorize Files into Slices A–D (Priority-Sorted!), Count Lines, Index Sinks & Detect BFF Profile
+    // 2. Walk Repo Tree: Categorize Files into Slices A–D (Polyglot: C++/CUDA/Metal/Web/Rust/Go/Python/TS/Java!)
     struct RankedFile { int prio; std::string label; };
     std::vector<RankedFile> ranked_a, ranked_b, ranked_c, ranked_d;
     std::vector<std::string> doc_files;
     std::vector<std::string> slice_a_sinks, slice_b_sinks, slice_c_sinks, slice_d_sinks;
     int bff_signal_score = 0;
+    int cpp_file_count = 0;
 
     fs::recursive_directory_iterator it(repo_root, fs::directory_options::skip_permission_denied, ec), end_it;
     for (; it != end_it; it.increment(ec)) {
         if (ec) { ec.clear(); continue; }
         std::string dn = it->path().filename().string();
+        std::string dn_low = to_lower_ascii(dn);
         if (it->is_directory(ec)) {
             if (dn == ".git" || dn == "node_modules" || dn == "target" || dn == "build" ||
-                dn == "dist" || dn == "__pycache__" || dn == ".idea" || dn == ".vscode") {
+                dn == "dist" || dn == "__pycache__" || dn == ".idea" || dn == ".vscode" ||
+                dn == ".moecher_runtime" || dn == "workspace" || dn == "sessions" || dn == "scratch" ||
+                dn == "models" || dn == "offload" || dn_low == "articles" || dn_low == "benchmarks" ||
+                dn_low == "minniebench" || dn_low == "presentations" || dn_low == "whitepaper" ||
+                dn_low == "graphics" || dn_low == "data" || dn_low == "examples" ||
+                dn_low == "third_party" || dn_low == "vendor" || dn_low == "external") {
                 it.disable_recursion_pending();
             }
             continue;
@@ -2322,17 +2709,34 @@ Pass0ReconResult run_pass0_recon(
             out.excluded_blind_paths.push_back(rel);
             continue;
         }
-        // Skip unit test & demo fixture trees in primary production slice manifests (still accessible on disk if needed)
+        // Skip auto-generated asset blobs (e.g. embedded_web.hpp) and oversized binary/data files (> 1.6 MB)
+        if (dn_low == "embedded_web.hpp") continue;
+        auto fsz = fs::file_size(it->path(), ec);
+        if (!ec && fsz > 1600000) continue;
+
+        // Skip unit test, offline helper, & demo fixture trees in primary production slice manifests
         std::string low_rel = to_lower_ascii(rel);
         bool is_test_or_demo = (low_rel.find("src/test/") != std::string::npos ||
+                                low_rel.find("tests/") == 0 ||
+                                low_rel.find("test/") == 0 ||
+                                low_rel.find("tools/") == 0 ||
+                                low_rel.find("scripts/") == 0 ||
                                 low_rel.find("demo-e2e/") == 0 ||
                                 low_rel.find("demo/") == 0);
 
         std::string ext = to_lower_ascii(it->path().extension().string());
-        bool is_code_or_cfg = (ext == ".java" || ext == ".kt" || ext == ".ts" || ext == ".tsx" || ext == ".js" ||
+        bool is_cpp_ext = (ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".c" ||
+                           ext == ".hpp" || ext == ".hh" || ext == ".hxx" || ext == ".h" ||
+                           ext == ".inl" || ext == ".cu" || ext == ".cuh" || ext == ".mm" || ext == ".metal");
+        bool is_code_or_cfg = (is_cpp_ext ||
+                               ext == ".java" || ext == ".kt" || ext == ".ts" || ext == ".tsx" ||
+                               ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" ||
+                               ext == ".html" || ext == ".htm" || ext == ".vue" || ext == ".svelte" ||
                                ext == ".py" || ext == ".go" || ext == ".cs" || ext == ".rs" ||
                                ext == ".yaml" || ext == ".yml" || ext == ".xml" || ext == ".properties" ||
-                               ext == ".md" || dn == "Dockerfile" || ext == ".tpl" || ext == ".json");
+                               ext == ".toml" || ext == ".cmake" || ext == ".sh" || ext == ".ps1" || ext == ".bat" || ext == ".iss" ||
+                               ext == ".md" || dn == "Dockerfile" || dn_low == "cmakelists.txt" || dn_low == "makefile" ||
+                               dn == ".gitignore" || ext == ".tpl" || ext == ".json");
         if (!is_code_or_cfg) continue;
 
         std::vector<std::string> flines;
@@ -2341,28 +2745,34 @@ Pass0ReconResult run_pass0_recon(
         std::string entry_label = prefix_path(rel) + " (" + std::to_string(nlines) + " lines)";
 
         if (ext == ".md") {
-            if (!is_test_or_demo && (low_rel == "security.md" || low_rel.find("docs/") == 0 || low_rel == "readme.md")) {
+            if (!is_test_or_demo && (low_rel == "security.md" || low_rel == "rules.md" || low_rel == "docs/security.md" || low_rel == "readme.md")) {
                 doc_files.push_back(entry_label);
-                int doc_prio = (low_rel == "security.md" || low_rel == "docs/security.md") ? 120 : 95;
+                int doc_prio = (low_rel == "security.md" || low_rel == "docs/security.md") ? 120 : 92;
                 ranked_a.push_back({doc_prio, entry_label});
             }
             continue;
         }
 
         if (is_test_or_demo) continue;
+        if (is_cpp_ext) cpp_file_count++;
 
         out.total_source_files++;
         out.total_lines_of_code += nlines;
 
-        // Deploy / Config / Helm / CI -> Slice D
+        bool is_vendored_hdr = (dn_low.rfind("stb_image", 0) == 0 || dn_low == "ggml-common.h");
+
+        // Deploy / Build / Installer / Config / Helm / CI -> Slice D
         if (low_rel.find("helm/") == 0 || low_rel.find("config/") == 0 || low_rel.find(".github/") == 0 ||
-            dn == "Dockerfile" || dn == "pom.xml" || dn == "build.gradle" || dn == "package.json" ||
-            low_rel.find("configuration") != std::string::npos) {
-            int d_prio = (low_rel.find("config/") == 0 || low_rel.find("helm/") == 0) ? 100 : 75;
+            low_rel.find("installer/") == 0 || dn == "Dockerfile" || dn_low == "cmakelists.txt" || dn_low == "makefile" ||
+            dn == "pom.xml" || dn == "build.gradle" || dn == "package.json" || dn == "Cargo.toml" || dn == "pyproject.toml" ||
+            dn == ".gitignore" || ext == ".ps1" || ext == ".sh" || ext == ".bat" || ext == ".iss" ||
+            dn_low == "main.cpp" || low_rel.find("configuration") != std::string::npos) {
+            int d_prio = (low_rel.find("config/") == 0 || low_rel.find("helm/") == 0 || dn_low == "cmakelists.txt" ||
+                          dn_low == "install.ps1" || dn_low == "install.sh" || dn_low == "main.cpp") ? 105 : 78;
             ranked_d.push_back({d_prio, entry_label});
         }
 
-        // Scan code lines for security sinks & BFF/Token-Service profile signals
+        // Scan code lines for security sinks (Polyglot: JVM/Enterprise + C++/System/Agentic/Web!)
         int hits_a = 0, hits_b = 0, hits_c = 0;
         for (int li = 0; li < nlines; ++li) {
             const std::string& ln = flines[li];
@@ -2378,7 +2788,7 @@ Pass0ReconResult run_pass0_recon(
                 bff_signal_score += 1;
             }
 
-            // Slice A sinks: AuthN, AuthZ, JWT, OIDC, OPA, MCP, WebDAV, Session/Ticket, API Key
+            // Slice A sinks: AuthN, AuthZ, Command/Process Execution, Sandbox/Path Authorization, JWT, OPA, API Keys
             if (ln.find("JWTClaimsSet") != std::string::npos ||
                 ln.find("JWSVerificationKeySelector") != std::string::npos ||
                 ln.find("authorizeRequest") != std::string::npos ||
@@ -2389,14 +2799,25 @@ Pass0ReconResult run_pass0_recon(
                 ln.find("buildInput") != std::string::npos ||
                 ln.find("AccessGate") != std::string::npos ||
                 ln.find("isAuthorized") != std::string::npos ||
-                ln.find("hashApiKey") != std::string::npos) {
-                if (slice_a_sinks.size() < 45) {
+                ln.find("hashApiKey") != std::string::npos ||
+                ln.find("CreateProcess") != std::string::npos ||
+                ln.find("popen(") != std::string::npos ||
+                ln.find("_popen(") != std::string::npos ||
+                ln.find("system(") != std::string::npos ||
+                ln.find("execute_system_command") != std::string::npos ||
+                ln.find("validate_workspace_path") != std::string::npos ||
+                ln.find("is_path_authorized") != std::string::npos ||
+                ln.find("is_dir_within_or_authorized") != std::string::npos ||
+                ln.find("ENABLE_UNSAFE_HOST_EXEC") != std::string::npos ||
+                ln.find("g_server_exec") != std::string::npos ||
+                ln.find("g_allow_file_write") != std::string::npos) {
+                if (!is_vendored_hdr && slice_a_sinks.size() < 45) {
                     slice_a_sinks.push_back(prefix_path(rel) + ":" + std::to_string(li + 1) + " -> " + trim_ws(ln).substr(0, 110));
                 }
                 hits_a++;
             }
 
-            // Slice B sinks: Routing, Path normalization, URI vs Path, replaceFirst/replaceAll, CORS, Origin
+            // Slice B sinks: HTTP Server Routes, Path/URI Normalization, CORS, Web UI DOM/XSS/Iframe/PostMessage
             if (ln.find("getRequestURI") != std::string::npos ||
                 ln.find("getRequestPath") != std::string::npos ||
                 ln.find("replaceFirst") != std::string::npos ||
@@ -2408,14 +2829,23 @@ Pass0ReconResult run_pass0_recon(
                 ln.find("handleOptionsRequest") != std::string::npos ||
                 ln.find("Access-Control-Allow-Origin") != std::string::npos ||
                 ln.find("PathBlocklist") != std::string::npos ||
-                ln.find("Destination") != std::string::npos) {
-                if (slice_b_sinks.size() < 45) {
+                ln.find("Destination") != std::string::npos ||
+                ln.find("svr.Get(") != std::string::npos ||
+                ln.find("svr.Post(") != std::string::npos ||
+                ln.find("svr.Put(") != std::string::npos ||
+                ln.find("svr.Delete(") != std::string::npos ||
+                ln.find("innerHTML") != std::string::npos ||
+                ln.find("srcdoc") != std::string::npos ||
+                ln.find("new Function(") != std::string::npos ||
+                ln.find("eval(") != std::string::npos ||
+                ln.find("postMessage(") != std::string::npos) {
+                if (!is_vendored_hdr && slice_b_sinks.size() < 45) {
                     slice_b_sinks.push_back(prefix_path(rel) + ":" + std::to_string(li + 1) + " -> " + trim_ws(ln).substr(0, 110));
                 }
                 hits_b++;
             }
 
-            // Slice C sinks: SSL/TLS, TrustManager, HttpClient reload, SSRF URI checks, Hazelcast/Redis stores
+            // Slice C sinks: Outbound Network/SSRF, SSL/TLS Verification, Memory/Buffer/Binary Parsers, State Stores
             if (ln.find("X509TrustManager") != std::string::npos ||
                 ln.find("X509ExtendedTrustManager") != std::string::npos ||
                 ln.find("SSLContext") != std::string::npos ||
@@ -2424,42 +2854,72 @@ Pass0ReconResult run_pass0_recon(
                 ln.find("isSafeUri") != std::string::npos ||
                 ln.find("InetAddress.get") != std::string::npos ||
                 ln.find("Hazelcast") != std::string::npos ||
-                ln.find("Redis") != std::string::npos) {
-                if (slice_c_sinks.size() < 45) {
+                ln.find("Redis") != std::string::npos ||
+                ln.find("enable_server_certificate_verification") != std::string::npos ||
+                ln.find("CURLOPT_SSL_VERIFYPEER") != std::string::npos ||
+                ln.find("httplib::Client") != std::string::npos ||
+                ln.find("httplib::SSLClient") != std::string::npos ||
+                ln.find("WinHttp") != std::string::npos ||
+                ln.find("fetch_url") != std::string::npos ||
+                ln.find("strcpy(") != std::string::npos ||
+                ln.find("sprintf(") != std::string::npos ||
+                ln.find("sscanf(") != std::string::npos ||
+                ln.find("git worktree") != std::string::npos) {
+                if (!is_vendored_hdr && slice_c_sinks.size() < 45) {
                     slice_c_sinks.push_back(prefix_path(rel) + ":" + std::to_string(li + 1) + " -> " + trim_ws(ln).substr(0, 110));
                 }
                 hits_c++;
             }
         }
 
-        // Assign file to slices with priority ranking so core helpers (HttpUtils, AccessGate, Policy/OPA evaluators, WebsocketUtils)
-        // and gateways appear FIRST and are never truncated!
+        int vendored_penalty = is_vendored_hdr ? -45 : 0;
+        bool added_any = false;
         if (hits_a > 0 || low_rel.find("oidc/") != std::string::npos || low_rel.find("auth") != std::string::npos ||
             low_rel.find("gateway") != std::string::npos || low_rel.find("opa") != std::string::npos ||
-            low_rel.find("apikey") != std::string::npos || low_rel.find("httputils") != std::string::npos) {
-            int pa = 50 + std::min(30, hits_a * 4);
+            low_rel.find("apikey") != std::string::npos || low_rel.find("httputils") != std::string::npos ||
+            low_rel.find("tool_exec") != std::string::npos || low_rel.find("agentic") != std::string::npos ||
+            low_rel.find("mcp") != std::string::npos || low_rel.find("audit") != std::string::npos) {
+            int pa = 50 + std::min(30, hits_a * 4) + vendored_penalty;
             if (low_rel.find("httputils") != std::string::npos || low_rel.find("accessgate") != std::string::npos ||
-                low_rel.find("opa") != std::string::npos || low_rel.find("policy") != std::string::npos || low_rel.find("oauth") != std::string::npos) pa += 45;
-            if (low_rel.find("gateway") != std::string::npos) pa += 35;
+                low_rel.find("opa") != std::string::npos || low_rel.find("policy") != std::string::npos ||
+                low_rel.find("oauth") != std::string::npos || low_rel.find("tool_exec") != std::string::npos ||
+                low_rel.find("agentic") != std::string::npos || low_rel.find("mcp_client") != std::string::npos) pa += 45;
+            if (low_rel.find("gateway") != std::string::npos || low_rel.find("server.") != std::string::npos) pa += 35;
             ranked_a.push_back({pa, entry_label});
+            added_any = true;
         }
-        if (hits_b > 0 || low_rel.find("gateway") != std::string::npos || low_rel.find("cors") != std::string::npos ||
-            low_rel.find("websocket") != std::string::npos || low_rel.find("path") != std::string::npos ||
-            low_rel.find("openapi") != std::string::npos || low_rel.find("proxy") != std::string::npos ||
-            low_rel.find("httputils") != std::string::npos) {
-            int pb = 50 + std::min(30, hits_b * 4);
+        bool is_build_or_installer_script = (ext == ".bat" || ext == ".ps1" || ext == ".sh" || ext == ".iss" || low_rel.find("installer/") == 0);
+        if (!is_build_or_installer_script &&
+            (hits_b > 0 || low_rel.find("gateway") != std::string::npos || low_rel.find("cors") != std::string::npos ||
+             low_rel.find("websocket") != std::string::npos || low_rel.find("path") != std::string::npos ||
+             low_rel.find("openapi") != std::string::npos || low_rel.find("proxy") != std::string::npos ||
+             low_rel.find("httputils") != std::string::npos || low_rel.find("server.") != std::string::npos ||
+             low_rel.find("web_ui") != std::string::npos || low_rel.find("web/") == 0)) {
+            int pb = 50 + std::min(30, hits_b * 4) + vendored_penalty;
             if (low_rel.find("websocketutils") != std::string::npos || low_rel.find("corspolicy") != std::string::npos ||
-                low_rel.find("pathblocklist") != std::string::npos || low_rel.find("restgateway") != std::string::npos) pb += 45;
+                low_rel.find("pathblocklist") != std::string::npos || low_rel.find("restgateway") != std::string::npos ||
+                low_rel.find("server.") != std::string::npos || low_rel.find("web_ui") != std::string::npos ||
+                low_rel == "web/script.js" || low_rel == "web/index.html") pb += 45;
             ranked_b.push_back({pb, entry_label});
+            added_any = true;
         }
         if (hits_c > 0 || low_rel.find("ssl") != std::string::npos || low_rel.find("trust") != std::string::npos ||
             low_rel.find("consul") != std::string::npos || low_rel.find("hazelcast") != std::string::npos ||
             low_rel.find("store") != std::string::npos || low_rel.find("startup") != std::string::npos ||
-            low_rel.find("httputils") != std::string::npos) {
-            int pc = 50 + std::min(30, hits_c * 4);
+            low_rel.find("httputils") != std::string::npos || low_rel.find("engine.") != std::string::npos ||
+            low_rel.find("loader") != std::string::npos || low_rel.find("tokenizer") != std::string::npos ||
+            low_rel.find("multimodal") != std::string::npos || low_rel.find("metal") != std::string::npos) {
+            int pc = 50 + std::min(30, hits_c * 4) + vendored_penalty;
             if (low_rel.find("trust") != std::string::npos || low_rel.find("ssl") != std::string::npos ||
-                low_rel.find("httputils") != std::string::npos || low_rel.find("hazelcast") != std::string::npos) pc += 40;
+                low_rel.find("httputils") != std::string::npos || low_rel.find("hazelcast") != std::string::npos ||
+                low_rel.find("tool_exec") != std::string::npos || low_rel.find("mcp_client") != std::string::npos ||
+                low_rel.find("tokenizer") != std::string::npos || low_rel.find("expert_loader") != std::string::npos) pc += 40;
             ranked_c.push_back({pc, entry_label});
+            added_any = true;
+        }
+        // Guarantee no first-party production source file under src/ is orphaned from all slices
+        if (!added_any && !is_vendored_hdr && low_rel.find("src/") == 0) {
+            ranked_c.push_back({35, entry_label});
         }
     }
 
@@ -2477,7 +2937,11 @@ Pass0ReconResult run_pass0_recon(
     std::vector<std::string> slice_c_files = finalize_ranked(ranked_c);
     std::vector<std::string> slice_d_files = finalize_ranked(ranked_d);
 
-    out.bff_or_token_service_detected = (bff_signal_score >= 3);
+    out.cpp_native_detected = (cpp_file_count >= 3);
+    if (out.cpp_native_detected) {
+        out.detected_stacks.push_back("C++ / Native HTTP & Agentic Engine");
+    }
+    out.bff_or_token_service_detected = (!out.cpp_native_detected && bff_signal_score >= 3);
     if (out.bff_or_token_service_detected) {
         out.bff_checklist_markdown = get_bff_token_service_checklist_md();
         out.detected_stacks.push_back("BFF / OAuth2 / Token-Exchange Profile");
@@ -2490,23 +2954,35 @@ Pass0ReconResult run_pass0_recon(
     }
 
     out.slice_manifests = {
-        {"A", {{"name", "Slice A — AuthN, AuthZ, Token Lifecycle & Policy Docs Parity"}, {"files", slice_a_files}, {"sinks", slice_a_sinks}}},
-        {"B", {{"name", "Slice B — Routing, Path/URL Normalization & CORS Master-Switch Parity"}, {"files", slice_b_files}, {"sinks", slice_b_sinks}}},
-        {"C", {{"name", "Slice C — Outbound TLS, SSRF Caller-Trace, Hot Reloads & Distributed Stores"}, {"files", slice_c_files}, {"sinks", slice_c_sinks}}},
-        {"D", {{"name", "Slice D — Config Defaults, Helm Packaging Drift & Git History OPSEC"}, {"files", slice_d_files}, {"sinks", slice_d_sinks}}}
+        {"A", {{"name", out.cpp_native_detected
+            ? "Slice A — AuthN/AuthZ, Command Execution & Workspace Sandbox Boundaries"
+            : "Slice A — AuthN, AuthZ, Token Lifecycle & Policy Docs Parity"}, {"files", slice_a_files}, {"sinks", slice_a_sinks}}},
+        {"B", {{"name", out.cpp_native_detected
+            ? "Slice B — HTTP Server Routes, CORS, Path Traversal & Web UI XSS/Iframe Isolation"
+            : "Slice B — Routing, Path/URL Normalization & CORS Master-Switch Parity"}, {"files", slice_b_files}, {"sinks", slice_b_sinks}}},
+        {"C", {{"name", out.cpp_native_detected
+            ? "Slice C — Outbound SSRF/TLS, Binary/Tensor Parsers & Memory/Thread Safety"
+            : "Slice C — Outbound TLS, SSRF Caller-Trace, Hot Reloads & Distributed Stores"}, {"files", slice_c_files}, {"sinks", slice_c_sinks}}},
+        {"D", {{"name", out.cpp_native_detected
+            ? "Slice D — Build/Installer Scripts, Credential Storage & Git History OPSEC"
+            : "Slice D — Config Defaults, Helm Packaging Drift & Git History OPSEC"}, {"files", slice_d_files}, {"sinks", slice_d_sinks}}}
     };
 
     // Build human + LLM readable pass0_recon.md
     std::ostringstream md;
     md << "# Pass-0 Deterministic Repository Recon\n\n";
-    md << "- **Target Repository:** `" << (out.repo_rel_prefix.empty() ? "." : out.repo_rel_prefix) << "`\n";
+    md << "- **Target Repository:** `" << (out.repo_rel_prefix.empty() ? repo_root.filename().string() : out.repo_rel_prefix) << "`";
+    if (!out.checked_out_ref.empty()) md << " (branch/ref: `" << out.checked_out_ref << "`)";
+    md << "\n";
     md << "- **Production Files Indexed:** " << out.total_source_files << " (" << out.total_lines_of_code << " LOC)\n";
     if (out.git_present) {
         md << "- **Git HEAD:** `" << out.head_sha << "` ("
            << (out.git_historical_checkout ? "historical detached checkout — history scan scoped to `HEAD` ancestry" : "branch tip — history scan across `--all` refs")
            << ")\n";
     }
-    if (out.bff_or_token_service_detected) {
+    if (out.cpp_native_detected) {
+        md << "- **Domain Skill Activated:** C++ / Native HTTP Server, Agentic Tooling & Web UI Security Checklist\n";
+    } else if (out.bff_or_token_service_detected) {
         md << "- **Domain Skill Activated:** OAuth2 BFF & Federation Token-Service Security Checklist\n";
     }
     if (!out.git_hits.empty()) {
@@ -2535,10 +3011,13 @@ Pass0ReconResult run_pass0_recon(
             {"session_id", out.session_id},
             {"repo_root_abs", out.repo_root_abs},
             {"repo_rel_prefix", out.repo_rel_prefix},
+            {"checked_out_ref", out.checked_out_ref},
+            {"prod_grep_scope", out.prod_grep_scope},
             {"head_sha", out.head_sha},
             {"git_present", out.git_present},
             {"git_historical_checkout", out.git_historical_checkout},
             {"bff_or_token_service_detected", out.bff_or_token_service_detected},
+            {"cpp_native_detected", out.cpp_native_detected},
             {"total_source_files", out.total_source_files},
             {"total_lines_of_code", out.total_lines_of_code},
             {"slice_manifests", out.slice_manifests},
@@ -2568,6 +3047,8 @@ Pass0ReconResult run_pass0_recon(
 // ════════════════════════════════════════════════════════════════════════════════
 
 json build_slice_prompts_json(const std::string& session_id, const Pass0ReconResult& recon) {
+    if (!recon.ok) return json::array();
+
     auto format_list = [](const json& arr, size_t max_items) -> std::string {
         if (!arr.is_array() || arr.empty()) return "  (none indexed)\n";
         std::ostringstream oss;
@@ -2579,6 +3060,8 @@ json build_slice_prompts_json(const std::string& session_id, const Pass0ReconRes
         return oss.str();
     };
 
+    const std::string grep_scope = recon.prod_grep_scope.empty() ? "src/" : recon.prod_grep_scope;
+
     std::string extra_audit_tools_doc =
         "### Additional Audit Ledger Tools Available in `<tool_call>`:\n"
         "- `record_finding`: `{\"name\": \"record_finding\", \"arguments\": {\"file\": \"<rel_path>\", \"start_line\": 10, \"end_line\": 25, \"additional_locations\": [{\"file\": \"...\", \"start_line\": 1, \"end_line\": 5}], \"git_commit_sha\": \"\", \"severity\": \"Critical|High|Medium|Low|Info\", \"title\": \"...\", \"cwe\": \"CWE-...\", \"applicability\": \"...\", \"caller_trace\": \"...\", \"attack_mechanics\": \"...\", \"remediation\": \"...\"}}`\n"
@@ -2587,10 +3070,10 @@ json build_slice_prompts_json(const std::string& session_id, const Pass0ReconRes
     std::string common_rules =
         extra_audit_tools_doc +
         "MANDATORY V2 AUDIT SLICE EXECUTION RULES:\n"
-        "1. Read actual source implementations with `read_file` — BATCH 2 to 4 `read_file` calls per round, and for files <= 600 lines (like `HttpUtils.java` or `ApiGateway.java`) read 220–300 lines per chunk (`start_line=1, end_line=260` then `261..560`) rather than nibbling 50 lines per step! NEVER guess what a helper method does from its name.\n"
-        "2. MANDATORY CALLER-TRACE RULE: Before recording ANY bug in a helper/service/utility class, run `execute_command` with `grep -rn` across `src/main/` to list every production caller. If 0 callers exist in `src/main/`, call `record_ruled_out` (dead code) and NEVER invent callers or HTTP headers!\n"
+        "1. Read actual source implementations with `read_file` — BATCH 2 to 4 `read_file` calls per round! For files <= 600 lines, read 220–300 lines per chunk (`start_line=1, end_line=260` then `261..560`). For large files (> 800 lines, e.g. multi-thousand-line `.cpp`/`.hpp`/`.js` files), use the Pass-0 `file:line` sink pointers above or `execute_command` with `grep -n` to jump directly to security-critical functions with targeted `read_file(path, start_line, end_line)` windows (`150–260` lines per read) instead of reading sequentially from line 1! NEVER guess what a helper function/method does from its name.\n"
+        "2. MANDATORY CALLER-TRACE RULE: Before recording ANY bug in a helper/utility function or class, run `execute_command` with `grep -rn` across `" + grep_scope + "` to list every production caller. If 0 production callers exist, call `record_ruled_out` (dead code) and NEVER invent callers or HTTP headers!\n"
         "3. ENGINE-OWNED PERSISTENCE: The moment you verify a real vulnerability (while exact line numbers are right in front of you), IMMEDIATELY call `record_finding(...)` in your very next tool call (you may emit multiple `<tool_call>` blocks in the same response, e.g. `record_finding` + next `read_file`)! Do NOT wait until the end of the slice — your KV cache will be wiped cleanly after this slice, and ONLY findings saved via `record_finding(...)` survive into the final report!\n"
-        "4. Also call `record_ruled_out(...)` for important security controls you verified as safe (e.g. hashed API keys, explicit auth allowlists, dead-code helpers).\n"
+        "4. Also call `record_ruled_out(...)` for important security controls you verified as safe (e.g. strict path canonicalization, disabled host exec defaults, hashed credentials, dead-code helpers).\n"
         "5. Once every confirmed vulnerability and verified safe control in this slice is locked via `record_finding` / `record_ruled_out`, reply `SLICE_CLEAN` with a brief 3-bullet slice completion summary (do NOT write the full report).\n";
 
     const bool is_external_repo_prefix =
@@ -2618,28 +3101,52 @@ json build_slice_prompts_json(const std::string& session_id, const Pass0ReconRes
         return p.str();
     };
 
-    std::string check_a =
-        "- Read `SECURITY.md`, `docs/*.md` security docs, AND shared auth/token utility classes (e.g. token extraction vs cryptographic signature verification helpers) FIRST!\n"
-        "- CRITICAL TRAP WARNING & IMMEDIATE LOCK RULE: Do NOT confuse a gateway/controller's own private `authorizeRequest(...)` helper or optimistic Javadoc comments with cryptographic JWT signature verification! Always read the underlying token helper body to verify whether it checks JWS signatures (`JWTProcessor` / `JwtDecoder` / `AccessGate`) or ONLY strips the raw `'Bearer '` prefix (`substring(7)`). If any network gateway/entrypoint lacks cryptographic JWT verification, call `record_finding` (Critical) IMMEDIATELY right after reading those lines — do NOT wait until the end of the slice!\n"
-        "- MANDATORY SIBLING-CALLER BREADTH RULE: Never stop after finding one unverified caller! Inspect EVERY OTHER caller returned by `grep` across all sibling gateways/handlers (REST, WebSocket, SSE/MCP, WebDAV, gRPC, BFF) — specifically check whether conditional auth flags (e.g. `secured: false` / `!requiresSubscription()`) combined with OPA/policy evaluation skip signature verification and feed a raw, unverified Bearer token directly into the policy evaluator! If confirmed, lock each distinct gateway flaw immediately as a separate `record_finding`!\n"
-        "- Inspect policy/OPA input builders (e.g. `buildInput(...)` / `evaluate(...)`) and compare them verbatim against documented policy schemas in `docs/*.md` (`input.path`, `input.method`, `input.token`): check for omitted request metadata or root-level JWT claim flattening (`putAll(payload)`) that can overwrite policy fields, and lock via `record_finding` citing exact documented JSON key names.\n"
-        "- Check JWT `aud`/`iss`/`exp` validation in OAuth2/OIDC providers, session/ticket TTL vs token `exp`, and verify whether API key stores hash keys before lookup (if SHA-256 hashed, rule out timing attacks via `record_ruled_out`).";
-
-    std::string check_b =
-        "- Compare exact path representations across security checks vs backend forwarding (`getRequestPath()` vs raw `getRequestURI()`, `;` URL matrix parameters, `%2F` encoded slashes, dot-segment checks vs disabled defaults).\n"
-        "- Inspect path rewriting and forwarding helpers across REST and WebSocket gateways: check unescaped regex `replaceFirst(...)` / `replaceAll(...)` vs anchored literal prefix slicing, and call `record_finding` immediately when confirmed!\n"
-        "- Check **CORS Master-Switch Parity** across all HTTP/WebSocket handlers and startup wiring: check whether `if (!corsEnabled) { ... return; }` is enforced before emitting CORS headers AND wired at startup. IMPORTANT: If `if (!corsEnabled)` is ALREADY enforced and wired at startup, do NOT file a false positive — record it via `record_ruled_out` as a verified safe control!\n"
-        "- Check secondary routing/copy headers (`Destination`, `X-Original-URL`, `X-Forwarded-*`) and recursion/depth limit defaults.";
-
-    std::string check_c =
-        "- Inspect custom `X509TrustManager` vs `X509ExtendedTrustManager` implementations, `SSLContext` / `SSLEngine` builders, and outbound `HttpClient` / proxy TLS settings: verify both certificate chain validation and peer hostname/SAN verification during `SSLEngine` handshakes.\n"
-        "- Inspect dynamic reload callbacks (service discovery, truststore/keystore/JWKS hot-reloads): check shared `HttpClient` / SSL lifecycle and concurrent consumer hazards.\n"
-        "- Inspect SSRF / URI validation helpers (e.g. `isSafeUri`, spec/webhook endpoint validators): MANDATORY — run `grep -rn` across `src/main/` first! If a helper has 0 callers in `src/main/`, record it via `record_ruled_out` as dead code, then inspect the LIVE outbound URL validation path (DNS-rebinding / multi-A-record / RFC1918 handling)!\n"
-        "- Inspect distributed caches & session/ticket stores (Hazelcast/Redis `IMap`/cache stores and cluster config): check whether raw Bearer JWTs or secrets are stored unencrypted in cluster maps, multicast discovery defaults, and serialization filters.";
-
+    std::string check_a, check_b, check_c;
     std::ostringstream check_d;
-    check_d << "- Inspect standalone app config (`config/config.yaml`, `application.yml`), `helm/**/templates/configmap.yaml`, `values.yaml`, `Dockerfile`, and `.github/workflows/*`.\n"
-            << "- **CONSOLIDATION RULE FOR CONFIG / HELM DRIFT:** Do NOT file 4–6 separate micro-findings on `config.yaml`! Consolidate Config-vs-Helm omitted keys and insecure defaults into **AT MOST 1–2 comprehensive findings** (e.g., 1 High finding covering unbounded request size/time DoS limits like `maxRequestSize: -1` omitted from Helm, and 1 High/Medium finding covering security enforcement flags defaulting off & omitted from `helm/**/templates/configmap.yaml`). Never guess configuration class line numbers without reading those exact lines!\n";
+
+    if (recon.cpp_native_detected) {
+        check_a =
+            "- Inspect `README.md` / `RULES.md` / `SECURITY.md` first for documented security & sandboxing guarantees, then jump directly to the Pass-0 `file:line` sinks in `src/`!\n"
+            "- **HTTP API Authentication & Bind Exposure:** Check default server bind address (`0.0.0.0` vs `127.0.0.1`) and verify whether sensitive HTTP endpoints (`/v1/*`, `/api/settings/*`, `/api/mcp/*`, `/api/workspace/*`, `/api/audit/*`, `/api/sessions/*`) require an API key / bearer token or allow unauthenticated network callers!\n"
+            "- **Command / Process Execution & MCP Spawning:** Trace `execute_system_command`, `CreateProcess`, `popen`, `system`, and MCP server registration/spawning: verify compile-time (`ENABLE_UNSAFE_HOST_EXEC`) and runtime (`--exec` / `g_server_exec`) gates, check whether any HTTP endpoint can register or spawn arbitrary commands (e.g. MCP stdio server registration!) even when `--exec` is off, and check shell/command-line argument injection!\n"
+            "- **Workspace Path Sandbox & Wildcard Overrides:** Trace `validate_workspace_path`, `is_path_authorized`, `is_dir_within_or_authorized`, and callers of `read_file` / `write_file` / `edit_file`: check whether `override_workspace_root = \"*\"`, client-supplied `authorized_paths` in HTTP JSON bodies, symlinks/junctions, or case/prefix comparisons allow reading or writing arbitrary host files outside `workspace/`! Lock any confirmed bypass immediately via `record_finding`.";
+
+        check_b =
+            "- **Cross-Origin Localhost Drive-By (`CORS: *`):** Inspect `httplib::Server` routes across `server.cpp`, `agentic.cpp`, `audit_v2.cpp`, and `web_ui.cpp`: check whether `Access-Control-Allow-Origin: *` + `OPTIONS` preflight handlers allow a malicious external web page visited in the user's browser to silently invoke `http://localhost:<port>/api/...` to read workspace files, steal saved sessions/API keys, change settings, or execute tools!\n"
+            "- **HTTP Route Path Traversal & Proxy/PAC Exposure:** Inspect `/api/workspace/open-file`, `/api/sessions/*`, `/api/audit/*`, `/proxy.pac`, and built-in HTTP proxy endpoints for path traversal, SSRF/open-proxy abuse, or arbitrary file disclosure.\n"
+            "- **Web UI DOM XSS & Preview Iframe Escape:** Inspect `web/script.js` and `web/index.html` around `innerHTML`, markdown/tool/citation renderers, `srcdoc` / Live Preview `iframe` `sandbox` attributes (`allow-scripts` + `allow-same-origin` combinations!), and `window.addEventListener('message', ...)` origin validation.";
+
+        check_c =
+            "- **Outbound SSRF & TLS Certificate Verification:** Inspect `fetch_url`, proxy/search fetchers, and `httplib::Client` / `SSLClient` / `WinHttp` / `curl` usage: check whether `enable_server_certificate_verification(false)` disables TLS certificate validation (MITM!), and whether `fetch_url` / proxy endpoints block loopback/RFC1918/cloud-metadata (`169.254.169.254`) IPs and HTTP redirects!\n"
+            "- **Binary / Model / Image / JSON Parser & Memory Safety:** Inspect `tokenizer.cpp`, `expert_loader.hpp`, `multimodal.cpp`, `image_loader.hpp`, and `engine.hpp` for unchecked integer overflows on untrusted header sizes, out-of-bounds buffer reads/writes, `memcpy` / `sscanf` bounds, and `git worktree` / PoC command construction.\n"
+            "- **Thread Safety & Concurrent Server State:** Check shared global state (`g_current_system_prompt`, `g_workspace_root`, `g_cookie_jar`, KV cache / engine state) accessed concurrently across `httplib` worker threads without synchronization.";
+
+        check_d << "- Inspect `CMakeLists.txt`, `install.ps1`, `install.sh`, `build_fast.bat`, `installer/*`, `src/main.cpp`, and `.gitignore`.\n"
+                << "- **Supply Chain & Runtime Downloads:** Check installer scripts and runtime auto-downloaders (e.g. `.moecher_runtime` npm/binary downloads, CDN `<script>` tags without Subresource Integrity `integrity=...` hashes) for unpinned or unverified code execution.\n"
+                << "- **Local Secret & Credential Storage:** Check how cloud API keys, OAuth tokens (`oauth_creds.json`), cookies (`cookie_jar.json`), and `server_config.json` are stored on disk (plaintext vs OS keychain / restrictive ACLs) and whether any endpoint echoes full or partial secrets back over HTTP.\n";
+    } else {
+        check_a =
+            "- Read `SECURITY.md`, `docs/*.md` security docs, AND shared auth/token utility classes (e.g. token extraction vs cryptographic signature verification helpers) FIRST!\n"
+            "- CRITICAL TRAP WARNING & IMMEDIATE LOCK RULE: Do NOT confuse a gateway/controller's own private `authorizeRequest(...)` helper or optimistic Javadoc comments with cryptographic JWT signature verification! Always read the underlying token helper body to verify whether it checks JWS signatures (`JWTProcessor` / `JwtDecoder` / `AccessGate`) or ONLY strips the raw `'Bearer '` prefix (`substring(7)`). If any network gateway/entrypoint lacks cryptographic JWT verification, call `record_finding` (Critical) IMMEDIATELY right after reading those lines — do NOT wait until the end of the slice!\n"
+            "- MANDATORY SIBLING-CALLER BREADTH RULE: Never stop after finding one unverified caller! Inspect EVERY OTHER caller returned by `grep` across all sibling gateways/handlers (REST, WebSocket, SSE/MCP, WebDAV, gRPC, BFF) — specifically check whether conditional auth flags (e.g. `secured: false` / `!requiresSubscription()`) combined with OPA/policy evaluation skip signature verification and feed a raw, unverified Bearer token directly into the policy evaluator! If confirmed, lock each distinct gateway flaw immediately as a separate `record_finding`!\n"
+            "- Inspect policy/OPA input builders (e.g. `buildInput(...)` / `evaluate(...)`) and compare them verbatim against documented policy schemas in `docs/*.md` (`input.path`, `input.method`, `input.token`): check for omitted request metadata or root-level JWT claim flattening (`putAll(payload)`) that can overwrite policy fields, and lock via `record_finding` citing exact documented JSON key names.\n"
+            "- Check JWT `aud`/`iss`/`exp` validation in OAuth2/OIDC providers, session/ticket TTL vs token `exp`, and verify whether API key stores hash keys before lookup (if SHA-256 hashed, rule out timing attacks via `record_ruled_out`).";
+
+        check_b =
+            "- Compare exact path representations across security checks vs backend forwarding (`getRequestPath()` vs raw `getRequestURI()`, `;` URL matrix parameters, `%2F` encoded slashes, dot-segment checks vs disabled defaults).\n"
+            "- Inspect path rewriting and forwarding helpers across REST and WebSocket gateways: check unescaped regex `replaceFirst(...)` / `replaceAll(...)` vs anchored literal prefix slicing, and call `record_finding` immediately when confirmed!\n"
+            "- Check **CORS Master-Switch Parity** across all HTTP/WebSocket handlers and startup wiring: check whether `if (!corsEnabled) { ... return; }` is enforced before emitting CORS headers AND wired at startup. IMPORTANT: If `if (!corsEnabled)` is ALREADY enforced and wired at startup, do NOT file a false positive — record it via `record_ruled_out` as a verified safe control!\n"
+            "- Check secondary routing/copy headers (`Destination`, `X-Original-URL`, `X-Forwarded-*`) and recursion/depth limit defaults.";
+
+        check_c =
+            "- Inspect custom `X509TrustManager` vs `X509ExtendedTrustManager` implementations, `SSLContext` / `SSLEngine` builders, and outbound `HttpClient` / proxy TLS settings: verify both certificate chain validation and peer hostname/SAN verification during `SSLEngine` handshakes.\n"
+            "- Inspect dynamic reload callbacks (service discovery, truststore/keystore/JWKS hot-reloads): check shared `HttpClient` / SSL lifecycle and concurrent consumer hazards.\n"
+            "- Inspect SSRF / URI validation helpers (e.g. `isSafeUri`, spec/webhook endpoint validators): MANDATORY — run `grep -rn` across `" + grep_scope + "` first! If a helper has 0 callers in `" + grep_scope + "`, record it via `record_ruled_out` as dead code, then inspect the LIVE outbound URL validation path (DNS-rebinding / multi-A-record / RFC1918 handling)!\n"
+            "- Inspect distributed caches & session/ticket stores (Hazelcast/Redis `IMap`/cache stores and cluster config): check whether raw Bearer JWTs or secrets are stored unencrypted in cluster maps, multicast discovery defaults, and serialization filters.";
+
+        check_d << "- Inspect standalone app config (`config/config.yaml`, `application.yml`), `helm/**/templates/configmap.yaml`, `values.yaml`, `Dockerfile`, and `.github/workflows/*`.\n"
+                << "- **CONSOLIDATION RULE FOR CONFIG / HELM DRIFT:** Do NOT file 4–6 separate micro-findings on `config.yaml`! Consolidate Config-vs-Helm omitted keys and insecure defaults into **AT MOST 1–2 comprehensive findings** (e.g., 1 High finding covering unbounded request size/time DoS limits like `maxRequestSize: -1` omitted from Helm, and 1 High/Medium finding covering security enforcement flags defaulting off & omitted from `helm/**/templates/configmap.yaml`). Never guess configuration class line numbers without reading those exact lines!\n";
+    }
     if (!recon.helm_config_drift.empty()) {
         check_d << "\n### Pass-0 Deterministic Config-vs-Helm Key Drift (" << recon.helm_config_drift.size() << " security/limit key(s) omitted from `helm/**/templates/`):\n";
         size_t dlim = std::min<size_t>(25, recon.helm_config_drift.size());
@@ -2663,10 +3170,10 @@ json build_slice_prompts_json(const std::string& session_id, const Pass0ReconRes
     }
 
     return json::array({
-        {{"id", "A"}, {"title", "Slice A — AuthN, AuthZ & Policy Docs Parity"}, {"max_rounds", 26}, {"prompt", make_slice_prompt("A", check_a)}},
-        {{"id", "B"}, {"title", "Slice B — Routing, Path/URI & CORS Parity"}, {"max_rounds", 20}, {"prompt", make_slice_prompt("B", check_b)}},
-        {{"id", "C"}, {"title", "Slice C — Outbound TLS, SSRF & State Stores"}, {"max_rounds", 18}, {"prompt", make_slice_prompt("C", check_c)}},
-        {{"id", "D"}, {"title", "Slice D — Config/Helm Drift & Git History OPSEC"}, {"max_rounds", 18}, {"prompt", make_slice_prompt("D", check_d.str())}}
+        {{"id", "A"}, {"title", recon.slice_manifests["A"].value("name", "Slice A")}, {"max_rounds", 26}, {"prompt", make_slice_prompt("A", check_a)}},
+        {{"id", "B"}, {"title", recon.slice_manifests["B"].value("name", "Slice B")}, {"max_rounds", 20}, {"prompt", make_slice_prompt("B", check_b)}},
+        {{"id", "C"}, {"title", recon.slice_manifests["C"].value("name", "Slice C")}, {"max_rounds", 18}, {"prompt", make_slice_prompt("C", check_c)}},
+        {{"id", "D"}, {"title", recon.slice_manifests["D"].value("name", "Slice D")}, {"max_rounds", 18}, {"prompt", make_slice_prompt("D", check_d.str())}}
     });
 }
 
@@ -2849,19 +3356,30 @@ json build_critic_context_for_finding(const std::string& session_id, const std::
                 expanded_code = oss.str();
 
                 std::string f_ext = to_lower_ascii(f_abs.extension().string());
-                if (f_ext == ".java" || f_ext == ".kt" || f_ext == ".ts" || f_ext == ".tsx" ||
+                bool is_cpp_f = (f_ext == ".cpp" || f_ext == ".cc" || f_ext == ".hpp" || f_ext == ".h" || f_ext == ".c" || f_ext == ".cu" || f_ext == ".inl");
+                if (is_cpp_f || f_ext == ".java" || f_ext == ".kt" || f_ext == ".ts" || f_ext == ".tsx" ||
                     f_ext == ".js" || f_ext == ".py" || f_ext == ".go" || f_ext == ".cs" || f_ext == ".rs") {
                     struct SymTrack { const char* label; const char* needle; std::vector<int> lns; };
-                    std::vector<SymTrack> tracks = {
-                        {"AccessGate", "accessgate", {}},
-                        {"JWTProcessor", "jwtprocessor", {}},
-                        {"httpUtils.authorizeRequest(", "httputils.authorizerequest(", {}},
-                        {"httpUtils.isAuthorized(", "httputils.isauthorized(", {}},
-                        {"httpUtils.isTokenValid(", "httputils.istokenvalid(", {}},
-                        {"JwtDecoder", "jwtdecoder", {}},
-                        {"processAuthorizationAccessToken(", "processauthorizationaccesstoken(", {}},
-                        {"Policy.evaluate(", ".evaluate(", {}}
-                    };
+                    std::vector<SymTrack> tracks = is_cpp_f
+                        ? std::vector<SymTrack>{
+                            {"validate_workspace_path(", "validate_workspace_path(", {}},
+                            {"is_path_authorized(", "is_path_authorized(", {}},
+                            {"is_dir_within_or_authorized(", "is_dir_within_or_authorized(", {}},
+                            {"ENABLE_UNSAFE_HOST_EXEC", "enable_unsafe_host_exec", {}},
+                            {"g_server_exec", "g_server_exec", {}},
+                            {"enable_server_certificate_verification(", "enable_server_certificate_verification(", {}},
+                            {"Authorization", "authorization", {}}
+                          }
+                        : std::vector<SymTrack>{
+                            {"AccessGate", "accessgate", {}},
+                            {"JWTProcessor", "jwtprocessor", {}},
+                            {"httpUtils.authorizeRequest(", "httputils.authorizerequest(", {}},
+                            {"httpUtils.isAuthorized(", "httputils.isauthorized(", {}},
+                            {"httpUtils.isTokenValid(", "httputils.istokenvalid(", {}},
+                            {"JwtDecoder", "jwtdecoder", {}},
+                            {"processAuthorizationAccessToken(", "processauthorizationaccesstoken(", {}},
+                            {"Policy.evaluate(", ".evaluate(", {}}
+                          };
                     std::vector<std::string> active_guards;
                     bool in_block_comment = false;
                     for (int ln = 1; ln <= (int)lines.size(); ++ln) {
@@ -3007,7 +3525,7 @@ json build_critic_context_for_finding(const std::string& session_id, const std::
     std::ostringstream prompt;
     prompt << "You are the **Hostile Senior Maintainer** of this repository reviewing candidate `" << target->id << "`.\n"
            << "Your sole job is to challenge this finding against the ACTUAL executable source code below and try to DISPROVE it if it is:\n"
-           << "- Dead code with 0 production callers in `src/main/`\n"
+           << "- Dead code with 0 production callers in `src/` / `web/`\n"
            << "- Contradicted by an active executable guard right inside `verbatim_code` + `git grep` wiring (for example, if a finding claims a method ignores `corsEnabled: false`, yet `verbatim_code` has an executable `if (!corsEnabled) { ... return; }` early-return guard AND `Startup.java` wires `setCorsEnabled(...)`, you MUST return `DISPROVE`!)\n"
            << "- Already mitigated upstream/downstream in executable code (e.g., input already SHA-256 hashed via `hashApiKey`), or explicitly placed out of scope by `SECURITY.md` trust boundaries\n"
            << "- Overstated in severity (if real but narrower in scope, use `REFINE` to calibrate severity/applicability accurately).\n\n"
@@ -3033,7 +3551,7 @@ json build_critic_context_for_finding(const std::string& session_id, const std::
         prompt << "### Verbatim Historical Git Commit Diff (`commit " << target->git_commit_sha << "` — `" << target->file << "`)\n```diff\n"
                << expanded_code << "\n```\n\n";
     } else {
-        prompt << "### Verbatim Disk Context (`" << target->file << "`)\n```java\n" << expanded_code << "\n```\n\n";
+        prompt << "### Verbatim Disk Context (`" << target->file << "`)\n```" << infer_code_fence_lang(target->file) << "\n" << expanded_code << "\n```\n\n";
     }
     if (!expanded_additional_locs.empty()) {
         prompt << "### Expanded Corroborating / Additional Locations\n" << expanded_additional_locs;
@@ -3804,12 +4322,19 @@ void register_audit_v2_routes(httplib::Server& svr) {
                 }
             }
             auto r = run_pass0_recon(sid, prompt, auth_paths);
+            if (!r.ok) {
+                res.set_content(json{{"ok", false}, {"error", r.error_message}}.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
+                return;
+            }
             json slices = build_slice_prompts_json(r.session_id, r);
             json resp = {
                 {"ok", r.ok},
                 {"session_id", r.session_id},
                 {"repo_root_abs", r.repo_root_abs},
                 {"repo_rel_prefix", r.repo_rel_prefix},
+                {"checked_out_ref", r.checked_out_ref},
+                {"prod_grep_scope", r.prod_grep_scope},
+                {"cpp_native_detected", r.cpp_native_detected},
                 {"head_sha", r.head_sha},
                 {"git_present", r.git_present},
                 {"git_historical_checkout", r.git_historical_checkout},

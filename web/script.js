@@ -7345,8 +7345,11 @@ async function sendMessage(options = {}) {
                 }
             };
 
-            // ── Stage 0: Pass-0 Deterministic Recon & Drift Map (<1s, 0 LLM tokens) ──
-            setLiveStatus('🔍 Pass 0: Running deterministic Git pickaxe, sink indexer & Helm key-drift scan...');
+            // ── Stage 0: Pass-0 Deterministic Recon & Drift Map ──
+            const promptHasGitUrl = /(?:https?:\/\/(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/|git@[A-Za-z0-9.-]+:)/i.test(text);
+            setLiveStatus(promptHasGitUrl
+                ? '🔍 Pass 0: Cloning / syncing target Git repository & running deterministic security recon...'
+                : '🔍 Pass 0: Running deterministic Git pickaxe, sink indexer & config drift scan...');
             const p0Start = performance.now();
             const p0Res = await fetch(`${getApiBase()}/api/audit/pass0`, {
                 method: 'POST',
@@ -7371,6 +7374,12 @@ async function sendMessage(options = {}) {
                 renderMarkdownContent(lastRoundContent, mainContent);
                 chatHistory.push({ role: 'assistant', content: lastRoundContent });
                 showAuthPrompt(p0Data.authorization_required.tool || 'security_audit', reqAuthPath, 'pass0', text);
+            } else if (!p0Data || p0Data.ok === false) {
+                if (liveBadge) liveBadge.remove();
+                turnWasInterrupted = true;
+                lastRoundContent = `⚠️ **Security Audit Target Resolution Failed**\n\n${(p0Data && p0Data.error) ? p0Data.error : 'Could not resolve or clone the requested repository.'}`;
+                renderMarkdownContent(lastRoundContent, mainContent);
+                chatHistory.push({ role: 'assistant', content: lastRoundContent });
             } else {
 
             appendAuditStageDividerDOM(
@@ -7499,8 +7508,8 @@ async function sendMessage(options = {}) {
                     const hdr = (lines[0] || '').trim().slice(0, 180);
                     const kept = [];
                     const sigRe = /^\s*(\d+):\s*(.*)$/;
-                    const codeDeclRe = /\b(class|interface|enum|record|public|private|protected|def|func|function|export\s+async|export\s+function)\b/;
-                    const secKeyRe = /(authorize|verify|processAuthorization|getBearerToken|AccessGate|opa|policy|evaluate|buildInput|hashApiKey|isSafeUri|assertSpec|cors|Origin|replaceFirst|replaceAll|normalizePath|Hazelcast|TrustManager|SSLContext|maxRequest|rejectDot|allowQuery|enforce|secured|protected|cookie|ticket|session|secret|password|trustStore|keyStore|return\s+|throw\s+new)/i;
+                    const codeDeclRe = /\b(class|struct|namespace|interface|enum|record|public|private|protected|void|bool|def|func|function|export\s+async|export\s+function)\b/;
+                    const secKeyRe = /(authorize|verify|processAuthorization|getBearerToken|AccessGate|opa|policy|evaluate|buildInput|hashApiKey|isSafeUri|assertSpec|cors|Origin|replaceFirst|replaceAll|normalizePath|Hazelcast|TrustManager|SSLContext|svr\.(?:Get|Post|Put|Delete)|CreateProcess|popen|system\(|execute_system_command|validate_workspace_path|is_path_authorized|innerHTML|srcdoc|postMessage|fetch_url|certificate|maxRequest|rejectDot|allowQuery|enforce|secured|protected|cookie|ticket|session|secret|password|trustStore|keyStore|return\s+|throw\s+new)/i;
                     const yamlKeyRe = /^\s{0,6}[A-Za-z0-9_.-]+\s*:\s*[^\s#]/;
 
                     for (let i = 1; i < lines.length && kept.length < 45; i++) {
@@ -7606,7 +7615,7 @@ async function sendMessage(options = {}) {
                             const isGitInspectCmd = /\bgit\s+(?:--no-pager\s+)?(?:show|log|diff|cat-file|blame|rev-parse)\b/.test(cmdStr);
                             const hasDiskRedirect = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|NUL\b|&)[^\s|;&]+/i.test(cmdStr);
                             const isRawFileDump = !isGitInspectCmd && !/\bgrep\b/.test(cmdStr) &&
-                                /\b(sed\s+-n|awk\s+'NR|cat\s+[^\s|]+\.(?:java|yaml|yml|ts|py|go|xml)|head\s+-n|tail\s+-n)\b/.test(cmdStr);
+                                /\b(sed\s+-n|awk\s+'NR|cat\s+[^\s|]+\.(?:cpp|hpp|h|c|cu|inl|js|html|java|yaml|yml|ts|py|go|rs|xml)|head\s+-n|tail\s+-n)\b/.test(cmdStr);
                             if (hasDiskRedirect) {
                                 blockedRedundantRead = true;
                                 toolOut = `[Audit slices are strictly read-only — do NOT redirect command output to temporary files on disk. Run 'git show <sha>:<file> | nl -ba' or 'git show <sha> -- <file>' directly to inspect historical commits with line numbers.]`;
@@ -8285,7 +8294,7 @@ async function sendMessage(options = {}) {
                     lastMsg.content = (lastMsg.content || '') +
                         '\n\n[Mandatory Pre-Report Verification Phase — 15 Tool Rounds Remaining Before Final Synthesis]\n' +
                         'Stop general exploration and use your remaining tool calls NOW to execute BOTH mandatory pre-report rules on your candidate findings:\n' +
-                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across `src/main/` via `execute_command` to list every caller. If 0 callers exist in `src/main/`, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY caller in `src/main/` to check whether any caller passes unvalidated or unverified input!\n' +
+                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across production source directories (`src/`, `web/`, `src/main/`, etc.) via `execute_command` to list every caller. If 0 production callers exist, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY production caller to check whether any caller passes unvalidated or unverified input!\n' +
                         '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!';
                 }
             }
@@ -9065,7 +9074,7 @@ async function sendMessage(options = {}) {
                         chatHistory.length = preRoundHistoryLen;
                         if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'tool') {
                             chatHistory[chatHistory.length - 1].content += isSecurityAuditTurn
-                                ? '\n[CRITICAL LOOP WARNING: You repeated the exact same blocked call a second time. Pick a DIFFERENT uninspected file in src/main/ using read_file right now, or write your final answer immediately.]'
+                                ? '\n[CRITICAL LOOP WARNING: You repeated the exact same blocked call a second time. Pick a DIFFERENT uninspected production source file using read_file right now, or write your final answer immediately.]'
                                 : '\n[CRITICAL LOOP WARNING: You repeated a blocked or capped tool call. Stop calling tools immediately and write your complete final response to the user now.]';
                         }
                     } else if (consecutiveDuplicateRounds >= 3) {
@@ -9148,7 +9157,7 @@ async function sendMessage(options = {}) {
                         content:
                             '[Audit Continuation — Tools Active]\n' +
                             'Good progress note, but you did not include a `<tool_call>` tag and the codebase audit is not yet complete. ' +
-                            'Emit your next `<tool_call>` (`read_file` or `execute_command`) immediately to continue inspecting all remaining gateways, services, auth/OPA helpers, and callers across `src/main/`. ' +
+                            'Emit your next `<tool_call>` (`read_file` or `execute_command`) immediately to continue inspecting all remaining entrypoints, routes, helpers, and callers across the codebase. ' +
                             'Do NOT stop with text-only updates — only write the complete final Markdown report (with Summary Matrix, exact `file#Lstart-Lend` citations, and verbatim code blocks) once all phases and mandatory pre-report `grep` + `read_file` checks are finished.'
                     });
                     saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
@@ -9285,7 +9294,7 @@ async function sendMessage(options = {}) {
                     content:
                         '[Mandatory Pre-Report Verification Step — Tools Active]\n' +
                         'Before finalizing this report, execute BOTH mandatory verification checks using your tools right now:\n' +
-                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across `src/main/` via `execute_command` to list every caller. If 0 callers exist in `src/main/`, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY caller in `src/main/` to check whether any caller passes unvalidated or unverified input!\n' +
+                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across production source directories (`src/`, `web/`, `src/main/`, etc.) via `execute_command` to list every caller. If 0 production callers exist, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY production caller to check whether any caller passes unvalidated or unverified input!\n' +
                         '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!\n' +
                         'After running those `grep` and `read_file` checks, output your complete, verified final security report.'
                 });
@@ -9299,7 +9308,7 @@ async function sendMessage(options = {}) {
                 gateBadge.id = 'tool-proc-indicator';
                 gateBadge.innerHTML = `
                     <span class="thinking-spinner">progress_activity</span>
-                    <span class="tool-action-label">🔍 Running mandatory caller-trace (grep src/main/) &amp; verbatim code re-read...</span>
+                    <span class="tool-action-label">🔍 Running mandatory caller-trace (grep) &amp; verbatim code re-read...</span>
                     <div class="elaboration-dots"><span></span><span></span><span></span></div>
                 `;
                 mainContent.appendChild(gateBadge);

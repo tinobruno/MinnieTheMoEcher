@@ -1028,10 +1028,25 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
             std::string target_fname = safe_p.filename().string();
             std::vector<fs::path> matches;
 
-            // Determine if the requested path explicitly targets a top-level subdirectory (e.g. "my-service-1.0.0/...")
-            // so searches and missing-file directory hints stay scoped to that repository rather than workspace root distractors!
+            // Determine if an active security audit repository is set OR if the requested path explicitly targets
+            // a top-level subdirectory (e.g. "my-service-1.0.0/...") so auto-discovery NEVER leaks into sibling repos in workspace/!
             fs::path scoped_root = ws_root;
-            {
+            bool lock_to_scoped_repo = false;
+            std::string active_audit_abs = moecher::audit::get_active_audit_repo_abs();
+            if (!active_audit_abs.empty()) {
+                std::error_code aec;
+                fs::path ap(active_audit_abs);
+                if (fs::exists(ap, aec) && fs::is_directory(ap, aec)) {
+                    scoped_root = ap;
+                    lock_to_scoped_repo = true;
+                    // Direct relative lookup inside active audit repo when model omits repo folder prefix (e.g. "src/server.cpp")
+                    fs::path direct_in_audit = ap / fs::path(path);
+                    if (fs::exists(direct_in_audit, aec) && fs::is_regular_file(direct_in_audit, aec)) {
+                        matches.push_back(direct_in_audit);
+                    }
+                }
+            }
+            if (!lock_to_scoped_repo) {
                 std::error_code rel_ec;
                 fs::path req_rel = fs::relative(safe_p, ws_root, rel_ec);
                 if (!rel_ec && !req_rel.empty()) {
@@ -1041,6 +1056,7 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
                         std::error_code sub_ec;
                         if (fs::exists(candidate_sub, sub_ec) && fs::is_directory(candidate_sub, sub_ec)) {
                             scoped_root = candidate_sub;
+                            lock_to_scoped_repo = true;
                         }
                     }
                 }
@@ -1068,8 +1084,10 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
                 }
             };
 
-            scan_for_filename(scoped_root);
-            if (matches.empty() && scoped_root != ws_root) {
+            if (matches.empty()) {
+                scan_for_filename(scoped_root);
+            }
+            if (matches.empty() && !lock_to_scoped_repo && scoped_root != ws_root) {
                 scan_for_filename(ws_root);
             }
 
