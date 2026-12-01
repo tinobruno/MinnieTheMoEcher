@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
 
+if(NOT APPLE)
+    option(USE_AMD "Build with standalone static-linked AMD RDNA/CDNA HIP backend modules" ON)
+else()
+    set(USE_AMD OFF)
+endif()
+
 if(APPLE)
     project(moecher LANGUAGES CXX OBJCXX)
     set(CMAKE_CXX_STANDARD 17)
@@ -16,6 +22,33 @@ if(APPLE)
     )
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -funroll-loops")
     set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -O3 -fobjc-arc -Wno-deprecated-declarations")
+elseif(USE_AMD)
+    project(moecher LANGUAGES CXX)
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+    if(MSVC)
+        add_compile_definitions(
+            NOMINMAX
+            WIN32_LEAN_AND_MEAN
+            _CRT_SECURE_NO_WARNINGS
+            CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_HEADER_MAX_LENGTH=1048576
+            CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=1048576
+            USE_AMD
+        )
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2 /utf-8 /EHsc /bigobj")
+    else()
+        add_compile_definitions(
+            CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_HEADER_MAX_LENGTH=1048576
+            CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=1048576
+            USE_AMD
+        )
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -march=native -funroll-loops")
+    endif()
 else()
     # Prefer CUDA 12.9 toolchain if present to support sm_120a (Blackwell native Tensor Cores)
     if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS "/usr/local/cuda-12.9/bin/nvcc")
@@ -88,9 +121,90 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(httplib nlohmann_json)
 
-# ── Find CUDA libraries (non-Apple only) ─────────────────────────────────────────
-if(NOT APPLE)
+# ── Find CUDA libraries (NVIDIA CUDA builds only) ───────────────────────────────
+if(NOT APPLE AND NOT USE_AMD)
     find_package(CUDAToolkit REQUIRED)
+endif()
+
+# ── Standalone Static-Linked AMD Backend Modules (USE_AMD) ──────────────────────
+if(USE_AMD)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(AMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/amd_gen")
+    set(AMD_GEN_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/amd/scripts/gen_amd_module_cpp.py")
+
+    add_custom_command(
+        OUTPUT "${AMD_GEN_DIR}/amd_vision_gen.cpp"
+        COMMAND "${Python3_EXECUTABLE}" "${AMD_GEN_SCRIPT}"
+                --suite vision
+                --src-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                --out-cpp "${AMD_GEN_DIR}/amd_vision_gen.cpp"
+        DEPENDS "${AMD_GEN_SCRIPT}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/vision_kernels.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/vision_kernels.cuh"
+        COMMENT "Generating AMD host/device module wrapper for vision kernels"
+    )
+
+    add_custom_command(
+        OUTPUT "${AMD_GEN_DIR}/amd_activations_gen.cpp"
+        COMMAND "${Python3_EXECUTABLE}" "${AMD_GEN_SCRIPT}"
+                --suite activations
+                --src-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                --out-cpp "${AMD_GEN_DIR}/amd_activations_gen.cpp"
+        DEPENDS "${AMD_GEN_SCRIPT}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/activations.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/activations_tail.inl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/activations.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ggml-common.h"
+        COMMENT "Generating AMD host/device module wrapper for activations & MoE kernels"
+    )
+
+    add_custom_command(
+        OUTPUT "${AMD_GEN_DIR}/amd_qwen4_gen.cpp"
+        COMMAND "${Python3_EXECUTABLE}" "${AMD_GEN_SCRIPT}"
+                --suite qwen4
+                --src-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                --out-cpp "${AMD_GEN_DIR}/amd_qwen4_gen.cpp"
+        DEPENDS "${AMD_GEN_SCRIPT}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/qwen4_kernels.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/qwen4_kernels.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ggml-common.h"
+        COMMENT "Generating AMD host/device module wrapper for Qwen4 GGUF kernels"
+    )
+
+    set(AMD_COMMON_INCLUDES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/amd/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+
+    add_library(moecher_amd_runtime STATIC
+        src/amd/amd_runtime.cpp
+    )
+    target_include_directories(moecher_amd_runtime PUBLIC ${AMD_COMMON_INCLUDES})
+
+    add_library(moecher_amd_blas STATIC
+        src/amd/amd_blas.cpp
+    )
+    target_include_directories(moecher_amd_blas PUBLIC ${AMD_COMMON_INCLUDES})
+    target_link_libraries(moecher_amd_blas PUBLIC moecher_amd_runtime)
+
+    add_library(moecher_amd_vision STATIC
+        "${AMD_GEN_DIR}/amd_vision_gen.cpp"
+    )
+    target_include_directories(moecher_amd_vision PUBLIC ${AMD_COMMON_INCLUDES})
+    target_link_libraries(moecher_amd_vision PUBLIC moecher_amd_runtime)
+
+    add_library(moecher_amd_activations STATIC
+        "${AMD_GEN_DIR}/amd_activations_gen.cpp"
+    )
+    target_include_directories(moecher_amd_activations PUBLIC ${AMD_COMMON_INCLUDES})
+    target_link_libraries(moecher_amd_activations PUBLIC moecher_amd_blas moecher_amd_runtime)
+
+    add_library(moecher_amd_qwen4 STATIC
+        "${AMD_GEN_DIR}/amd_qwen4_gen.cpp"
+    )
+    target_include_directories(moecher_amd_qwen4 PUBLIC ${AMD_COMMON_INCLUDES})
+    target_link_libraries(moecher_amd_qwen4 PUBLIC moecher_amd_blas moecher_amd_runtime)
 endif()
 
 # ── Main executable ────────────────────────────────────────────────────────────
@@ -107,6 +221,21 @@ if(APPLE)
         src/zdb.cpp
         src/metal/metal_backend.mm
     )
+elseif(USE_AMD)
+    set(MOECHER_SOURCES
+        src/main.cpp
+        src/server.cpp
+        src/logging.cpp
+        src/agentic.cpp
+        src/audit_v2.cpp
+        src/web_ui.cpp
+        src/tokenizer.cpp
+        src/multimodal.cpp
+        src/zdb.cpp
+    )
+    if(WIN32)
+        list(APPEND MOECHER_SOURCES src/moecher.rc)
+    endif()
 else()
     set(MOECHER_SOURCES
         src/main.cpp
@@ -129,7 +258,7 @@ endif()
 
 add_executable(moecher ${MOECHER_SOURCES})
 
-if(NOT APPLE)
+if(NOT APPLE AND NOT USE_AMD)
     set_target_properties(moecher PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
         POSITION_INDEPENDENT_CODE ON
@@ -146,6 +275,30 @@ if(APPLE)
         nlohmann_json::nlohmann_json
         pthread
     )
+elseif(USE_AMD)
+    target_link_libraries(moecher PRIVATE
+        moecher_amd_activations
+        moecher_amd_qwen4
+        moecher_amd_vision
+        moecher_amd_blas
+        moecher_amd_runtime
+        httplib::httplib
+        nlohmann_json::nlohmann_json
+    )
+    if(WIN32)
+        target_link_libraries(moecher PRIVATE
+            ws2_32
+            crypt32
+            winmm
+            winhttp
+            wininet
+        )
+    else()
+        target_link_libraries(moecher PRIVATE
+            pthread
+            dl
+        )
+    endif()
 elseif(WIN32)
     target_link_libraries(moecher PRIVATE
         CUDA::cublas
@@ -170,11 +323,19 @@ else()
     )
 endif()
 
-target_include_directories(moecher PRIVATE
-    src/cuda
-    src/metal
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
+if(USE_AMD)
+    target_include_directories(moecher PRIVATE
+        src/amd/include
+        src/cuda
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+else()
+    target_include_directories(moecher PRIVATE
+        src/cuda
+        src/metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+endif()
 
 if(APPLE)
     add_executable(test_metal
@@ -196,7 +357,7 @@ if(APPLE)
     )
 endif()
 
-if(NOT APPLE)
+if(NOT APPLE AND NOT USE_AMD)
     add_executable(test_nemotron_ssm
         tests/test_nemotron_ssm.cu
     )
