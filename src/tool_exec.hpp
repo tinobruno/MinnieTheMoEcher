@@ -20,6 +20,7 @@
 #include <atomic>
 #include <thread>
 #include <regex>
+#include <random>
 #include <nlohmann/json.hpp>
 #include "audit_v2.hpp"
 #include "logging.hpp"
@@ -31,14 +32,23 @@
     #ifndef NOMINMAX
         #define NOMINMAX
     #endif
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
     #include <windows.h>
     #include <winhttp.h>
+    #include <bcrypt.h>
+    #pragma comment(lib, "ws2_32.lib")
     #pragma comment(lib, "winhttp.lib")
+    #pragma comment(lib, "bcrypt.lib")
 #else
     #include <unistd.h>
     #include <sys/types.h>
     #include <sys/wait.h>
     #include <sys/stat.h>
+    #include <sys/socket.h>
+    #include <netdb.h>
+    #include <arpa/inet.h>
+    #include <netinet/in.h>
     #include <fcntl.h>
     #include <poll.h>
     #include <signal.h>
@@ -48,6 +58,97 @@ namespace moecher {
 namespace tooling {
 
 using json = nlohmann::json;
+
+// ════════════════════════════════════════════════════════════════════════════════
+//  Server Network Binding, Auth, CSRF, CORS & Outbound SSRF Security State
+// ════════════════════════════════════════════════════════════════════════════════
+
+inline std::mutex g_security_mutex;
+inline std::string g_server_bind_host = "127.0.0.1";
+inline std::string g_server_api_key = "";
+inline bool g_lan_no_auth = false;
+inline bool g_unsafe_no_workspace_boundary = false;
+inline bool g_allow_private_fetch = false;
+inline std::unordered_set<std::string> g_allowed_cors_origins;
+inline std::string g_ui_csrf_token = "";
+
+inline std::mutex g_auth_paths_mutex;
+inline std::vector<std::string> g_session_authorized_paths;
+inline std::vector<std::string> g_persistent_authorized_paths;
+
+inline void set_owner_only_file_permissions(const std::string& path) {
+#if !defined(_WIN32) && !defined(_WIN64)
+    ::chmod(path.c_str(), 0600);
+#else
+    (void)path;
+#endif
+}
+
+inline std::string generate_secure_hex_token(size_t num_bytes = 32) {
+    std::vector<unsigned char> buf(num_bytes, 0);
+    bool ok = false;
+#if defined(_WIN32) || defined(_WIN64)
+    if (BCryptGenRandom(NULL, buf.data(), (ULONG)buf.size(), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+        ok = true;
+    }
+#else
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t r = ::read(fd, buf.data(), buf.size());
+        ::close(fd);
+        if (r == (ssize_t)buf.size()) ok = true;
+    }
+#endif
+    if (!ok) {
+        std::random_device rd;
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = static_cast<unsigned char>(rd() & 0xFF);
+        }
+    }
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(num_bytes * 2);
+    for (unsigned char b : buf) {
+        out.push_back(hex[(b >> 4) & 0xF]);
+        out.push_back(hex[b & 0xF]);
+    }
+    return out;
+}
+
+inline std::string get_or_init_csrf_token() {
+    std::lock_guard<std::mutex> lock(g_security_mutex);
+    if (g_ui_csrf_token.empty()) {
+        g_ui_csrf_token = generate_secure_hex_token(32);
+    }
+    return g_ui_csrf_token;
+}
+
+inline bool constant_time_equals(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a.size() != b.size()) return false;
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+inline void add_allowed_cors_origin(std::string origin) {
+    while (!origin.empty() && (origin.back() == '/' || origin.back() == ' ' || origin.back() == '\t')) {
+        origin.pop_back();
+    }
+    for (char& c : origin) c = (char)std::tolower((unsigned char)c);
+    if (!origin.empty()) {
+        std::lock_guard<std::mutex> lock(g_security_mutex);
+        g_allowed_cors_origins.insert(origin);
+    }
+}
+
+inline bool is_explicitly_allowed_cors_origin(std::string origin) {
+    while (!origin.empty() && origin.back() == '/') origin.pop_back();
+    for (char& c : origin) c = (char)std::tolower((unsigned char)c);
+    std::lock_guard<std::mutex> lock(g_security_mutex);
+    return g_allowed_cors_origins.count(origin) > 0;
+}
 
 // ════════════════════════════════════════════════════════════════════════════════
 //  Client Browser Context & Persistent Domain Cookie Jar
@@ -84,10 +185,14 @@ inline void save_cookie_jar_to_disk() {
         std::ofstream f(".moecher_cookies.json");
         if (f.is_open()) {
             f << serialized;
+            f.close();
+            set_owner_only_file_permissions(".moecher_cookies.json");
         }
         std::ofstream f2("cookie_jar.json");
         if (f2.is_open()) {
             f2 << serialized;
+            f2.close();
+            set_owner_only_file_permissions("cookie_jar.json");
         }
     } catch (...) {}
 }
@@ -290,6 +395,25 @@ inline void load_config_from_disk() {
             if (j.contains("hybrid_local_zdb") && j["hybrid_local_zdb"].is_boolean()) {
                 g_hybrid_local_zdb = j["hybrid_local_zdb"].get<bool>();
             }
+            if (j.contains("authorized_paths") && j["authorized_paths"].is_array()) {
+                std::lock_guard<std::mutex> ap_lock(g_auth_paths_mutex);
+                g_persistent_authorized_paths.clear();
+                for (const auto& item : j["authorized_paths"]) {
+                    if (item.is_string()) {
+                        std::string raw_ap = item.get<std::string>();
+                        if (!raw_ap.empty() && raw_ap != "*") {
+                            std::error_code ec;
+                            std::filesystem::path cp = std::filesystem::canonical(raw_ap, ec);
+                            if (!ec && cp != cp.root_path()) {
+                                std::string cs = cp.lexically_normal().string();
+                                if (std::find(g_persistent_authorized_paths.begin(), g_persistent_authorized_paths.end(), cs) == g_persistent_authorized_paths.end()) {
+                                    g_persistent_authorized_paths.push_back(cs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     } catch (...) {}
 }
@@ -321,11 +445,48 @@ inline void save_config_to_disk() {
         j["openai_model"] = g_openai_model;
         j["openai_base_url"] = g_openai_base_url;
         j["hybrid_local_zdb"] = g_hybrid_local_zdb;
+        {
+            std::lock_guard<std::mutex> ap_lock(g_auth_paths_mutex);
+            j["authorized_paths"] = g_persistent_authorized_paths;
+        }
         std::ofstream wf(".moecher_config.json");
         if (wf.is_open()) {
             wf << j.dump(2);
+            wf.close();
+            set_owner_only_file_permissions(".moecher_config.json");
         }
     } catch (...) {}
+}
+
+inline std::string mask_secret_key(const std::string& k) {
+    if (k.empty()) return "";
+    // UTF-8 bullet "••••••••" (\xE2\x80\xA2 repeated 8 times)
+    static const std::string kBullets = "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2";
+    if (k.size() <= 8) return kBullets;
+    return kBullets + k.substr(k.size() - 4);
+}
+
+inline bool is_masked_secret_placeholder(const std::string& candidate, const std::string& current_secret = "") {
+    if (candidate.empty()) return true;
+    if (candidate == "****" || candidate.rfind("****", 0) == 0) return true;
+    // UTF-8 bullet prefix "•" (\xE2\x80\xA2)
+    if (candidate.rfind("\xE2\x80\xA2\xE2\x80\xA2", 0) == 0) return true;
+    if (!current_secret.empty() && candidate == mask_secret_key(current_secret)) return true;
+    if (!current_secret.empty() && current_secret.size() > 8 &&
+        candidate == (current_secret.substr(0, 4) + "..." + current_secret.substr(current_secret.size() - 4))) {
+        return true;
+    }
+    return false;
+}
+
+inline void apply_incoming_secret_key(std::string& target, const std::string& incoming) {
+    if (incoming == "__CLEAR__") {
+        target.clear();
+        return;
+    }
+    if (!incoming.empty() && !is_masked_secret_placeholder(incoming, target)) {
+        target = incoming;
+    }
 }
 
 inline void set_llm_provider_settings(const json& body) {
@@ -349,20 +510,20 @@ inline void set_llm_provider_settings(const json& body) {
                 g_google_auth_mode = mode;
             }
         }
-        if (body.contains("gemini_api_key") && body["gemini_api_key"].is_string() && !body["gemini_api_key"].get<std::string>().empty()) {
-            g_gemini_api_key = body["gemini_api_key"].get<std::string>();
+        if (body.contains("gemini_api_key") && body["gemini_api_key"].is_string()) {
+            apply_incoming_secret_key(g_gemini_api_key, body["gemini_api_key"].get<std::string>());
         }
         if (body.contains("gemini_model") && body["gemini_model"].is_string() && !body["gemini_model"].get<std::string>().empty()) {
             g_gemini_model = body["gemini_model"].get<std::string>();
         }
-        if (body.contains("claude_api_key") && body["claude_api_key"].is_string() && !body["claude_api_key"].get<std::string>().empty()) {
-            g_claude_api_key = body["claude_api_key"].get<std::string>();
+        if (body.contains("claude_api_key") && body["claude_api_key"].is_string()) {
+            apply_incoming_secret_key(g_claude_api_key, body["claude_api_key"].get<std::string>());
         }
         if (body.contains("claude_model") && body["claude_model"].is_string() && !body["claude_model"].get<std::string>().empty()) {
             g_claude_model = body["claude_model"].get<std::string>();
         }
-        if (body.contains("openai_api_key") && body["openai_api_key"].is_string() && !body["openai_api_key"].get<std::string>().empty()) {
-            g_openai_api_key = body["openai_api_key"].get<std::string>();
+        if (body.contains("openai_api_key") && body["openai_api_key"].is_string()) {
+            apply_incoming_secret_key(g_openai_api_key, body["openai_api_key"].get<std::string>());
         }
         if (body.contains("openai_model") && body["openai_model"].is_string() && !body["openai_model"].get<std::string>().empty()) {
             g_openai_model = body["openai_model"].get<std::string>();
@@ -375,12 +536,6 @@ inline void set_llm_provider_settings(const json& body) {
         }
     }
     save_config_to_disk();
-}
-
-inline std::string mask_secret_key(const std::string& k) {
-    if (k.empty()) return "";
-    if (k.size() <= 8) return "****";
-    return k.substr(0, 4) + "..." + k.substr(k.size() - 4);
 }
 
 inline json get_llm_provider_settings() {
@@ -399,17 +554,18 @@ inline json get_llm_provider_settings() {
     j["gemini_cli_installed"] = cli_installed;
     j["gemini_cli_authenticated"] = cli_authed;
     j["gemini_cli_email"] = cli_email;
-    j["gemini_api_key"] = g_gemini_api_key;
+    // Never return cleartext API keys over HTTP; return masked preview + boolean status only
+    j["gemini_api_key"] = "";
     j["gemini_configured"] = (auth_mode == "gemini_cli") ? cli_authed : (!g_gemini_api_key.empty());
     j["gemini_api_key_set"] = !g_gemini_api_key.empty();
     j["gemini_api_key_masked"] = mask_secret_key(g_gemini_api_key);
     j["gemini_model"] = g_gemini_model.empty() ? "gemini-3.8-flash" : g_gemini_model;
-    j["claude_api_key"] = g_claude_api_key;
+    j["claude_api_key"] = "";
     j["claude_configured"] = !g_claude_api_key.empty();
     j["claude_api_key_set"] = !g_claude_api_key.empty();
     j["claude_api_key_masked"] = mask_secret_key(g_claude_api_key);
     j["claude_model"] = g_claude_model.empty() ? "claude-sonnet-4-20250514" : g_claude_model;
-    j["openai_api_key"] = g_openai_api_key;
+    j["openai_api_key"] = "";
     j["openai_configured"] = !g_openai_api_key.empty();
     j["openai_api_key_set"] = !g_openai_api_key.empty();
     j["openai_api_key_masked"] = mask_secret_key(g_openai_api_key);
@@ -429,14 +585,15 @@ inline void set_search_settings(
     const std::string& google_cx,
     int fast_media = -1
 ) {
+    load_config_from_disk();
     {
         std::lock_guard<std::mutex> lock(g_config_mutex);
         if (!provider.empty()) g_search_provider = provider;
-        if (!tavily_key.empty()) g_tavily_api_key = tavily_key;
-        if (!brave_key.empty()) g_brave_api_key = brave_key;
-        if (!serper_key.empty()) g_serper_api_key = serper_key;
+        apply_incoming_secret_key(g_tavily_api_key, tavily_key);
+        apply_incoming_secret_key(g_brave_api_key, brave_key);
+        apply_incoming_secret_key(g_serper_api_key, serper_key);
         if (!searxng_url.empty()) g_searxng_url = searxng_url;
-        if (!google_key.empty()) g_google_search_api_key = google_key;
+        apply_incoming_secret_key(g_google_search_api_key, google_key);
         if (!google_cx.empty()) g_google_search_cx = google_cx;
         if (fast_media != -1) g_fast_media_search = (fast_media != 0);
     }
@@ -449,11 +606,20 @@ inline json get_search_settings() {
     json j;
     j["provider"] = g_search_provider;
     j["search_provider"] = g_search_provider;
-    j["tavily_api_key"] = g_tavily_api_key;
-    j["brave_api_key"] = g_brave_api_key;
-    j["serper_api_key"] = g_serper_api_key;
+    // Never return cleartext API keys over HTTP; return masked preview + boolean status only
+    j["tavily_api_key"] = "";
+    j["tavily_api_key_set"] = !g_tavily_api_key.empty();
+    j["tavily_api_key_masked"] = mask_secret_key(g_tavily_api_key);
+    j["brave_api_key"] = "";
+    j["brave_api_key_set"] = !g_brave_api_key.empty();
+    j["brave_api_key_masked"] = mask_secret_key(g_brave_api_key);
+    j["serper_api_key"] = "";
+    j["serper_api_key_set"] = !g_serper_api_key.empty();
+    j["serper_api_key_masked"] = mask_secret_key(g_serper_api_key);
     j["searxng_url"] = g_searxng_url.empty() ? "https://searx.be" : g_searxng_url;
-    j["google_search_api_key"] = g_google_search_api_key;
+    j["google_search_api_key"] = "";
+    j["google_search_api_key_set"] = !g_google_search_api_key.empty();
+    j["google_search_api_key_masked"] = mask_secret_key(g_google_search_api_key);
     j["google_search_cx"] = g_google_search_cx;
     j["fast_media_search"] = g_fast_media_search;
     
@@ -869,6 +1035,173 @@ inline bool is_dangerous_command(const std::string& cmd, std::string& reason) {
 
 namespace fs = std::filesystem;
 
+inline std::string normalize_path_for_prefix_match(std::string s) {
+#if defined(_WIN32) || defined(_WIN64)
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)::tolower(c); });
+#endif
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (s.size() > 1 && s.back() == '/') {
+        if (s.size() == 3 && s[1] == ':') break; // preserve "c:/"
+        s.pop_back();
+    }
+    return s;
+}
+
+inline bool is_path_within_or_equal_dir(const std::string& candidate_norm, const std::string& base_norm, bool base_is_dir) {
+    if (candidate_norm == base_norm) return true;
+    if (!base_is_dir) return false;
+    if (candidate_norm.size() > base_norm.size() && candidate_norm.rfind(base_norm, 0) == 0) {
+        if (base_norm.back() == '/' || candidate_norm[base_norm.size()] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool is_forbidden_external_auth_target(const fs::path& canon_path, std::string& reason) {
+    if (canon_path.empty() || canon_path == canon_path.root_path()) {
+        reason = "Authorizing a filesystem root directory is forbidden by security policy.";
+        return true;
+    }
+    std::string norm = normalize_path_for_prefix_match(canon_path.string());
+    static const char* kBlockedSystemPrefixes[] = {
+        "c:/windows", "c:/program files/windows defender",
+        "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/var/run"
+    };
+    for (const char* bp : kBlockedSystemPrefixes) {
+        std::string b(bp);
+        if (norm == b || (norm.size() > b.size() && norm.rfind(b, 0) == 0 && norm[b.size()] == '/')) {
+            reason = "Authorizing critical OS system directory '" + canon_path.string() + "' is forbidden.";
+            return true;
+        }
+    }
+    for (const auto& comp : canon_path) {
+        std::string part = comp.string();
+        std::transform(part.begin(), part.end(), part.begin(), [](unsigned char c) { return (char)::tolower(c); });
+        if (part == ".env" || part.rfind(".env.", 0) == 0 || part == ".ssh" || part == ".aws" ||
+            part == ".moecher_config.json" || part == ".moecher_cookies.json" ||
+            part == "cookie_jar.json" || part == "mcp_servers.json" || part == "server_config.json" ||
+            part == "oauth_creds.json") {
+            reason = "Authorizing credential or server configuration file '" + part + "' is forbidden.";
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::vector<std::string> get_server_authorized_paths() {
+    load_config_from_disk();
+    std::lock_guard<std::mutex> lock(g_auth_paths_mutex);
+    std::vector<std::string> combined = g_persistent_authorized_paths;
+    for (const auto& sp : g_session_authorized_paths) {
+        if (std::find(combined.begin(), combined.end(), sp) == combined.end()) {
+            combined.push_back(sp);
+        }
+    }
+    return combined;
+}
+
+inline bool authorize_external_path(const std::string& raw_path, bool persist, std::string& out_canonical, std::string& err_msg) {
+    load_config_from_disk();
+    std::string trimmed = raw_path;
+    while (!trimmed.empty() && std::isspace((unsigned char)trimmed.front())) trimmed.erase(0, 1);
+    while (!trimmed.empty() && std::isspace((unsigned char)trimmed.back())) trimmed.pop_back();
+    if (trimmed.empty() || trimmed == "*") {
+        err_msg = "Wildcard or empty external path authorization is forbidden.";
+        return false;
+    }
+    std::error_code ec;
+    fs::path p = fs::absolute(fs::path(trimmed), ec);
+    if (ec) {
+        err_msg = "Invalid path syntax: " + trimmed;
+        return false;
+    }
+    fs::path canon;
+    if (fs::exists(p, ec)) {
+        canon = fs::canonical(p, ec);
+    } else if (p.has_parent_path() && fs::exists(p.parent_path(), ec)) {
+        canon = fs::canonical(p.parent_path(), ec) / p.filename();
+    } else {
+        err_msg = "Target path does not exist on disk: " + trimmed;
+        return false;
+    }
+    if (ec || canon.empty()) {
+        err_msg = "Failed to canonicalize path: " + trimmed;
+        return false;
+    }
+    canon = canon.lexically_normal();
+    if (is_forbidden_external_auth_target(canon, err_msg)) {
+        return false;
+    }
+    out_canonical = canon.string();
+    {
+        std::lock_guard<std::mutex> lock(g_auth_paths_mutex);
+        if (persist) {
+            if (std::find(g_persistent_authorized_paths.begin(), g_persistent_authorized_paths.end(), out_canonical) == g_persistent_authorized_paths.end()) {
+                g_persistent_authorized_paths.push_back(out_canonical);
+            }
+        } else {
+            if (std::find(g_session_authorized_paths.begin(), g_session_authorized_paths.end(), out_canonical) == g_session_authorized_paths.end()) {
+                g_session_authorized_paths.push_back(out_canonical);
+            }
+        }
+    }
+    if (persist) {
+        save_config_to_disk();
+    }
+    return true;
+}
+
+inline bool revoke_external_path(const std::string& raw_path) {
+    load_config_from_disk();
+    std::string raw_norm = normalize_path_for_prefix_match(raw_path);
+    std::string canon_norm = raw_norm;
+    std::error_code ec;
+    if (fs::exists(raw_path, ec)) {
+        fs::path cp = fs::canonical(raw_path, ec);
+        if (!ec) canon_norm = normalize_path_for_prefix_match(cp.lexically_normal().string());
+    }
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_auth_paths_mutex);
+        auto match_rm = [&](const std::string& item) {
+            std::string inorm = normalize_path_for_prefix_match(item);
+            return inorm == raw_norm || inorm == canon_norm || item == raw_path;
+        };
+        auto it1 = std::remove_if(g_session_authorized_paths.begin(), g_session_authorized_paths.end(), match_rm);
+        if (it1 != g_session_authorized_paths.end()) {
+            g_session_authorized_paths.erase(it1, g_session_authorized_paths.end());
+            removed = true;
+        }
+        auto it2 = std::remove_if(g_persistent_authorized_paths.begin(), g_persistent_authorized_paths.end(), match_rm);
+        if (it2 != g_persistent_authorized_paths.end()) {
+            g_persistent_authorized_paths.erase(it2, g_persistent_authorized_paths.end());
+            removed = true;
+        }
+    }
+    if (removed) {
+        save_config_to_disk();
+    }
+    return removed;
+}
+
+inline bool is_canonical_path_in_server_authorized_list(const fs::path& final_path) {
+    if (g_unsafe_no_workspace_boundary) return true;
+    std::vector<std::string> allowed = get_server_authorized_paths();
+    if (allowed.empty()) return false;
+    std::string cand_norm = normalize_path_for_prefix_match(final_path.string());
+    std::error_code ec;
+    for (const auto& ap : allowed) {
+        if (ap.empty() || ap == "*") continue;
+        std::string ap_norm = normalize_path_for_prefix_match(ap);
+        bool ap_is_dir = fs::is_directory(fs::path(ap), ec);
+        if (is_path_within_or_equal_dir(cand_norm, ap_norm, ap_is_dir)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline std::string get_workspace_directory() {
     try {
         fs::path ws = g_workspace_root.empty() ? (fs::current_path() / "workspace") : fs::path(g_workspace_root);
@@ -894,8 +1227,8 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
     }
 
     try {
-        bool bypass_boundary = (override_workspace_root == "*");
-        std::string ws_target_str = (!override_workspace_root.empty() && !bypass_boundary) ? override_workspace_root : g_workspace_root;
+        bool allow_server_authorized_external = (override_workspace_root == "*");
+        std::string ws_target_str = (!override_workspace_root.empty() && !allow_server_authorized_external) ? override_workspace_root : g_workspace_root;
         fs::path ws_root = ws_target_str.empty() ? (fs::current_path() / "workspace") : fs::path(ws_target_str);
         if (!fs::exists(ws_root)) {
             std::error_code ec;
@@ -940,6 +1273,7 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
                 part_lower == "id_rsa" || part_lower == "id_ed25519" || part_lower == "id_ecdsa" ||
                 part_lower == "id_dsa" || part_lower == "cookie_jar.json" ||
                 part_lower == ".moecher_config.json" || part_lower == ".moecher_cookies.json" ||
+                part_lower == "mcp_servers.json" || part_lower == "server_config.json" ||
                 part_lower == "oauth_creds.json" ||
                 part_lower == "authorized_keys" || part_lower == "known_hosts" ||
                 part_lower == ".bashrc" || part_lower == ".zshrc" || part_lower == ".netrc" ||
@@ -949,34 +1283,14 @@ inline bool validate_workspace_path(const std::string& raw_path, bool is_write, 
             }
         }
 
-        // 2. Strict boundary check against sandbox root (unless explicitly authorized by user)
-        if (!bypass_boundary) {
-            std::string final_str = final_path.string();
-            std::string root_str = root.string();
+        // 2. Strict boundary check against sandbox root or server-owned authorized external paths
+        if (!g_unsafe_no_workspace_boundary) {
+            std::string final_str = normalize_path_for_prefix_match(final_path.string());
+            std::string root_str = normalize_path_for_prefix_match(root.string());
+            bool is_inside = is_path_within_or_equal_dir(final_str, root_str, /*base_is_dir=*/true);
 
-#if defined(_WIN32) || defined(_WIN64)
-            auto to_lower = [](std::string s) {
-                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (char)::tolower(c); });
-                return s;
-            };
-            final_str = to_lower(final_str);
-            root_str = to_lower(root_str);
-            std::replace(final_str.begin(), final_str.end(), '\\', '/');
-            std::replace(root_str.begin(), root_str.end(), '\\', '/');
-#endif
-
-            while (!root_str.empty() && (root_str.back() == '/' || root_str.back() == '\\')) {
-                root_str.pop_back();
-            }
-
-            bool is_inside = false;
-            if (final_str == root_str) {
-                is_inside = true;
-            } else if (final_str.rfind(root_str, 0) == 0) {
-                if (final_str.size() > root_str.size() && 
-                    (final_str[root_str.size()] == '/' || final_str[root_str.size()] == '\\')) {
-                    is_inside = true;
-                }
+            if (!is_inside && allow_server_authorized_external) {
+                is_inside = is_canonical_path_in_server_authorized_list(final_path);
             }
 
             if (!is_inside) {
@@ -1003,6 +1317,18 @@ inline bool is_path_inside_workspace(const std::string& raw_path, const std::str
         fs::path out_safe_path;
         std::string err_msg;
         return validate_workspace_path(raw_path, /*is_write=*/false, out_safe_path, err_msg, workspace_root);
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool is_server_authorized_file_path(const std::string& raw_path) {
+    if (g_unsafe_no_workspace_boundary) return true;
+    if (is_path_inside_workspace(raw_path)) return true;
+    try {
+        fs::path out_safe_path;
+        std::string err_msg;
+        return validate_workspace_path(raw_path, /*is_write=*/false, out_safe_path, err_msg, "*");
     } catch (...) {
         return false;
     }
@@ -1852,9 +2178,25 @@ inline std::string sanitize_and_normalize_url(const std::string& raw_url) {
         return "https://www.google.com/search?q=" + enc_query + "&hl=en&gl=us&gbv=1";
     }
 
-    // Ensure scheme
-    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
-        url = "https://" + url;
+    // Ensure scheme (preserve explicit non-HTTP schemes like file:// or ftp:// so SSRF guard rejects them cleanly)
+    {
+        size_t scheme_sep = url.find("://");
+        bool has_any_scheme = false;
+        if (scheme_sep != std::string::npos && scheme_sep > 0) {
+            has_any_scheme = true;
+            for (size_t i = 0; i < scheme_sep; ++i) {
+                unsigned char c = (unsigned char)url[i];
+                if (!std::isalnum(c) && c != '+' && c != '-' && c != '.') {
+                    has_any_scheme = false;
+                    break;
+                }
+            }
+        } else if (url.rfind("javascript:", 0) == 0 || url.rfind("data:", 0) == 0 || url.rfind("file:", 0) == 0) {
+            has_any_scheme = true;
+        }
+        if (!has_any_scheme) {
+            url = "https://" + url;
+        }
     }
 
     if (url.find("google.") != std::string::npos && url.find("/search") != std::string::npos) {
@@ -2399,7 +2741,218 @@ inline std::string extract_links_from_html(const std::string& html, const std::s
     return result;
 }
 
+// ════════════════════════════════════════════════════════════════════════════════
+//  Outbound URL & Per-Hop Redirect SSRF / Private-IP Guard
+// ════════════════════════════════════════════════════════════════════════════════
+
+inline void ensure_network_stack_initialized() {
+#if defined(_WIN32) || defined(_WIN64)
+    static std::once_flag s_wsa_once;
+    std::call_once(s_wsa_once, []() {
+        WSADATA wsa_data;
+        WSAStartup(MAKEWORD(2, 2), &wsa_data);
+    });
+#endif
+}
+
+inline bool is_blocked_ipv4_host_order(uint32_t ip) {
+    if ((ip >> 24) == 0) return true;                       // 0.0.0.0/8 ("this host" / unspecified)
+    if ((ip >> 24) == 10) return true;                      // 10.0.0.0/8 (RFC1918 private)
+    if ((ip & 0xFFC00000u) == 0x64400000u) return true;     // 100.64.0.0/10 (Carrier-Grade NAT)
+    if ((ip >> 24) == 127) return true;                     // 127.0.0.0/8 (Loopback)
+    if ((ip & 0xFFFF0000u) == 0xA9FE0000u) return true;     // 169.254.0.0/16 (Link-local / Cloud IMDS)
+    if ((ip & 0xFFF00000u) == 0xAC100000u) return true;     // 172.16.0.0/12 (RFC1918 private)
+    if ((ip & 0xFFFFFF00u) == 0xC0000000u) return true;     // 192.0.0.0/24 (IETF protocol)
+    if ((ip & 0xFFFF0000u) == 0xC0A80000u) return true;     // 192.168.0.0/16 (RFC1918 private)
+    if ((ip & 0xFFFE0000u) == 0xC6120000u) return true;     // 198.18.0.0/15 (Benchmarking)
+    if ((ip & 0xF0000000u) >= 0xE0000000u) return true;     // 224.0.0.0/4+ (Multicast / Reserved / Broadcast)
+    return false;
+}
+
+inline bool is_blocked_ipv6_bytes(const unsigned char b[16]) {
+    bool all_zero_15 = true;
+    for (int i = 0; i < 15; ++i) {
+        if (b[i] != 0) { all_zero_15 = false; break; }
+    }
+    if (all_zero_15 && (b[15] == 0 || b[15] == 1)) return true; // :: (unspecified) or ::1 (loopback)
+
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d
+    bool zero_10 = true;
+    for (int i = 0; i < 10; ++i) {
+        if (b[i] != 0) { zero_10 = false; break; }
+    }
+    if (zero_10 && b[10] == 0xFF && b[11] == 0xFF) {
+        uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+        return is_blocked_ipv4_host_order(v4);
+    }
+    // Deprecated IPv4-compatible IPv6 ::a.b.c.d
+    if (zero_10 && b[10] == 0x00 && b[11] == 0x00) {
+        uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+        return is_blocked_ipv4_host_order(v4);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B &&
+        b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+        b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0) {
+        uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+        return is_blocked_ipv4_host_order(v4);
+    }
+    if ((b[0] & 0xFE) == 0xFC) return true;                 // fc00::/7 (Unique Local Address)
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // fe80::/10 (Link-Local)
+    if (b[0] == 0xFF) return true;                          // ff00::/8 (Multicast)
+    return false;
+}
+
+inline bool validate_outbound_host_not_private(const std::string& raw_host, std::string* err_out = nullptr) {
+    std::string host = raw_host;
+    if (!host.empty() && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty()) {
+        if (err_out) *err_out = "[Security Error: Empty target hostname]";
+        return false;
+    }
+    for (char c : host) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || c == '"' || c == '\'' || c == '`' || c == '\\' || c == ';') {
+            if (err_out) *err_out = "[Security Error: Invalid character in target hostname]";
+            return false;
+        }
+    }
+    if (g_allow_private_fetch) return true;
+
+    std::string lower_host = host;
+    for (char& c : lower_host) c = (char)std::tolower((unsigned char)c);
+
+    auto ends_with = [](const std::string& s, const std::string& suffix) {
+        return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    if (lower_host == "localhost" || ends_with(lower_host, ".localhost") ||
+        lower_host == "ip6-localhost" || lower_host == "ip6-loopback" ||
+        lower_host == "metadata.google.internal" || lower_host == "metadata" ||
+        lower_host == "instance-data" || ends_with(lower_host, ".internal") ||
+        ends_with(lower_host, ".local")) {
+        if (err_out) *err_out = "[Security Error: Outbound request to internal/loopback host '" + host + "' is blocked by SSRF policy]";
+        return false;
+    }
+
+    ensure_network_stack_initialized();
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo* res = nullptr;
+    int rc = ::getaddrinfo(host.c_str(), nullptr, &hints, &res);
+    if (rc != 0 || !res) {
+        if (err_out) *err_out = "[Error: DNS resolution failed for host '" + host + "']";
+        return false;
+    }
+
+    bool any_valid = false;
+    bool blocked = false;
+    std::string blocked_ip_str;
+    for (struct addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+        if (!cur->ai_addr) continue;
+        if (cur->ai_family == AF_INET) {
+            any_valid = true;
+            const auto* sin = reinterpret_cast<const struct sockaddr_in*>(cur->ai_addr);
+            uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if (is_blocked_ipv4_host_order(ip)) {
+                blocked = true;
+                char buf[INET_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET, &(sin->sin_addr), buf, sizeof(buf));
+                blocked_ip_str = buf;
+                break;
+            }
+        } else if (cur->ai_family == AF_INET6) {
+            any_valid = true;
+            const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(cur->ai_addr);
+            if (is_blocked_ipv6_bytes(sin6->sin6_addr.s6_addr)) {
+                blocked = true;
+                char buf[INET6_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET6, &(sin6->sin6_addr), buf, sizeof(buf));
+                blocked_ip_str = buf;
+                break;
+            }
+        }
+    }
+    ::freeaddrinfo(res);
+
+    if (blocked || !any_valid) {
+        if (err_out) {
+            *err_out = "[Security Error: Outbound request to private/loopback/internal IP (" +
+                       (blocked_ip_str.empty() ? host : (host + " -> " + blocked_ip_str)) +
+                       ") is blocked by SSRF policy]";
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool validate_outbound_url_not_private(const std::string& raw_url, std::string* err_out = nullptr) {
+    std::string u = raw_url;
+    while (!u.empty() && std::isspace((unsigned char)u.front())) u.erase(0, 1);
+    while (!u.empty() && std::isspace((unsigned char)u.back())) u.pop_back();
+    if (u.empty()) {
+        if (err_out) *err_out = "[Security Error: Empty URL]";
+        return false;
+    }
+    for (char c : u) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7F) {
+            if (err_out) *err_out = "[Security Error: Control characters in URL are forbidden]";
+            return false;
+        }
+    }
+    size_t scheme_sep = u.find("://");
+    if (scheme_sep == std::string::npos) {
+        if (err_out) *err_out = "[Security Error: URL must explicitly specify http:// or https://]";
+        return false;
+    }
+    std::string scheme = u.substr(0, scheme_sep);
+    for (char& c : scheme) c = (char)std::tolower((unsigned char)c);
+    if (scheme != "http" && scheme != "https") {
+        if (err_out) *err_out = "[Security Error: Disallowed URL scheme '" + scheme + "://'. Only http:// and https:// are permitted]";
+        return false;
+    }
+
+    size_t auth_start = scheme_sep + 3;
+    size_t auth_end = u.find_first_of("/?#", auth_start);
+    std::string authority = (auth_end == std::string::npos) ? u.substr(auth_start) : u.substr(auth_start, auth_end - auth_start);
+    if (authority.empty()) {
+        if (err_out) *err_out = "[Security Error: Missing host in URL]";
+        return false;
+    }
+    if (!g_allow_private_fetch && authority.find('@') != std::string::npos) {
+        if (err_out) *err_out = "[Security Error: Userinfo (@) in outbound URL authority is blocked to prevent SSRF parser confusion]";
+        return false;
+    }
+    size_t at_pos = authority.rfind('@');
+    if (at_pos != std::string::npos) authority = authority.substr(at_pos + 1);
+
+    std::string host;
+    if (!authority.empty() && authority.front() == '[') {
+        size_t close_b = authority.find(']');
+        if (close_b == std::string::npos) {
+            if (err_out) *err_out = "[Security Error: Malformed IPv6 literal in URL]";
+            return false;
+        }
+        host = authority.substr(1, close_b - 1);
+    } else {
+        size_t colon = authority.find(':');
+        host = (colon == std::string::npos) ? authority : authority.substr(0, colon);
+    }
+    return validate_outbound_host_not_private(host, err_out);
+}
+
 inline std::string fetch_url_with_browser_dom(const std::string& url, int timeout_ms = 10000) {
+    if (!g_headless_browsing) return "";
+    std::string ssrf_err;
+    if (!validate_outbound_url_not_private(url, &ssrf_err)) {
+        return "";
+    }
     std::string ua = get_client_user_agent();
     std::string lang = get_client_accept_language();
 
@@ -2482,135 +3035,197 @@ inline std::string fetch_url_with_browser_dom(const std::string& url, int timeou
 }
 
 inline std::string fetch_http_fast(const std::string& url, int timeout_ms = 4000) {
+    std::string cur_url = url;
+    for (int redirect_hop = 0; redirect_hop < 6; ++redirect_hop) {
+        std::string ssrf_err;
+        if (!validate_outbound_url_not_private(cur_url, &ssrf_err)) {
+            return "";
+        }
 #if defined(_WIN32) || defined(_WIN64)
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, NULL, 0);
-    std::vector<wchar_t> wurl(wlen);
-    MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, wurl.data(), wlen);
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, cur_url.c_str(), -1, NULL, 0);
+        std::vector<wchar_t> wurl(wlen);
+        MultiByteToWideChar(CP_UTF8, 0, cur_url.c_str(), -1, wurl.data(), wlen);
 
-    URL_COMPONENTS url_comp;
-    ZeroMemory(&url_comp, sizeof(url_comp));
-    url_comp.dwStructSize = sizeof(url_comp);
-    url_comp.dwHostNameLength = (DWORD)-1;
-    url_comp.dwUrlPathLength = (DWORD)-1;
-    url_comp.dwExtraInfoLength = (DWORD)-1;
+        URL_COMPONENTS url_comp;
+        ZeroMemory(&url_comp, sizeof(url_comp));
+        url_comp.dwStructSize = sizeof(url_comp);
+        url_comp.dwHostNameLength = (DWORD)-1;
+        url_comp.dwUrlPathLength = (DWORD)-1;
+        url_comp.dwExtraInfoLength = (DWORD)-1;
 
-    if (!WinHttpCrackUrl(wurl.data(), (DWORD)wurl.size(), 0, &url_comp)) {
-        return "";
-    }
+        if (!WinHttpCrackUrl(wurl.data(), (DWORD)wurl.size(), 0, &url_comp)) {
+            return "";
+        }
 
-    std::wstring host(url_comp.lpszHostName, url_comp.dwHostNameLength);
-    std::wstring path(url_comp.lpszUrlPath, url_comp.dwUrlPathLength);
-    if (url_comp.dwExtraInfoLength > 0) {
-        path += std::wstring(url_comp.lpszExtraInfo, url_comp.dwExtraInfoLength);
-    }
-    if (path.empty()) path = L"/";
+        std::wstring host(url_comp.lpszHostName, url_comp.dwHostNameLength);
+        std::wstring path(url_comp.lpszUrlPath, url_comp.dwUrlPathLength);
+        if (url_comp.dwExtraInfoLength > 0) {
+            path += std::wstring(url_comp.lpszExtraInfo, url_comp.dwExtraInfoLength);
+        }
+        if (path.empty()) path = L"/";
 
-    bool is_https = (url_comp.nScheme == INTERNET_SCHEME_HTTPS);
-    INTERNET_PORT port = url_comp.nPort;
+        bool is_https = (url_comp.nScheme == INTERNET_SCHEME_HTTPS);
+        INTERNET_PORT port = url_comp.nPort;
 
-    std::string ua = get_client_user_agent();
-    std::string lang = get_client_accept_language();
-    int ua_wlen = MultiByteToWideChar(CP_UTF8, 0, ua.c_str(), -1, NULL, 0);
-    std::vector<wchar_t> w_ua(ua_wlen);
-    MultiByteToWideChar(CP_UTF8, 0, ua.c_str(), -1, w_ua.data(), ua_wlen);
+        std::string ua = get_client_user_agent();
+        std::string lang = get_client_accept_language();
+        int ua_wlen = MultiByteToWideChar(CP_UTF8, 0, ua.c_str(), -1, NULL, 0);
+        std::vector<wchar_t> w_ua(ua_wlen);
+        MultiByteToWideChar(CP_UTF8, 0, ua.c_str(), -1, w_ua.data(), ua_wlen);
 
-    HINTERNET h_session = WinHttpOpen(w_ua.empty() ? L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" : w_ua.data(),
-                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                      WINHTTP_NO_PROXY_NAME,
-                                      WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!h_session) return "";
+        HINTERNET h_session = WinHttpOpen(w_ua.empty() ? L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" : w_ua.data(),
+                                          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                          WINHTTP_NO_PROXY_NAME,
+                                          WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!h_session) return "";
 
-    WinHttpSetTimeouts(h_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+        WinHttpSetTimeouts(h_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
-    HINTERNET h_connect = WinHttpConnect(h_session, host.c_str(), port, 0);
-    if (!h_connect) {
-        WinHttpCloseHandle(h_session);
-        return "";
-    }
+        HINTERNET h_connect = WinHttpConnect(h_session, host.c_str(), port, 0);
+        if (!h_connect) {
+            WinHttpCloseHandle(h_session);
+            return "";
+        }
 
-    DWORD open_flags = is_https ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET h_request = WinHttpOpenRequest(h_connect, L"GET", path.c_str(),
-                                            NULL, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES, open_flags);
-    if (!h_request) {
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
-        return "";
-    }
+        DWORD open_flags = is_https ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET h_request = WinHttpOpenRequest(h_connect, L"GET", path.c_str(),
+                                                NULL, WINHTTP_NO_REFERER,
+                                                WINHTTP_DEFAULT_ACCEPT_TYPES, open_flags);
+        if (!h_request) {
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            return "";
+        }
 
-    DWORD opt_redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &opt_redirect, sizeof(opt_redirect));
+        // Disable automatic redirect so every 3xx hop is validated against SSRF / DNS rebinding
+        DWORD opt_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &opt_redirect, sizeof(opt_redirect));
 
-    std::string cookies = get_cookies_for_url(url);
-    std::string hdr_str = "User-Agent: " + ua + "\r\n"
-                          "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\r\n"
-                          "Accept-Language: " + (lang.empty() ? "en-US,en;q=0.9,it;q=0.8" : lang) + "\r\n"
-                          "Sec-Ch-Ua: " + g_client_sec_ch_ua + "\r\n"
-                          "Sec-Ch-Ua-Mobile: " + g_client_sec_ch_ua_mobile + "\r\n"
-                          "Sec-Ch-Ua-Platform: " + g_client_sec_ch_ua_platform + "\r\n"
-                          "Sec-Fetch-Dest: document\r\n"
-                          "Sec-Fetch-Mode: navigate\r\n"
-                          "Sec-Fetch-Site: none\r\n"
-                          "Sec-Fetch-User: ?1\r\n"
-                          "Upgrade-Insecure-Requests: 1\r\n";
-    if (!cookies.empty()) {
-        hdr_str += "Cookie: " + cookies + "\r\n";
-    }
+        std::string cookies = get_cookies_for_url(cur_url);
+        std::string hdr_str = "User-Agent: " + ua + "\r\n"
+                              "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\r\n"
+                              "Accept-Language: " + (lang.empty() ? "en-US,en;q=0.9,it;q=0.8" : lang) + "\r\n"
+                              "Sec-Ch-Ua: " + g_client_sec_ch_ua + "\r\n"
+                              "Sec-Ch-Ua-Mobile: " + g_client_sec_ch_ua_mobile + "\r\n"
+                              "Sec-Ch-Ua-Platform: " + g_client_sec_ch_ua_platform + "\r\n"
+                              "Sec-Fetch-Dest: document\r\n"
+                              "Sec-Fetch-Mode: navigate\r\n"
+                              "Sec-Fetch-Site: none\r\n"
+                              "Sec-Fetch-User: ?1\r\n"
+                              "Upgrade-Insecure-Requests: 1\r\n";
+        if (!cookies.empty()) {
+            hdr_str += "Cookie: " + cookies + "\r\n";
+        }
 
-    int hdr_wlen = MultiByteToWideChar(CP_UTF8, 0, hdr_str.c_str(), -1, NULL, 0);
-    std::vector<wchar_t> w_hdr(hdr_wlen);
-    MultiByteToWideChar(CP_UTF8, 0, hdr_str.c_str(), -1, w_hdr.data(), hdr_wlen);
+        int hdr_wlen = MultiByteToWideChar(CP_UTF8, 0, hdr_str.c_str(), -1, NULL, 0);
+        std::vector<wchar_t> w_hdr(hdr_wlen);
+        MultiByteToWideChar(CP_UTF8, 0, hdr_str.c_str(), -1, w_hdr.data(), hdr_wlen);
 
-    BOOL send_ok = WinHttpSendRequest(h_request, w_hdr.data(), (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (!send_ok || !WinHttpReceiveResponse(h_request, NULL)) {
+        BOOL send_ok = WinHttpSendRequest(h_request, w_hdr.data(), (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        if (!send_ok || !WinHttpReceiveResponse(h_request, NULL)) {
+            WinHttpCloseHandle(h_request);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            return "";
+        }
+
+        DWORD status_code = 0;
+        DWORD status_size = sizeof(status_code);
+        WinHttpQueryHeaders(h_request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size, WINHTTP_NO_HEADER_INDEX);
+
+        // Intercept Set-Cookie response headers to maintain cookie jar
+        DWORD raw_hdr_size = 0;
+        WinHttpQueryHeaders(h_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &raw_hdr_size, WINHTTP_NO_HEADER_INDEX);
+        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && raw_hdr_size > 0) {
+            std::vector<wchar_t> raw_hdr_buf(raw_hdr_size / sizeof(wchar_t) + 1, 0);
+            if (WinHttpQueryHeaders(h_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw_hdr_buf.data(), &raw_hdr_size, WINHTTP_NO_HEADER_INDEX)) {
+                int utf8_len = WideCharToMultiByte(CP_UTF8, 0, raw_hdr_buf.data(), -1, NULL, 0, NULL, NULL);
+                if (utf8_len > 0) {
+                    std::vector<char> utf8_buf(utf8_len, 0);
+                    WideCharToMultiByte(CP_UTF8, 0, raw_hdr_buf.data(), -1, utf8_buf.data(), utf8_len, NULL, NULL);
+                    parse_and_store_set_cookie_header(cur_url, std::string(utf8_buf.data()));
+                }
+            }
+        }
+
+        if (status_code == 301 || status_code == 302 || status_code == 303 || status_code == 307 || status_code == 308) {
+            DWORD loc_size = 0;
+            WinHttpQueryHeaders(h_request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &loc_size, WINHTTP_NO_HEADER_INDEX);
+            std::string next_loc;
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && loc_size > 0) {
+                std::vector<wchar_t> loc_buf(loc_size / sizeof(wchar_t) + 1, 0);
+                if (WinHttpQueryHeaders(h_request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc_buf.data(), &loc_size, WINHTTP_NO_HEADER_INDEX)) {
+                    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, loc_buf.data(), -1, NULL, 0, NULL, NULL);
+                    if (utf8_len > 0) {
+                        std::vector<char> utf8_buf(utf8_len, 0);
+                        WideCharToMultiByte(CP_UTF8, 0, loc_buf.data(), -1, utf8_buf.data(), utf8_len, NULL, NULL);
+                        next_loc = std::string(utf8_buf.data());
+                    }
+                }
+            }
+            WinHttpCloseHandle(h_request);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            if (next_loc.empty()) return "";
+            cur_url = resolve_redirect_url(cur_url, next_loc);
+            continue;
+        }
+
+        std::string response_data;
+        DWORD bytes_available = 0;
+        while (WinHttpQueryDataAvailable(h_request, &bytes_available) && bytes_available > 0) {
+            std::vector<char> temp_buf(bytes_available);
+            DWORD bytes_read = 0;
+            if (WinHttpReadData(h_request, temp_buf.data(), bytes_available, &bytes_read) && bytes_read > 0) {
+                response_data.append(temp_buf.data(), bytes_read);
+                if (response_data.size() > 1000000) break;
+            } else {
+                break;
+            }
+        }
+
         WinHttpCloseHandle(h_request);
         WinHttpCloseHandle(h_connect);
         WinHttpCloseHandle(h_session);
-        return "";
-    }
-
-    // Intercept Set-Cookie response headers to maintain cookie jar
-    DWORD raw_hdr_size = 0;
-    WinHttpQueryHeaders(h_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &raw_hdr_size, WINHTTP_NO_HEADER_INDEX);
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && raw_hdr_size > 0) {
-        std::vector<wchar_t> raw_hdr_buf(raw_hdr_size / sizeof(wchar_t) + 1, 0);
-        if (WinHttpQueryHeaders(h_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw_hdr_buf.data(), &raw_hdr_size, WINHTTP_NO_HEADER_INDEX)) {
-            int utf8_len = WideCharToMultiByte(CP_UTF8, 0, raw_hdr_buf.data(), -1, NULL, 0, NULL, NULL);
-            if (utf8_len > 0) {
-                std::vector<char> utf8_buf(utf8_len, 0);
-                WideCharToMultiByte(CP_UTF8, 0, raw_hdr_buf.data(), -1, utf8_buf.data(), utf8_len, NULL, NULL);
-                parse_and_store_set_cookie_header(url, std::string(utf8_buf.data()));
+        return response_data;
+#else
+        std::string cookies = get_cookies_for_url(cur_url);
+        std::string cookie_flag = cookies.empty() ? "" : (" -H \"Cookie: " + cookies + "\"");
+        std::string curl_cmd = "curl -s -i --max-redirs 0 --proto =http,https --max-time " + std::to_string(std::max(1, timeout_ms / 1000)) +
+                               " -A \"" + (get_client_user_agent().empty() ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" : get_client_user_agent()) + "\"" +
+                               " -H \"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\"" +
+                               " -H \"Accept-Language: " + (get_client_accept_language().empty() ? "en-US,en;q=0.9" : get_client_accept_language()) + "\"" +
+                               cookie_flag + " \"" + cur_url + "\"";
+        std::string raw = execute_system_command(curl_cmd, timeout_ms, 500000);
+        size_t hdr_end = raw.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) return raw;
+        std::string hdrs = raw.substr(0, hdr_end);
+        std::string body = raw.substr(hdr_end + 4);
+        if (hdrs.find(" 301 ") != std::string::npos || hdrs.find(" 302 ") != std::string::npos ||
+            hdrs.find(" 303 ") != std::string::npos || hdrs.find(" 307 ") != std::string::npos ||
+            hdrs.find(" 308 ") != std::string::npos) {
+            std::istringstream hs(hdrs);
+            std::string hline, next_loc;
+            while (std::getline(hs, hline)) {
+                if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+                std::string low = hline;
+                for (char& c : low) c = (char)std::tolower((unsigned char)c);
+                if (low.rfind("location:", 0) == 0) {
+                    next_loc = hline.substr(9);
+                    while (!next_loc.empty() && std::isspace((unsigned char)next_loc.front())) next_loc.erase(0, 1);
+                    break;
+                }
+            }
+            if (!next_loc.empty()) {
+                cur_url = resolve_redirect_url(cur_url, next_loc);
+                continue;
             }
         }
-    }
-
-    std::string response_data;
-    DWORD bytes_available = 0;
-    while (WinHttpQueryDataAvailable(h_request, &bytes_available) && bytes_available > 0) {
-        std::vector<char> temp_buf(bytes_available);
-        DWORD bytes_read = 0;
-        if (WinHttpReadData(h_request, temp_buf.data(), bytes_available, &bytes_read) && bytes_read > 0) {
-            response_data.append(temp_buf.data(), bytes_read);
-            if (response_data.size() > 1000000) break;
-        } else {
-            break;
-        }
-    }
-
-    WinHttpCloseHandle(h_request);
-    WinHttpCloseHandle(h_connect);
-    WinHttpCloseHandle(h_session);
-    return response_data;
-#else
-    std::string cookies = get_cookies_for_url(url);
-    std::string cookie_flag = cookies.empty() ? "" : (" -H \"Cookie: " + cookies + "\"");
-    std::string curl_cmd = "curl -sL --max-time " + std::to_string(timeout_ms / 1000) +
-                           " -A \"" + (get_client_user_agent().empty() ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" : get_client_user_agent()) + "\"" +
-                           " -H \"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\"" +
-                           " -H \"Accept-Language: " + (get_client_accept_language().empty() ? "en-US,en;q=0.9" : get_client_accept_language()) + "\"" +
-                           cookie_flag + " \"" + url + "\"";
-    return execute_system_command(curl_cmd, timeout_ms, 500000);
+        return body;
 #endif
+    }
+    return "";
 }
 
 inline std::string extract_search_results_from_html(const std::string& html, const std::string& url, size_t max_results = 8) {
@@ -3105,6 +3720,16 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
         }
     }
 
+    // Strict SSRF & DNS-rebinding guard on initial target URL
+    {
+        std::string ssrf_err;
+        if (!validate_outbound_url_not_private(doc.url, &ssrf_err)) {
+            doc.title = "Blocked Outbound URL";
+            doc.clean_text = ssrf_err;
+            return doc;
+        }
+    }
+
     // 0. Fast direct YouTube video handler (Instant 0-latency client-side player registration)
     std::string direct_yt_id = extract_youtube_video_id(doc.url);
     if (!direct_yt_id.empty() && doc.url.find("results") == std::string::npos && doc.url.find("search") == std::string::npos) {
@@ -3159,26 +3784,15 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
 
     std::string raw_html;
 
-    // 1. Primary Strategy: Live Browser DOM & JavaScript Execution (Edge / Chrome Engine)
-    bool is_github_fast_url = (doc.url.find("://github.com/") != std::string::npos ||
-                               doc.url.find("://api.github.com/") != std::string::npos ||
-                               doc.url.find("://raw.githubusercontent.com/") != std::string::npos);
+    // 1. Primary Strategy: Native Per-Hop SSRF-Validated WinHTTP / curl with Modern Desktop Chrome Headers and Cookie Jar
+    //    (Validates every 3xx redirect hop against private/loopback/IMDS/DNS-rebinding BEFORE connecting or launching headless DOM)
     if (doc.url.find("youtube.com/results") != std::string::npos) {
         raw_html = fetch_http_fast(doc.url, 5000);
-        if (raw_html.empty() || raw_html.find("videoRenderer") == std::string::npos) {
+        if (g_headless_browsing && (raw_html.empty() || raw_html.find("videoRenderer") == std::string::npos)) {
             raw_html = fetch_url_with_browser_dom(doc.url, std::min(timeout_ms, 8000));
         }
-    } else if (!is_raw_code_url(doc.url) && !is_github_fast_url && method == "GET") {
-        raw_html = fetch_url_with_browser_dom(doc.url, std::min(timeout_ms, 8000));
     }
 
-    // If LinkedIn returned 999 authwall challenge script, follow the authwall redirect with cookie
-    if (!raw_html.empty() && raw_html.find("authwall?trk=") != std::string::npos && doc.url.find("/authwall") == std::string::npos && doc.url.find("linkedin.com") != std::string::npos) {
-        std::string authwall_url = "https://www.linkedin.com/authwall?trk=bf&trkInfo=bf&original_referer=&sessionRedirect=" + url_encode(doc.url);
-        return fetch_url_full(authwall_url, timeout_ms, max_chars, mode, pattern, offset, method, post_body, post_content_type);
-    }
-
-    // 2. Fallback Strategy: Fast Native WinHTTP / curl with Modern Desktop Chrome Headers and Cookie Jar
     if (raw_html.empty()) {
 #if defined(_WIN32) || defined(_WIN64)
     std::string cur_url = doc.url;
@@ -3189,6 +3803,13 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
     int redirect_count = 0;
 
     while (redirect_count < max_redirects) {
+        std::string hop_ssrf_err;
+        if (!validate_outbound_url_not_private(cur_url, &hop_ssrf_err)) {
+            doc.title = "Blocked Redirect URL";
+            doc.clean_text = hop_ssrf_err;
+            return doc;
+        }
+
         int wlen = MultiByteToWideChar(CP_UTF8, 0, cur_url.c_str(), -1, NULL, 0);
         std::vector<wchar_t> wurl(wlen);
         MultiByteToWideChar(CP_UTF8, 0, cur_url.c_str(), -1, wurl.data(), wlen);
@@ -3392,31 +4013,75 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
     }
 
 #else
-    std::string ua = get_client_user_agent();
-    std::string lang = get_client_accept_language();
-    std::string cookies = get_cookies_for_url(doc.url);
-    std::string cookie_flag = cookies.empty() ? "" : (" -H \"Cookie: " + cookies + "\"");
-    std::string ua_flag = ua.empty() ? "" : (" -A \"" + ua + "\"");
-    std::string lang_flag = lang.empty() ? "" : (" -H \"Accept-Language: " + lang + "\"");
-    std::string curl_cmd = "curl -sL --max-time " + std::to_string(timeout_ms / 1000) +
-                           ua_flag + lang_flag + cookie_flag +
-                           " -H \"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\"" +
-                           " -H \"Sec-Ch-Ua: \\\"Google Chrome\\\";v=\\\"133\\\", \\\"Chromium\\\";v=\\\"133\\\", \\\"Not_A Brand\\\";v=\\\"24\\\"\"" +
-                           " -H \"Sec-Ch-Ua-Mobile: ?0\"" +
-                           " -H \"Sec-Ch-Ua-Platform: \\\"Windows\\\"\"" +
-                           " -H \"Sec-Fetch-Dest: document\"" +
-                           " -H \"Sec-Fetch-Mode: navigate\"" +
-                           " -H \"Sec-Fetch-Site: cross-site\"" +
-                           " -H \"Sec-Fetch-User: ?1\"" +
-                           " -H \"Upgrade-Insecure-Requests: 1\"" +
-                           " \"" + doc.url + "\"";
-    raw_html = execute_system_command(curl_cmd, timeout_ms, 4000000);
-    if (raw_html.rfind("[Error", 0) == 0) {
-        doc.clean_text = raw_html;
-        return doc;
+    std::string cur_url = doc.url;
+    for (int redirect_count = 0; redirect_count < 7; ++redirect_count) {
+        std::string hop_ssrf_err;
+        if (!validate_outbound_url_not_private(cur_url, &hop_ssrf_err)) {
+            doc.title = "Blocked Redirect URL";
+            doc.clean_text = hop_ssrf_err;
+            return doc;
+        }
+        std::string ua = get_client_user_agent();
+        std::string lang = get_client_accept_language();
+        std::string cookies = get_cookies_for_url(cur_url);
+        std::string cookie_flag = cookies.empty() ? "" : (" -H \"Cookie: " + cookies + "\"");
+        std::string ua_flag = ua.empty() ? "" : (" -A \"" + ua + "\"");
+        std::string lang_flag = lang.empty() ? "" : (" -H \"Accept-Language: " + lang + "\"");
+        std::string curl_cmd = "curl -s -i --max-redirs 0 --proto =http,https --max-time " + std::to_string(std::max(1, timeout_ms / 1000)) +
+                               ua_flag + lang_flag + cookie_flag +
+                               " -H \"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\"" +
+                               " -H \"Sec-Ch-Ua: \\\"Google Chrome\\\";v=\\\"133\\\", \\\"Chromium\\\";v=\\\"133\\\", \\\"Not_A Brand\\\";v=\\\"24\\\"\"" +
+                               " -H \"Sec-Ch-Ua-Mobile: ?0\"" +
+                               " -H \"Sec-Ch-Ua-Platform: \\\"Windows\\\"\"" +
+                               " -H \"Sec-Fetch-Dest: document\"" +
+                               " -H \"Sec-Fetch-Mode: navigate\"" +
+                               " -H \"Sec-Fetch-Site: cross-site\"" +
+                               " -H \"Sec-Fetch-User: ?1\"" +
+                               " -H \"Upgrade-Insecure-Requests: 1\"" +
+                               " \"" + cur_url + "\"";
+        std::string resp = execute_system_command(curl_cmd, timeout_ms, 4000000);
+        if (resp.rfind("[Error", 0) == 0 || resp.rfind("[Security Error", 0) == 0) {
+            doc.clean_text = resp;
+            return doc;
+        }
+        size_t hdr_end = resp.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) {
+            raw_html = resp;
+            break;
+        }
+        std::string hdrs = resp.substr(0, hdr_end);
+        std::string body = resp.substr(hdr_end + 4);
+        if (hdrs.find(" 301 ") != std::string::npos || hdrs.find(" 302 ") != std::string::npos ||
+            hdrs.find(" 303 ") != std::string::npos || hdrs.find(" 307 ") != std::string::npos ||
+            hdrs.find(" 308 ") != std::string::npos) {
+            std::istringstream hs(hdrs);
+            std::string hline, next_loc;
+            while (std::getline(hs, hline)) {
+                if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+                std::string low = hline;
+                for (char& c : low) c = (char)std::tolower((unsigned char)c);
+                if (low.rfind("location:", 0) == 0) {
+                    next_loc = hline.substr(9);
+                    while (!next_loc.empty() && std::isspace((unsigned char)next_loc.front())) next_loc.erase(0, 1);
+                    break;
+                }
+            }
+            if (!next_loc.empty()) {
+                cur_url = resolve_redirect_url(cur_url, next_loc);
+                doc.url = cur_url;
+                continue;
+            }
+        }
+        raw_html = body;
+        break;
     }
 #endif
-    } // End of if (raw_html.empty()) fallback block
+    } // End of if (raw_html.empty()) native HTTP block
+
+    // Optional headless DOM fallback ONLY when explicitly enabled via --headless-browsing and post-redirect URL is verified safe
+    if (g_headless_browsing && raw_html.empty() && !is_raw_code_url(doc.url) && method == "GET") {
+        raw_html = fetch_url_with_browser_dom(doc.url, std::min(timeout_ms, 8000));
+    }
 
     // Cache raw document to .moecher_web_cache.html for LLM execute_command access
     try {

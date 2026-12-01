@@ -297,11 +297,22 @@ int main(int argc, char** argv) {
     bool force_download = false;
     std::string download_model_key = "";
 
+    const char* env_moecher_api_key = std::getenv("MOECHER_API_KEY");
+    if (env_moecher_api_key && std::strlen(env_moecher_api_key) > 0) {
+        moecher::tooling::g_server_api_key = env_moecher_api_key;
+    }
+
     for (int i = 1; i < argc; i++) {
         if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
             printf("Usage: %s [options]\n", argv[0]);
             printf("  --manifest, -m <path>       Path to moecher_manifest.json (omit to choose interactively)\n");
             printf("  --download, -d [model_key]  Open interactive model downloader (or download specific model key)\n");
+            printf("  --host, --bind <addr>       Server bind address (default: 127.0.0.1)\n");
+            printf("  --lan                       Bind 0.0.0.0 for LAN access (enforces --api-key; auto-generates if omitted)\n");
+            printf("  --lan-no-auth               Bind 0.0.0.0 on a trusted home LAN without requiring a bearer API key\n");
+            printf("  --api-key <secret>          Require Authorization: Bearer <secret> (or env MOECHER_API_KEY)\n");
+            printf("  --cors-origin <origin>      Allow an additional trusted CORS origin (repeatable)\n");
+            printf("  --allow-path <dir>          Pre-authorize an external directory outside workspace (repeatable)\n");
             printf("  --port, -p <port>           Server port (default: %d)\n", port);
             printf("  --proxy-port, -pp <port>    Proxy port (default: %d)\n", proxy_port);
             printf("  --max-vram, -V <gb>         Max VRAM budget in GB\n");
@@ -344,6 +355,29 @@ int main(int argc, char** argv) {
             }
         } else if ((std::string(argv[i]) == "--port" || std::string(argv[i]) == "-p" || std::string(argv[i]) == "--server") && i + 1 < argc) {
             port = std::stoi(argv[++i]);
+        } else if ((std::string(argv[i]) == "--host" || std::string(argv[i]) == "--bind" || std::string(argv[i]) == "--listen") && i + 1 < argc) {
+            moecher::tooling::g_server_bind_host = argv[++i];
+        } else if (std::string(argv[i]) == "--lan" || std::string(argv[i]) == "--listen-lan") {
+            moecher::tooling::g_server_bind_host = "0.0.0.0";
+        } else if (std::string(argv[i]) == "--lan-no-auth" || std::string(argv[i]) == "--allow-unauthenticated-lan") {
+            moecher::tooling::g_server_bind_host = "0.0.0.0";
+            moecher::tooling::g_lan_no_auth = true;
+        } else if (std::string(argv[i]) == "--api-key" && i + 1 < argc) {
+            moecher::tooling::g_server_api_key = argv[++i];
+        } else if (std::string(argv[i]) == "--cors-origin" && i + 1 < argc) {
+            moecher::tooling::add_allowed_cors_origin(argv[++i]);
+        } else if (std::string(argv[i]) == "--allow-path" && i + 1 < argc) {
+            std::string raw_ap = argv[++i];
+            std::string canon_ap, ap_err;
+            if (!moecher::tooling::authorize_external_path(raw_ap, /*persist=*/false, canon_ap, ap_err)) {
+                LOG_WARN("Rejected --allow-path '%s': %s", raw_ap.c_str(), ap_err.c_str());
+            } else {
+                LOG_INFO("Authorized external path: %s", canon_ap.c_str());
+            }
+        } else if (std::string(argv[i]) == "--unsafe-no-workspace-boundary") {
+            moecher::tooling::g_unsafe_no_workspace_boundary = true;
+        } else if (std::string(argv[i]) == "--allow-private-fetch") {
+            moecher::tooling::g_allow_private_fetch = true;
         } else if ((std::string(argv[i]) == "--proxy-port" || std::string(argv[i]) == "-pp") && i + 1 < argc) {
             proxy_port = std::stoi(argv[++i]);
         } else if (std::string(argv[i]) == "--no-proxy" || std::string(argv[i]) == "--disable-proxy") {
@@ -518,6 +552,21 @@ int main(int argc, char** argv) {
         } else if (argv[i][0] != '-') {
             manifest_path = argv[i];
             manifest_explicit = true;
+        }
+    }
+
+    // Initialize CSRF token & enforce API key on non-loopback binds unless --lan-no-auth is set
+    moecher::tooling::get_or_init_csrf_token();
+    {
+        const std::string& bh = moecher::tooling::g_server_bind_host;
+        bool is_loopback = (bh == "127.0.0.1" || bh == "localhost" || bh == "::1");
+        if (!is_loopback && moecher::tooling::g_server_api_key.empty() && !moecher::tooling::g_lan_no_auth) {
+            moecher::tooling::g_server_api_key = moecher::tooling::generate_secure_hex_token(16);
+            printf("\n================================================================================\n");
+            printf("  [SECURITY] Non-loopback bind (%s) detected without --api-key.\n", bh.c_str());
+            printf("  Generated ephemeral Server Access Key: %s\n", moecher::tooling::g_server_api_key.c_str());
+            printf("  (Enter this key once when prompted in remote browsers, or pass --lan-no-auth)\n");
+            printf("================================================================================\n\n");
         }
     }
 
@@ -825,10 +874,11 @@ int main(int argc, char** argv) {
     }
 
     // Initialize MCP (Model Context Protocol) Manager before pre-warming
+    // Note (Option 2A): MCPClientProcess::start() strictly blocks stdio child processes unless --allow-host-exec is set
     auto& mcp_mgr = moecher::mcp::MCPManager::instance();
     std::string mcp_config_file = moecher::tooling::get_workspace_directory() + "/mcp_servers.json";
     mcp_mgr.set_config_path(mcp_config_file);
-    if (g_server_exec && mcp_mgr.load_config()) {
+    if (g_enable_tools && mcp_mgr.load_config()) {
         mcp_mgr.start_all_enabled();
     }
 

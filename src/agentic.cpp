@@ -145,6 +145,13 @@ static void handle_client_socket(SOCKET client_sock) {
             host = target;
         }
 
+        if (!moecher::tooling::validate_outbound_host_not_private(host)) {
+            const char* err_resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+            send(client_sock, err_resp, (int)strlen(err_resp), 0);
+            closesocket(client_sock);
+            return;
+        }
+
         struct addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -285,6 +292,13 @@ static void handle_client_socket(SOCKET client_sock) {
         upstream_url = "https://" + upstream_url.substr(7);
     }
 
+    if (!moecher::tooling::validate_outbound_url_not_private(upstream_url)) {
+        const char* err_resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        send(client_sock, err_resp, (int)strlen(err_resp), 0);
+        closesocket(client_sock);
+        return;
+    }
+
 #if defined(_WIN32) || defined(_WIN64)
     int wlen = MultiByteToWideChar(CP_UTF8, 0, upstream_url.c_str(), -1, NULL, 0);
     std::vector<wchar_t> wurl(wlen);
@@ -362,7 +376,7 @@ static void handle_client_socket(SOCKET client_sock) {
         return;
     }
 
-    DWORD opt_redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD opt_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &opt_redirect, sizeof(opt_redirect));
 
     // Combine request headers
@@ -660,13 +674,20 @@ bool start_forward_proxy(int proxy_port) {
     int opt = 1;
     setsockopt(g_proxy_listen_sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
+    const std::string bind_host = moecher::tooling::g_server_bind_host.empty() ? "127.0.0.1" : moecher::tooling::g_server_bind_host;
     sockaddr_in saddr{};
     saddr.sin_family = AF_INET;
-    saddr.sin_addr.s_addr = INADDR_ANY; // 0.0.0.0 (All local and remote interfaces)
+    if (bind_host == "0.0.0.0" || bind_host == "*") {
+        saddr.sin_addr.s_addr = INADDR_ANY;
+    } else if (bind_host == "localhost") {
+        inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+    } else if (inet_pton(AF_INET, bind_host.c_str(), &saddr.sin_addr) != 1) {
+        inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+    }
     saddr.sin_port = htons((u_short)proxy_port);
 
     if (bind(g_proxy_listen_sock, (sockaddr*)&saddr, sizeof(saddr)) == SOCKET_ERROR) {
-        LOG_ERROR("[Proxy] Failed to bind forward proxy to 0.0.0.0:%d", proxy_port);
+        LOG_ERROR("[Proxy] Failed to bind forward proxy to %s:%d", bind_host.c_str(), proxy_port);
         closesocket(g_proxy_listen_sock);
         g_proxy_listen_sock = INVALID_SOCKET;
         return false;
@@ -681,7 +702,7 @@ bool start_forward_proxy(int proxy_port) {
 
     g_proxy_port.store(proxy_port);
     g_proxy_running.store(true);
-    LOG_INFO("[Proxy] Forward Proxy (HTTP/HTTPS CONNECT) listening on 0.0.0.0:%d", proxy_port);
+    LOG_INFO("[Proxy] Forward Proxy (HTTP/HTTPS CONNECT) listening on %s:%d", bind_host.c_str(), proxy_port);
 
     std::thread proxy_thread([]() {
         while (g_proxy_running.load()) {
@@ -812,7 +833,7 @@ json resolve_canonical_tools(const json& tools_input) {
             {"type", "function"},
             {"function", {
                 {"name", "fetch_url"},
-                {"description", "Fetch text content from a web URL."},
+                {"description", "Fetch and read content from any http/https web URL, webpage, documentation page, or GitHub/GitLab repository URL."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -1040,16 +1061,24 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen)
     }
 
     bool has_fs_or_exec = false;
+    bool has_fetch_or_search = false;
     for (const auto& item : resolved_tools) {
         std::string n = item.value("function", json::object()).value("name", "");
         if (n == "read_file" || n == "write_file" || n == "edit_file" || n == "execute_command") {
             has_fs_or_exec = true;
-            break;
+        }
+        if (n == "fetch_url" || n == "web_search" || n == "google_search") {
+            has_fetch_or_search = true;
         }
     }
 
-    if (has_yt || has_fs_or_exec) {
+    if (has_yt || has_fs_or_exec || has_fetch_or_search) {
         prompt += "## Tool Usage Instructions:\n";
+        if (has_fetch_or_search) {
+            prompt +=
+                "- When the user shares an `http://` or `https://` URL (including GitHub/GitLab repository links) or asks you to check, open, read, or inspect a link/repo, invoke `fetch_url` immediately on that URL.\n"
+                "- NEVER reply with a text-only promise (such as \"Let me check that repo!\" or \"I'll take a look right now!\") without emitting the `<tool_call>` block in that exact same message.\n";
+        }
         if (has_fs_or_exec) {
             std::string ws_posix = moecher::tooling::get_workspace_directory();
             for (char& c : ws_posix) {
@@ -1585,14 +1614,12 @@ void register_agentic_routes(httplib::Server& svr) {
             {"pac_url", "http://" + host_header + "/proxy.pac"},
             {"setup_bat_url", "http://" + host_header + "/api/proxy/setup.bat"}
         };
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.set_content(status.dump(), "application/json");
     });
 
     svr.Post("/api/tool/execute", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
 
@@ -1616,23 +1643,9 @@ void register_agentic_routes(httplib::Server& svr) {
         }
 
         int timeout_ms = req_data.value("timeout_ms", 60000);
-        bool require_external_authorization = req_data.value("require_external_authorization", true);
-        bool workspace_boundary_enforced = req_data.value("workspace_boundary_enforced", true);
-        std::vector<std::string> authorized_paths;
-        if (req_data.contains("authorized_paths") && req_data["authorized_paths"].is_array()) {
-            for (const auto& ap : req_data["authorized_paths"]) {
-                if (ap.is_string()) authorized_paths.push_back(ap.get<std::string>());
-            }
-        }
-
+        // Security (FINDING-002): Ignore client-supplied workspace_boundary_enforced & authorized_paths
         auto is_path_authorized = [&](const std::string& p) -> bool {
-            if (!require_external_authorization && !workspace_boundary_enforced) return true;
-            if (moecher::tooling::is_path_inside_workspace(p)) return true;
-            for (const auto& ap : authorized_paths) {
-                if (ap == "*" || ap == p) return true;
-                if (!ap.empty() && moecher::tooling::is_path_inside_workspace(p, ap)) return true;
-            }
-            return false;
+            return moecher::tooling::is_server_authorized_file_path(p);
         };
 
         json resp_data = json::object();
@@ -1822,14 +1835,12 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(resp_data.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     });
     svr.Options("/api/tool/execute", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
     svr.Post("/api/audit/verify", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
 
@@ -1866,7 +1877,6 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     });
     svr.Options("/api/audit/verify", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -1884,7 +1894,6 @@ void register_agentic_routes(httplib::Server& svr) {
     };
 
     svr.Get("/api/sessions", [get_sessions_dir](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::lock_guard<std::mutex> lock(s_sessions_mutex);
         std::filesystem::path dir = get_sessions_dir();
         std::error_code ec;
@@ -1936,14 +1945,12 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options("/api/sessions", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
     svr.Get(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [get_sessions_dir](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string sid = req.matches[1].str();
         std::lock_guard<std::mutex> lock(s_sessions_mutex);
         std::filesystem::path file_path = get_sessions_dir() / (sid + ".json");
@@ -1964,7 +1971,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Post(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [get_sessions_dir](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string sid = req.matches[1].str();
         json doc;
         try {
@@ -2010,7 +2016,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Delete(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [get_sessions_dir](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string sid = req.matches[1].str();
         std::lock_guard<std::mutex> lock(s_sessions_mutex);
         std::filesystem::path file_path = get_sessions_dir() / (sid + ".json");
@@ -2021,7 +2026,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options(R"(/api/sessions/([A-Za-z0-9_-]{1,80}))", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -2029,12 +2033,10 @@ void register_agentic_routes(httplib::Server& svr) {
 
     svr.Get("/api/settings/search_provider", [](const httplib::Request&, httplib::Response& res) {
         auto search_settings = moecher::tooling::get_search_settings();
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(search_settings.dump(), "application/json");
     });
 
     svr.Post("/api/settings/search_provider", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             std::string provider = body.value("provider", "tavily");
@@ -2060,7 +2062,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options("/api/settings/search_provider", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -2069,12 +2070,10 @@ void register_agentic_routes(httplib::Server& svr) {
     // ── Hybrid External LLM Provider Settings (Google Gemini, Claude, OpenAI) ───
     svr.Get("/api/settings/llm_providers", [](const httplib::Request&, httplib::Response& res) {
         auto llm_settings = moecher::tooling::get_llm_provider_settings();
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(llm_settings.dump(), "application/json");
     });
 
     svr.Post("/api/settings/llm_providers", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             moecher::tooling::set_llm_provider_settings(body);
@@ -2089,14 +2088,12 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options("/api/settings/llm_providers", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
     svr.Post("/api/settings/llm_providers/test", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             moecher::tooling::set_llm_provider_settings(body);
@@ -2119,7 +2116,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options("/api/settings/llm_providers/test", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -2127,13 +2123,11 @@ void register_agentic_routes(httplib::Server& svr) {
 
     // ── Sandboxed @google/gemini-cli OAuth Bridge Endpoints ────────────────────
     svr.Get("/api/settings/gemini_cli/status", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         json st = moecher::tooling::get_gemini_cli_status_json();
         res.set_content(st.dump(), "application/json");
     });
 
     svr.Post("/api/settings/gemini_cli/setup", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string err;
         bool ok = moecher::tooling::bootstrap_gemini_cli_runtime(&err);
         json st = moecher::tooling::get_gemini_cli_status_json();
@@ -2143,7 +2137,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/settings/gemini_cli/login", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string auth_url, err;
         bool ok = moecher::tooling::start_gemini_cli_oauth_login(&auth_url, &err);
         json st = moecher::tooling::get_gemini_cli_status_json();
@@ -2154,7 +2147,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/settings/gemini_cli/logout", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         moecher::tooling::logout_gemini_cli_oauth();
         json st = moecher::tooling::get_gemini_cli_status_json();
         st["ok"] = true;
@@ -2162,7 +2154,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options(R"(/api/settings/gemini_cli/.*)", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -2186,12 +2177,10 @@ void register_agentic_routes(httplib::Server& svr) {
             {"masked_api_key", masked_key},
             {"cx", creds.second}
         };
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(body.dump(), "application/json");
     });
 
     svr.Post("/api/settings/google_search", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             std::string key = body.value("api_key", "");
@@ -2221,7 +2210,6 @@ void register_agentic_routes(httplib::Server& svr) {
 
     // ── MCP (Model Context Protocol) API Endpoints ──────────────────────────────
     svr.Get("/v1/mcp/servers", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         json servers = moecher::mcp::MCPManager::instance().get_servers_status_json();
         json body = {
             {"object", "list"},
@@ -2230,14 +2218,12 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(body.dump(), "application/json");
     });
     svr.Options("/v1/mcp/servers", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
     svr.Get("/v1/mcp/registry/search", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string query = req.get_param_value("q");
         if (query.empty()) {
             query = req.get_param_value("search");
@@ -2294,14 +2280,94 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Options("/v1/mcp/registry/search", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
-    svr.Post("/v1/mcp/servers", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
+    // Server-Owned External Workspace Path Authorization Registry (FINDING-002)
+    svr.Get("/api/workspace/authorize", [](const httplib::Request&, httplib::Response& res) {
+        json resp = {
+            {"status", "ok"},
+            {"workspace_dir", moecher::tooling::get_workspace_directory()},
+            {"authorized_paths", moecher::tooling::get_server_authorized_paths()}
+        };
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    svr.Post("/api/workspace/authorize", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); }
+        catch (...) {
+            res.status = 400;
+            res.set_content("{\"status\":\"error\",\"error\":\"Invalid JSON\"}", "application/json");
+            return;
+        }
+        std::string raw_path = body.value("path", "");
+        bool persist = body.value("persist", false);
+        std::string canon_path, err_msg;
+        if (!moecher::tooling::authorize_external_path(raw_path, persist, canon_path, err_msg)) {
+            res.status = 403;
+            json err = {{"status", "error"}, {"error", err_msg}};
+            res.set_content(err.dump(), "application/json");
+            return;
+        }
+        json resp = {
+            {"status", "ok"},
+            {"authorized_path", canon_path},
+            {"authorized_paths", moecher::tooling::get_server_authorized_paths()}
+        };
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    svr.Delete("/api/workspace/authorize", [](const httplib::Request& req, httplib::Response& res) {
+        std::string raw_path = req.get_param_value("path");
+        if (raw_path.empty() && !req.body.empty()) {
+            try {
+                json body = json::parse(req.body);
+                raw_path = body.value("path", "");
+            } catch (...) {}
+        }
+        if (raw_path.empty()) {
+            res.status = 400;
+            res.set_content("{\"status\":\"error\",\"error\":\"Missing 'path' parameter\"}", "application/json");
+            return;
+        }
+        bool removed = moecher::tooling::revoke_external_path(raw_path);
+        json resp = {
+            {"status", "ok"},
+            {"removed", removed},
+            {"authorized_paths", moecher::tooling::get_server_authorized_paths()}
+        };
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    auto enforce_mcp_server_security = [](const moecher::mcp::MCPServerConfig& cfg, httplib::Response& res) -> bool {
+        if (!cfg.url.empty()) {
+            std::string ssrf_err;
+            if (!moecher::tooling::validate_outbound_url_not_private(cfg.url, &ssrf_err)) {
+                res.status = 403;
+                json err = {{"status", "error"}, {"error", ssrf_err}};
+                res.set_content(err.dump(), "application/json");
+                return false;
+            }
+            return true;
+        }
+#ifndef ENABLE_UNSAFE_HOST_EXEC
+        res.status = 403;
+        res.set_content("{\"status\":\"error\",\"error\":\"Local stdio MCP process execution is disabled at build time (ENABLE_UNSAFE_HOST_EXEC=OFF).\"}", "application/json");
+        return false;
+#else
+        if (!g_server_exec) {
+            res.status = 403;
+            res.set_content("{\"status\":\"error\",\"error\":\"Local stdio MCP process execution requires launching moecher with --allow-host-exec.\"}", "application/json");
+            return false;
+        }
+        return true;
+#endif
+    };
+
+    svr.Post("/v1/mcp/servers", [enforce_mcp_server_security](const httplib::Request& req, httplib::Response& res) {
         json body;
         try { body = json::parse(req.body); }
         catch (...) {
@@ -2322,11 +2388,14 @@ void register_agentic_routes(httplib::Server& svr) {
             res.set_content("{\"error\":\"'id' is required or could not be determined from JSON manifest\"}", "application/json");
             return;
         }
+        auto cfg = moecher::mcp::MCPServerConfig::from_json(s_id, body);
+        if (!enforce_mcp_server_security(cfg, res)) {
+            return;
+        }
         std::string old_id = body.value("old_id", "");
         if (!old_id.empty() && old_id != s_id) {
             moecher::mcp::MCPManager::instance().remove_server(old_id);
         }
-        auto cfg = moecher::mcp::MCPServerConfig::from_json(s_id, body);
         bool ok = moecher::mcp::MCPManager::instance().add_or_update_server(cfg, cfg.enabled);
         moecher::mcp::MCPManager::instance().save_config();
         json resp = {
@@ -2338,7 +2407,6 @@ void register_agentic_routes(httplib::Server& svr) {
     });
 
     svr.Delete("/v1/mcp/servers", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string s_id = req.get_param_value("id");
         if (s_id.empty() && !req.body.empty()) {
             try {
@@ -2361,8 +2429,7 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(resp.dump(), "application/json");
     });
 
-    svr.Post("/v1/mcp/servers/restart", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
+    svr.Post("/v1/mcp/servers/restart", [enforce_mcp_server_security](const httplib::Request& req, httplib::Response& res) {
         std::string s_id = req.get_param_value("id");
         if (s_id.empty() && !req.body.empty()) {
             try {
@@ -2375,6 +2442,12 @@ void register_agentic_routes(httplib::Server& svr) {
             res.set_content("{\"error\":\"'id' is required\"}", "application/json");
             return;
         }
+        moecher::mcp::MCPServerConfig existing_cfg;
+        if (moecher::mcp::MCPManager::instance().get_server_config(s_id, existing_cfg)) {
+            if (!enforce_mcp_server_security(existing_cfg, res)) {
+                return;
+            }
+        }
         bool ok = moecher::mcp::MCPManager::instance().restart_server(s_id);
         json resp = {
             {"status", ok ? "ok" : "error"},
@@ -2384,14 +2457,10 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(resp.dump(), "application/json");
     });
     svr.Options("/v1/mcp/servers/restart", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
-    svr.Post("/v1/mcp/servers/toggle", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
+    svr.Post("/v1/mcp/servers/toggle", [enforce_mcp_server_security](const httplib::Request& req, httplib::Response& res) {
         json body;
         try { body = json::parse(req.body); } catch (...) {}
         std::string s_id = body.value("id", req.get_param_value("id"));
@@ -2400,6 +2469,14 @@ void register_agentic_routes(httplib::Server& svr) {
             res.status = 400;
             res.set_content("{\"error\":\"'id' is required\"}", "application/json");
             return;
+        }
+        if (enabled) {
+            moecher::mcp::MCPServerConfig existing_cfg;
+            if (moecher::mcp::MCPManager::instance().get_server_config(s_id, existing_cfg)) {
+                if (!enforce_mcp_server_security(existing_cfg, res)) {
+                    return;
+                }
+            }
         }
         bool ok = moecher::mcp::MCPManager::instance().toggle_server(s_id, enabled);
         moecher::mcp::MCPManager::instance().save_config();
@@ -2412,14 +2489,12 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(resp.dump(), "application/json");
     });
     svr.Options("/v1/mcp/servers/toggle", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
     svr.Get("/v1/mcp/tools", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         json tools_schema = moecher::mcp::MCPManager::instance().get_openai_tools_schema();
         json body = {
             {"object", "list"},
@@ -2428,7 +2503,6 @@ void register_agentic_routes(httplib::Server& svr) {
         res.set_content(body.dump(), "application/json");
     });
     svr.Options("/v1/mcp/tools", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;

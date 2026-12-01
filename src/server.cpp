@@ -1628,40 +1628,134 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     }
 #endif
 
-    // CORS headers and preflight
-    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE");
-        res.set_header("Access-Control-Allow-Headers", "*");
+    // Ensure pre-routing 401/403 rejections cleanly close the HTTP/1.1 Keep-Alive connection
+    // (because pre_routing_handler short-circuits before reading unread POST bodies)
+    svr.set_post_routing_handler([](const httplib::Request&, httplib::Response& res) {
+        if (res.status == 401 || res.status == 403) {
+            res.headers.erase("Keep-Alive");
+            res.set_header("Connection", "close");
+        }
+    });
 
-        if (req.method == "OPTIONS") {
-            res.status = 200;
+    // Centralized Pre-Routing Security Gate: Strict Same-Origin CORS, CSRF, API-Key Auth & Forward-Proxy Block
+    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+        // 1. Block open HTTP forward-proxy requests on the main API/UI port (FINDING-003)
+        if (req.path.rfind("http://", 0) == 0 || req.path.rfind("https://", 0) == 0) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Forward proxy requests are disabled on the main server port\"}", "application/json");
             return httplib::Server::HandlerResponse::Handled;
         }
 
-        // Direct HTTP Forward Proxy fallback on main port if accessed via forward proxy
-        std::string target_url = req.path;
-        if (target_url.rfind("http://", 0) == 0 || target_url.rfind("https://", 0) == 0) {
-            std::string client_ua = req.get_header_value("User-Agent");
-            std::string client_lang = req.get_header_value("Accept-Language");
-            std::string client_sec_ua = req.get_header_value("Sec-Ch-Ua");
-            std::string client_sec_mobile = req.get_header_value("Sec-Ch-Ua-Mobile");
-            std::string client_sec_platform = req.get_header_value("Sec-Ch-Ua-Platform");
-            std::string client_cookies = req.get_header_value("Cookie");
+        auto to_lower_copy = [](std::string s) {
+            for (char& c : s) c = (char)std::tolower((unsigned char)c);
+            return s;
+        };
 
-            moecher::tooling::set_client_browser_context(client_ua, client_lang, client_sec_ua, client_sec_mobile, client_sec_platform, client_cookies);
+        std::string origin = req.get_header_value("Origin");
+        std::string origin_norm = to_lower_copy(origin);
+        while (!origin_norm.empty() && origin_norm.back() == '/') origin_norm.pop_back();
 
-            auto doc = moecher::tooling::fetch_url_full(target_url, 30000, 5000000, "raw");
-            res.status = 200;
-            std::string ct = "text/html; charset=utf-8";
-            if (moecher::tooling::is_raw_code_url(target_url)) {
-                if (target_url.find(".json") != std::string::npos) ct = "application/json; charset=utf-8";
-                else if (target_url.find(".js") != std::string::npos) ct = "application/javascript; charset=utf-8";
-                else if (target_url.find(".css") != std::string::npos) ct = "text/css; charset=utf-8";
-                else ct = "text/plain; charset=utf-8";
+        std::string host_hdr = to_lower_copy(req.get_header_value("Host"));
+        std::string sec_fetch_site = to_lower_copy(req.get_header_value("Sec-Fetch-Site"));
+
+        bool origin_allowed = false;
+        if (!origin_norm.empty() && origin_norm != "null") {
+            if (!host_hdr.empty() &&
+                (origin_norm == ("http://" + host_hdr) || origin_norm == ("https://" + host_hdr))) {
+                origin_allowed = true;
+            } else if (moecher::tooling::is_explicitly_allowed_cors_origin(origin_norm)) {
+                origin_allowed = true;
             }
-            res.set_content(doc.raw_html.empty() ? doc.clean_text : doc.raw_html, ct);
+        }
+
+        if (origin_allowed) {
+            res.set_header("Access-Control-Allow-Origin", origin);
+            res.set_header("Vary", "Origin");
+            res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE");
+            res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Moecher-CSRF, X-Client-Tool-Execution, X-Client-User-Agent, X-Client-Accept-Language, X-Client-Cookie");
+        }
+
+        if (req.method == "OPTIONS") {
+            if (!origin_norm.empty() && !origin_allowed) {
+                res.status = 403;
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            res.status = 204;
             return httplib::Server::HandlerResponse::Handled;
+        }
+
+        // 2. Allow static Web UI shell assets & /health on GET/HEAD (no wildcard CORS, so cross-origin JS cannot read CSRF meta)
+        const bool is_safe_method = (req.method == "GET" || req.method == "HEAD");
+        const bool is_public_ui_asset = is_safe_method && (
+            req.path == "/" ||
+            req.path == "/index.html" ||
+            req.path == "/style.css" ||
+            req.path == "/script.js" ||
+            req.path == "/sw.js" ||
+            req.path == "/dino.html" ||
+            req.path == "/favicon.ico" ||
+            req.path == "/health"
+        );
+        if (is_public_ui_asset) {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+
+        // 3. Extract optional Bearer / X-API-Key token
+        std::string supplied_key = req.get_header_value("X-API-Key");
+        if (supplied_key.empty()) {
+            std::string auth_hdr = req.get_header_value("Authorization");
+            if (auth_hdr.size() > 7 && to_lower_copy(auth_hdr.substr(0, 7)) == "bearer ") {
+                supplied_key = auth_hdr.substr(7);
+                while (!supplied_key.empty() && std::isspace((unsigned char)supplied_key.front())) supplied_key.erase(0, 1);
+                while (!supplied_key.empty() && std::isspace((unsigned char)supplied_key.back())) supplied_key.pop_back();
+            }
+        }
+        const bool api_key_configured = !moecher::tooling::g_server_api_key.empty();
+        const bool has_valid_api_key = api_key_configured &&
+            moecher::tooling::constant_time_equals(supplied_key, moecher::tooling::g_server_api_key);
+
+        if (api_key_configured && !has_valid_api_key) {
+            res.status = 401;
+            res.set_header("WWW-Authenticate", "Bearer realm=\"MinnieTheMoEcher\"");
+            res.set_content("{\"error\":\"Unauthorized: valid Server Access Key required\",\"auth_required\":true}", "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        // 4. Reject cross-origin & cross-site browser drive-by requests (FINDING-003)
+        if (!origin_norm.empty() && !origin_allowed) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Cross-origin request blocked by security policy\"}", "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (sec_fetch_site == "cross-site" && !origin_allowed) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Cross-site browser request blocked by security policy\"}", "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        // 5. Enforce X-Moecher-CSRF token on interactive Web UI state changes & sensitive endpoints
+        const std::string csrf_hdr = req.get_header_value("X-Moecher-CSRF");
+        const bool has_valid_csrf = moecher::tooling::constant_time_equals(csrf_hdr, moecher::tooling::get_or_init_csrf_token());
+
+        // /api/workspace/authorize strictly requires the Web UI CSRF token regardless of caller type
+        if (req.path == "/api/workspace/authorize" && req.method != "GET" && !has_valid_csrf) {
+            res.status = 403;
+            res.set_content("{\"error\":\"External path authorization requires an interactive Web UI CSRF token\"}", "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        const bool is_browser_context = (!origin_norm.empty() || !sec_fetch_site.empty());
+        const bool is_sensitive_get = (
+            req.path.rfind("/api/settings/", 0) == 0 ||
+            req.path.rfind("/api/proxy", 0) == 0 ||
+            req.path.rfind("/api/workspace/", 0) == 0
+        );
+        if (is_browser_context && (!is_safe_method || is_sensitive_get)) {
+            if (!has_valid_csrf && !(origin_allowed && has_valid_api_key)) {
+                res.status = 403;
+                res.set_content("{\"error\":\"Missing or invalid X-Moecher-CSRF header\"}", "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
         }
 
         return httplib::Server::HandlerResponse::Unhandled;
@@ -1674,7 +1768,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     moecher::agentic::register_agentic_routes(svr);
 
     svr.Post("/api/kv/reset", [&engine](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         bool restored = false;
         {
             std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -1702,7 +1795,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Get("/api/kv/reset", [&engine](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         bool restored = false;
         {
             std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -1726,13 +1818,11 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Get("/api/kv/status", [&engine](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         json kv_status = engine.generate_kv_cache_status_json();
         res.set_content(kv_status.dump(), "application/json");
     });
 
     svr.Options("/api/kv/reset", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -1740,7 +1830,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
     // ── System Prompt & Tool Configuration Endpoints ────────────────────────
     svr.Get("/api/system/prompt", [&engine](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         nlohmann::json rec = engine.get_model_recommended_sampling();
         json body = {
             {"status", "ok"},
@@ -1770,7 +1859,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Options("/api/system/prompt", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -1778,7 +1866,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
     // ── Persistent Configuration Endpoints ──────────────────────────────────
     svr.Get("/api/system/config", [&engine](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         {
             std::lock_guard<std::mutex> lock(g_server_config_mutex);
@@ -1796,7 +1883,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Post("/api/system/config", [&engine](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json patch = json::parse(req.body);
             {
@@ -1835,14 +1921,12 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Options("/api/system/config", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
 
     svr.Get("/api/system/configure", [&engine](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body = {
             {"status", "ok"},
             {"server_instance_id", g_server_instance_id},
@@ -1863,7 +1947,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Post("/api/system/configure", [&engine](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json j = json::parse(req.body);
             std::string base_prompt = j.value("base_prompt", g_base_system_prompt);
@@ -1950,7 +2033,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     });
 
     svr.Options("/api/system/configure", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -2196,7 +2278,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
     // ── Zero Decode Bypass (ZDB) Endpoints ───────────────────────────────────
     auto handle_decide_request = [&engine](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
 
@@ -2289,13 +2370,11 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     svr.Post("/v1/decide", handle_decide_request);
     svr.Post("/v1/classify", handle_decide_request);
     svr.Options("/v1/decide", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
     });
     svr.Options("/v1/classify", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "*");
         res.status = 204;
@@ -2860,14 +2939,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             }
             if (execution_timeout_ms <= 0) execution_timeout_ms = 60000;
 
-            bool require_external_authorization = request.value("require_external_authorization", true);
-            bool workspace_boundary_enforced = request.value("workspace_boundary_enforced", true);
-            std::vector<std::string> authorized_paths;
-            if (request.contains("authorized_paths") && request["authorized_paths"].is_array()) {
-                for (const auto& ap : request["authorized_paths"]) {
-                    if (ap.is_string()) authorized_paths.push_back(ap.get<std::string>());
-                }
-            }
+            // Security (FINDING-002): Never trust client-supplied workspace_boundary_enforced or authorized_paths.
+            // External path access is governed exclusively by server-owned g_server_authorized_paths.
+            const std::vector<std::string> authorized_paths = moecher::tooling::get_server_authorized_paths();
 
             bool client_tool_exec = false;
             if (req.has_header("X-Client-Tool-Execution") && req.get_header_value("X-Client-Tool-Execution") == "true") {
@@ -3109,7 +3183,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 // SSE streaming
                 res.set_chunked_content_provider(
                     "text/event-stream",
-                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, require_external_authorization, workspace_boundary_enforced, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn](size_t offset, httplib::DataSink &sink) {
+                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn](size_t offset, httplib::DataSink &sink) {
                         if (offset > 0) return false;
                         std::lock_guard<std::mutex> lock(g_engine_mutex);
 
@@ -3563,13 +3637,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             std::string tool_delta_field = req_thinking ? "reasoning_content" : "content";
 
                             auto is_path_authorized = [&](const std::string& p) -> bool {
-                                if (!require_external_authorization && !workspace_boundary_enforced) return true;
-                                if (moecher::tooling::is_path_inside_workspace(p)) return true;
-                                for (const auto& ap : authorized_paths) {
-                                    if (ap == "*" || ap == p) return true;
-                                    if (!ap.empty() && moecher::tooling::is_path_inside_workspace(p, ap)) return true;
-                                }
-                                return false;
+                                return moecher::tooling::is_server_authorized_file_path(p);
                             };
 
                             for (const auto& tc : round_tool_calls) {
@@ -4497,13 +4565,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     current_messages.push_back(assistant_msg);
 
                     auto is_path_authorized = [&](const std::string& p) -> bool {
-                        if (!require_external_authorization && !workspace_boundary_enforced) return true;
-                        if (moecher::tooling::is_path_inside_workspace(p)) return true;
-                        for (const auto& ap : authorized_paths) {
-                            if (ap == "*" || ap == p) return true;
-                            if (!ap.empty() && moecher::tooling::is_path_inside_workspace(p, ap)) return true;
-                        }
-                        return false;
+                        return moecher::tooling::is_server_authorized_file_path(p);
                     };
 
                     for (const auto& tc : round_tool_calls) {
@@ -4738,13 +4800,17 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
         res.set_content(body.dump(), "application/json");
     });
 
-    LOG_INFO("Binding to 0.0.0.0:%d...", port);
-    if (!svr.bind_to_port("0.0.0.0", port)) {
-        LOG_ERROR("Failed to bind to 0.0.0.0:%d: %s (errno=%d)", port, strerror(errno), errno);
+    const std::string bind_host = moecher::tooling::g_server_bind_host.empty() ? "127.0.0.1" : moecher::tooling::g_server_bind_host;
+    LOG_INFO("Binding to %s:%d...", bind_host.c_str(), port);
+    if (!svr.bind_to_port(bind_host.c_str(), port)) {
+        LOG_ERROR("Failed to bind to %s:%d: %s (errno=%d)", bind_host.c_str(), port, strerror(errno), errno);
         moecher::mcp::MCPManager::instance().stop_all();
         return;
     }
-    LOG_INFO("Server listening on port %d", port);
+    LOG_INFO("Server listening on http://%s:%d (auth=%s)",
+             bind_host.c_str(),
+             port,
+             moecher::tooling::g_server_api_key.empty() ? "local-same-origin" : "bearer-api-key");
     LOG_INFO("version %s", MOECHER_VERSION);
     g_server_ready = true;
     svr.listen_after_bind();

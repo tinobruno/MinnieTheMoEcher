@@ -1889,6 +1889,56 @@ std::string record_finding_tool(const json& args, const std::string& session_id,
             }
         }
 
+        // Endpoint / Route-Literal Anchor Check: if title or caller_trace cites a concrete HTTP route (e.g. "/v1/mcp/servers"),
+        // verify that route actually appears in 'canonical_rel'; if it lives in a different repo file (e.g. src/agentic.cpp), redirect!
+        {
+            static const std::regex re_route_lit(R"((?:^|[\s`'"(])(/(?:v1|v2|api)/[A-Za-z0-9_./-]{4,}))");
+            std::string cite_blob = title + " " + caller_trace;
+            std::string full_file_low;
+            for (const auto& fl : lines) full_file_low += to_lower_ascii(fl) + "\n";
+
+            for (std::sregex_iterator rit(cite_blob.begin(), cite_blob.end(), re_route_lit), rend; rit != rend; ++rit) {
+                std::string rlit = (*rit)[1].str();
+                while (!rlit.empty() && (rlit.back() == '.' || rlit.back() == ',' || rlit.back() == ')' || rlit.back() == '`')) {
+                    rlit.pop_back();
+                }
+                if (rlit.size() < 8 || rlit.find('*') != std::string::npos) continue;
+                std::string rlit_low = to_lower_ascii(rlit);
+                if (full_file_low.find(rlit_low) != std::string::npos) continue;
+
+                // Search repository for the actual file defining this route literal
+                std::string grep_hits = run_process_capture(
+                    "git grep -inF \"" + rlit + "\" -- src/ app/ server/ web/",
+                    repo_root.string(), 4000, 2500, nullptr);
+                if (trim_ws(grep_hits).empty()) {
+                    grep_hits = run_process_capture(
+                        "git grep -inF \"" + rlit + "\"",
+                        repo_root.string(), 4000, 2500, nullptr);
+                }
+                std::istringstream gss(grep_hits);
+                std::string gline;
+                std::vector<std::string> real_defs;
+                while (std::getline(gss, gline)) {
+                    std::string gt = trim_ws(gline);
+                    if (gt.empty()) continue;
+                    std::string glow = to_lower_ascii(gt);
+                    if (glow.find("/test/") != std::string::npos || glow.rfind("test/", 0) == 0 || glow.find(".md:") != std::string::npos) continue;
+                    if (glow.rfind(to_lower_ascii(canonical_rel) + ":", 0) == 0) continue;
+                    real_defs.push_back(gt.substr(0, 140));
+                    if (real_defs.size() >= 4) break;
+                }
+                if (!real_defs.empty()) {
+                    std::ostringstream err_ss;
+                    err_ss << "[Error: Wrong file cited for route '" << rlit << "'! Primary file '" << canonical_rel
+                           << "' does NOT contain '" << rlit << "' anywhere in its source code.\n"
+                           << "Actual repository definition(s) of '" << rlit << "':\n";
+                    for (const auto& rd : real_defs) err_ss << "  " << rd << "\n";
+                    err_ss << "Read that file around the cited line and re-call record_finding(...) with the exact file and start_line..end_line!]";
+                    return err_ss.str();
+                }
+            }
+        }
+
         std::ostringstream slice_ss;
         for (int ln = start_line; ln <= capped_end; ++ln) {
             slice_ss << ln << ": " << lines[ln - 1];
@@ -2245,11 +2295,80 @@ std::string record_ruled_out_tool(const json& args, const std::string& session_i
     if (file_resolved) {
         std::string ext = to_lower_ascii(f_abs.extension().string());
         if (ext == ".java" || ext == ".kt" || ext == ".ts" || ext == ".tsx" || ext == ".js" ||
-            ext == ".py" || ext == ".go" || ext == ".cs" || ext == ".rs" || ext == ".cpp") {
+            ext == ".py" || ext == ".go" || ext == ".cs" || ext == ".rs" || ext == ".cpp" ||
+            ext == ".hpp" || ext == ".h" || ext == ".c" || ext == ".cc" || ext == ".cu") {
             std::ifstream in(f_abs, std::ios::binary);
             std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             std::string src_low = to_lower_ascii(src);
             std::string stem_low = to_lower_ascii(f_abs.stem().string());
+
+            // 1. Verify standalone cited sanitizer/limit/guard function calls `fn_name(...)` exist in file or repository
+            {
+                static const std::regex re_fn_claim(R"(\b([A-Za-z_][A-Za-z0-9_]{6,})\s*\()");
+                for (std::sregex_iterator fit(rec.reason.begin(), rec.reason.end(), re_fn_claim), fend; fit != fend; ++fit) {
+                    std::string fn = (*fit)[1].str();
+                    std::string fn_low = to_lower_ascii(fn);
+                    bool is_sec_helper_claim =
+                        fn_low.find("stbi_set_") == 0 ||
+                        fn_low.find("limit") != std::string::npos ||
+                        fn_low.find("sanitiz") != std::string::npos ||
+                        fn_low.find("validat") != std::string::npos ||
+                        fn_low.find("verif") != std::string::npos ||
+                        fn_low.find("escap") != std::string::npos ||
+                        fn_low.find("check_") == 0 ||
+                        fn_low.find("enforce_") == 0;
+                    if (is_sec_helper_claim && src_low.find(fn_low) == std::string::npos) {
+                        std::string repo_hit = run_process_capture(
+                            "git grep -inF \"" + fn + "\" -- src/ include/",
+                            repo_root.string(), 3000, 1024, nullptr);
+                        if (trim_ws(repo_hit).empty()) {
+                            return "[Error: False rule-out rejected! Claimed function '" + fn +
+                                   "(...)' does NOT exist in '" + f_rel + "' or anywhere in the repository! "
+                                   "Never invent non-existent library/guard functions — re-read '" + f_rel +
+                                   "' and verify only real symbols present on disk.]";
+                        }
+                    }
+                }
+            }
+
+            // 2. Reject false 'dead code' / 'zero callers' claims when exported entrypoints in 'f_rel' have live callers
+            {
+                std::string ro_check_low = to_lower_ascii(rec.area + " " + rec.reason);
+                bool claims_dead_code =
+                    ro_check_low.find("dead code") != std::string::npos ||
+                    ro_check_low.find("zero callers") != std::string::npos ||
+                    ro_check_low.find("0 callers") != std::string::npos ||
+                    ro_check_low.find("no callers") != std::string::npos ||
+                    ro_check_low.find("never called") != std::string::npos ||
+                    ro_check_low.find("unused file") != std::string::npos;
+                if (claims_dead_code && !stem_low.empty()) {
+                    std::vector<std::string> probe_syms;
+                    static const std::regex re_reg_fn(R"(\b(register_[A-Za-z0-9_]+|start_[A-Za-z0-9_]+|run_[A-Za-z0-9_]+)\s*\()");
+                    for (std::sregex_iterator sit(src.begin(), src.end(), re_reg_fn), send_it; sit != send_it; ++sit) {
+                        std::string sym = (*sit)[1].str();
+                        if (std::find(probe_syms.begin(), probe_syms.end(), sym) == probe_syms.end()) {
+                            probe_syms.push_back(sym);
+                        }
+                        if (probe_syms.size() >= 4) break;
+                    }
+                    probe_syms.push_back(f_abs.stem().string() + ".hpp");
+                    for (const auto& sym : probe_syms) {
+                        std::string hits = run_process_capture(
+                            "git grep -nF \"" + sym + "\" -- src/",
+                            repo_root.string(), 3500, 2000, nullptr);
+                        std::istringstream hss(hits);
+                        std::string hln;
+                        while (std::getline(hss, hln)) {
+                            std::string ht = trim_ws(hln);
+                            if (ht.empty()) continue;
+                            if (to_lower_ascii(ht).rfind(to_lower_ascii(f_rel) + ":", 0) == 0) continue;
+                            if (to_lower_ascii(ht).find(".hpp:") != std::string::npos && sym.find(".hpp") == std::string::npos) continue;
+                            return "[Error: False 'dead code' rule-out rejected! '" + f_rel + "' IS actively wired/called in production at:\n  " +
+                                   ht.substr(0, 140) + "\nInspect the live attack surface of '" + f_rel + "' and call record_finding(...) if vulnerable!]";
+                        }
+                    }
+                }
+            }
 
             static const std::unordered_set<std::string> kGenericReceivers = {
                 "exchange", "request", "response", "client", "service", "config", "configuration",
@@ -3240,13 +3359,17 @@ json deduplicate_findings_ledger(const std::string& session_id) {
                                 low_cf.find(".yml") != std::string::npos ||
                                 low_cf.find(".properties") != std::string::npos ||
                                 low_cf.find(".json") != std::string::npos);
-            bool line_overlap = (cand.git_commit_sha.empty()) && !is_cfg_file &&
-                                (cand.start_line <= m.end_line + 15 && cand.end_line >= m.start_line - 15);
             auto m_toks = word_tokens(m.title);
             size_t shared = 0;
             for (const auto& wt : cand_toks) if (m_toks.count(wt)) shared++;
             double jaccard = (cand_toks.empty() && m_toks.empty()) ? 0.0 :
                              (double)shared / (double)std::max<size_t>(1, std::min(cand_toks.size(), m_toks.size()));
+
+            bool distinct_cwe = (!trim_ws(m.cwe).empty() && !trim_ws(cand.cwe).empty() &&
+                                 to_lower_ascii(trim_ws(m.cwe)) != to_lower_ascii(trim_ws(cand.cwe)));
+            bool line_overlap = (cand.git_commit_sha.empty()) && !is_cfg_file &&
+                                (cand.start_line <= m.end_line + 15 && cand.end_line >= m.start_line - 15) &&
+                                !(distinct_cwe && jaccard < 0.30);
 
             auto is_unverified_tok_desc = [](const std::string& t) -> bool {
                 std::string l = to_lower_ascii(t);
@@ -4070,9 +4193,31 @@ json render_audit_outputs(
     if (!trim_ws(remediation_roadmap_md).empty()) {
         md << trim_ws(remediation_roadmap_md) << "\n";
     } else {
-        md << "1. **Phase 1 — Immediate Perimeter & Configuration Hardening (Zero Code Change):** Enable strict enforcement flags in deployment manifests and restrict internal cluster/admin ports via network policies.\n"
-           << "2. **Phase 2 — Core Authentication, Policy & Gateway Parity Patches:** Apply the minimal fixes above for Critical and High findings first, backed by regression unit tests.\n"
-           << "3. **Phase 3 — Repository & Packaging Hygiene:** Synchronize Helm templates with standalone configuration keys and rotate + purge any credentials exposed in Git commit history.\n";
+        bool has_helm = fs::exists(repo_root / "helm", ec) || fs::exists(repo_root / "charts", ec);
+        bool is_cpp_native = fs::exists(repo_root / "CMakeLists.txt", ec);
+        {
+            fs::path p0 = audit_dir / "pass0_recon.json";
+            if (fs::exists(p0, ec)) {
+                try {
+                    std::ifstream p0_in(p0, std::ios::binary);
+                    json pj = json::parse(p0_in);
+                    if (pj.value("cpp_native_detected", false)) is_cpp_native = true;
+                } catch (...) {}
+            }
+        }
+        if (is_cpp_native && !has_helm) {
+            md << "1. **Phase 1 — Network Binding, CORS & Host-Execution Gateways:** Default HTTP/proxy listeners to `127.0.0.1`, enforce strict same-origin + CSRF/Bearer authentication on `/api/*` and `/v1/*`, and gate all child-process spawns behind `--allow-host-exec`.\n"
+               << "2. **Phase 2 — Server-Owned Sandbox & Per-Hop Outbound SSRF Hardening:** Enforce server-side workspace path canonicalization (ignoring client-supplied sandbox flags) and validate DNS/IPs across every redirect hop in HTTP fetchers and proxies.\n"
+               << "3. **Phase 3 — Secret Redaction & Regression Verification:** Mask stored API keys on `GET /api/settings/*` endpoints, restrict local config/cookie file permissions, and lock fixes with automated C++/HTTP security regression tests.\n";
+        } else if (!has_helm) {
+            md << "1. **Phase 1 — Immediate Perimeter, Binding & Origin Hardening:** Enforce strict authentication, same-origin CORS/CSRF protections, and least-privilege network binding across all exposed endpoints.\n"
+               << "2. **Phase 2 — Core Authorization, Sandbox & Input Validation Patches:** Remediate Critical and High findings first, backed by automated security regression tests.\n"
+               << "3. **Phase 3 — Secret Management & Repository Hygiene:** Redact credentials from API responses/logs, restrict configuration file permissions, and rotate + purge any secrets exposed in Git history.\n";
+        } else {
+            md << "1. **Phase 1 — Immediate Perimeter & Configuration Hardening (Zero Code Change):** Enable strict enforcement flags in deployment manifests and restrict internal cluster/admin ports via network policies.\n"
+               << "2. **Phase 2 — Core Authentication, Policy & Gateway Parity Patches:** Apply the minimal fixes above for Critical and High findings first, backed by regression unit tests.\n"
+               << "3. **Phase 3 — Repository & Packaging Hygiene:** Synchronize Helm templates with standalone configuration keys and rotate + purge any credentials exposed in Git commit history.\n";
+        }
     }
 
     std::string final_md = md.str();
@@ -4293,20 +4438,13 @@ json render_audit_outputs(
 
 void register_audit_v2_routes(httplib::Server& svr) {
     svr.Post("/api/audit/pass0", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             std::string sid = body.value("session_id", "audit_v2");
             std::string prompt = body.value("prompt", "");
-            bool require_ext_auth = body.value("require_external_authorization", false);
-            bool ws_boundary_enforced = body.value("workspace_boundary_enforced", false);
-            std::vector<std::string> auth_paths;
-            if (body.contains("authorized_paths") && body["authorized_paths"].is_array()) {
-                for (const auto& ap : body["authorized_paths"]) {
-                    if (ap.is_string()) auth_paths.push_back(ap.get<std::string>());
-                }
-            }
-            if (require_ext_auth || ws_boundary_enforced) {
+            // Security (FINDING-002): Never trust client-supplied authorized_paths or workspace_boundary_enforced=false
+            std::vector<std::string> auth_paths = moecher::tooling::get_server_authorized_paths();
+            if (!moecher::tooling::g_unsafe_no_workspace_boundary) {
                 fs::path ws_root = fs::path(moecher::tooling::get_workspace_directory());
                 fs::path prompt_ext = extract_explicit_dir_from_prompt(prompt);
                 if (!prompt_ext.empty() && !is_dir_within_or_authorized(prompt_ext, ws_root, auth_paths)) {
@@ -4355,7 +4493,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Get(R"(/api/audit/ledger/([A-Za-z0-9_-]{1,80}))", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string sid = req.matches[1].str();
         auto findings = load_findings_ledger(sid);
         auto ruled_out = load_ruled_out_ledger(sid);
@@ -4368,7 +4505,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/dedup", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             json out = deduplicate_findings_ledger(body.value("session_id", ""));
@@ -4380,7 +4516,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/critic-context", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             json out = build_critic_context_for_finding(body.value("session_id", ""), body.value("finding_id", ""));
@@ -4392,7 +4527,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/critic-verdict", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             json out = apply_critic_verdict(body.value("session_id", ""), body.value("finding_id", ""), body.value("verdict", json::object()));
@@ -4404,7 +4538,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/poc-prepare", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             json out = prepare_poc_sandbox(body.value("session_id", ""), body.value("finding_id", ""));
@@ -4416,7 +4549,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/poc-run", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             json out = execute_poc_test_in_sandbox(
@@ -4433,7 +4565,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/poc-cleanup", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             cleanup_poc_sandbox(body.value("session_id", ""));
@@ -4444,7 +4575,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Post("/api/audit/render", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             json out = render_audit_outputs(
@@ -4459,7 +4589,6 @@ void register_audit_v2_routes(httplib::Server& svr) {
     });
 
     svr.Get(R"(/api/audit/export/([A-Za-z0-9_-]{1,80})/(md|sarif|html|pdf))", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         std::string sid = sanitize_session_id(req.matches[1].str());
         std::string fmt = req.matches[2].str();
         fs::path artifacts_dir = get_audit_session_dir(sid) / "artifacts";
@@ -4494,18 +4623,13 @@ void register_audit_v2_routes(httplib::Server& svr) {
 
     // Resolve and load a source file referenced in Chat / Agentic / Security Audit reports for the interactive Code Editor
     svr.Post("/api/workspace/open-file", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
         try {
             json body = json::parse(req.body);
             std::string raw_path = trim_ws(body.value("path", ""));
             std::string session_id = trim_ws(body.value("session_id", ""));
             std::string commit_sha = trim_ws(body.value("commit_sha", ""));
-            std::vector<std::string> auth_paths;
-            if (body.contains("authorized_paths") && body["authorized_paths"].is_array()) {
-                for (const auto& ap : body["authorized_paths"]) {
-                    if (ap.is_string()) auth_paths.push_back(ap.get<std::string>());
-                }
-            }
+            // Security (FINDING-002): Consult only server-owned authorized paths
+            std::vector<std::string> auth_paths = moecher::tooling::get_server_authorized_paths();
             if (raw_path.empty()) {
                 res.status = 400;
                 res.set_content("{\"ok\":false,\"error\":\"Empty file path\"}", "application/json");
@@ -4569,6 +4693,16 @@ void register_audit_v2_routes(httplib::Server& svr) {
                 if (!fs::exists(cand_file, aec) || !fs::is_regular_file(cand_file, aec)) return false;
                 fs::path canon = fs::canonical(cand_file, aec);
                 if (aec) return false;
+                for (const auto& comp : canon) {
+                    std::string part = to_lower_ascii(comp.string());
+                    if (part == ".env" || part.rfind(".env.", 0) == 0 || part == ".git" || part == ".ssh" ||
+                        part == ".aws" || part == ".moecher_config.json" || part == ".moecher_cookies.json" ||
+                        part == "cookie_jar.json" || part == "mcp_servers.json" || part == "server_config.json" ||
+                        part == "oauth_creds.json") {
+                        return false;
+                    }
+                }
+                if (moecher::tooling::g_unsafe_no_workspace_boundary) return true;
                 return is_dir_within_or_authorized(canon.parent_path(), ws_root, auth_paths);
             };
 

@@ -1,3 +1,87 @@
+// ── Same-Origin CSRF & Optional LAN Server Access Key Fetch Wrapper ──────────
+function getMoecherCsrfToken() {
+    const el = document.querySelector('meta[name="moecher-csrf"]');
+    return el ? (el.getAttribute('content') || '') : '';
+}
+
+function getMoecherServerApiKey() {
+    try {
+        return localStorage.getItem('moecher_server_api_key') || '';
+    } catch (e) {
+        return '';
+    }
+}
+
+let _pendingApiKeyPromptPromise = null;
+function promptForMoecherServerApiKey() {
+    if (_pendingApiKeyPromptPromise) return _pendingApiKeyPromptPromise;
+    _pendingApiKeyPromptPromise = new Promise((resolve) => {
+        setTimeout(() => {
+            const entered = window.prompt(
+                'MinnieTheMoEcher Server Access Key Required\n\n' +
+                'Enter the --api-key shown in the server console to authorize this browser:'
+            );
+            const clean = (entered || '').trim();
+            if (clean) {
+                try { localStorage.setItem('moecher_server_api_key', clean); } catch (e) {}
+            }
+            _pendingApiKeyPromptPromise = null;
+            resolve(clean);
+        }, 10);
+    });
+    return _pendingApiKeyPromptPromise;
+}
+
+if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__moecherFetchWrapped) {
+    window.__moecherFetchWrapped = true;
+    const _nativeFetch = window.fetch.bind(window);
+    window.fetch = async function(input, init) {
+        let urlStr = '';
+        if (typeof input === 'string') urlStr = input;
+        else if (input && typeof input.url === 'string') urlStr = input.url;
+
+        let isBackendReq = false;
+        if (urlStr.startsWith('/') && !urlStr.startsWith('//')) {
+            isBackendReq = true;
+        } else if (typeof window.location !== 'undefined' && window.location.origin && urlStr.startsWith(window.location.origin)) {
+            isBackendReq = true;
+        } else if (typeof getApiBase === 'function') {
+            try {
+                const base = getApiBase();
+                if (base && urlStr.startsWith(base)) isBackendReq = true;
+            } catch (e) {}
+        }
+
+        if (!isBackendReq) {
+            return _nativeFetch(input, init);
+        }
+
+        const buildInit = (overrideKey) => {
+            const nextInit = Object.assign({}, init || {});
+            const hdrs = new Headers(nextInit.headers || (input instanceof Request ? input.headers : undefined) || {});
+            const csrf = getMoecherCsrfToken();
+            if (csrf && !hdrs.has('X-Moecher-CSRF')) {
+                hdrs.set('X-Moecher-CSRF', csrf);
+            }
+            const key = overrideKey !== undefined ? overrideKey : getMoecherServerApiKey();
+            if (key && !hdrs.has('Authorization')) {
+                hdrs.set('Authorization', `Bearer ${key}`);
+            }
+            nextInit.headers = hdrs;
+            return nextInit;
+        };
+
+        let resp = await _nativeFetch(input, buildInit());
+        if (resp.status === 401 && !(input && input.body && typeof input.body.getReader === 'function')) {
+            const newKey = await promptForMoecherServerApiKey();
+            if (newKey) {
+                resp = await _nativeFetch(input, buildInit(newKey));
+            }
+        }
+        return resp;
+    };
+}
+
 const chatInput = document.getElementById('chat-input');
 const sendBtn = document.getElementById('send-btn');
 const messagesContainer = document.getElementById('messages-container');
@@ -4255,11 +4339,11 @@ function saveAgenticSettings() {
         localStorage.setItem('moecher_agentic_compact_tools', agenticSettings.compactToolOutputs);
         localStorage.setItem('moecher_agentic_omit_reasoning', agenticSettings.omitPastReasoning);
         localStorage.setItem('moecher_search_provider', agenticSettings.searchProvider || 'tavily');
-        localStorage.setItem('moecher_tavily_api_key', agenticSettings.tavilyApiKey || '');
+        localStorage.removeItem('moecher_tavily_api_key');
         localStorage.setItem('moecher_searxng_url', agenticSettings.searxngUrl || 'https://searx.be');
-        localStorage.setItem('moecher_brave_api_key', agenticSettings.braveApiKey || '');
-        localStorage.setItem('moecher_serper_api_key', agenticSettings.serperApiKey || '');
-        localStorage.setItem('moecher_google_api_key', agenticSettings.googleApiKey || '');
+        localStorage.removeItem('moecher_brave_api_key');
+        localStorage.removeItem('moecher_serper_api_key');
+        localStorage.removeItem('moecher_google_api_key');
         localStorage.setItem('moecher_google_cx', agenticSettings.googleCx || '');
         localStorage.setItem('moecher_fast_media_search', agenticSettings.fastMediaSearch !== false);
         localStorage.setItem('moecher_agentic_auth_paths', JSON.stringify(agenticSettings.authorizedPaths));
@@ -4402,6 +4486,15 @@ function saveSearchProviderSettingsUI() {
     })
     .then(r => r.json())
     .then(data => {
+        if (tavilyInput) tavilyInput.value = '';
+        if (braveInput) braveInput.value = '';
+        if (serperInput) serperInput.value = '';
+        if (googleKeyInput) googleKeyInput.value = '';
+        agenticSettings.tavilyApiKey = '';
+        agenticSettings.braveApiKey = '';
+        agenticSettings.serperApiKey = '';
+        agenticSettings.googleApiKey = '';
+        fetchSearchProviderSettings();
         updateSearchProviderStatusBadge(data.configured);
         if (saveMsg) {
             saveMsg.style.display = 'inline';
@@ -4490,8 +4583,14 @@ function fetchSearchProviderSettings() {
                 const select = document.getElementById('search-provider-select');
                 if (select && data.search_provider) select.value = data.search_provider;
 
+                const applyMaskedPlaceholder = (el, isSet, masked, fallback) => {
+                    if (!el) return;
+                    if (!el.value) {
+                        el.placeholder = isSet ? `Saved (${masked || '••••••••'}) — paste new key to replace` : fallback;
+                    }
+                };
                 const tavilyInput = document.getElementById('tavily-api-key-input');
-                if (tavilyInput && agenticSettings.tavilyApiKey) tavilyInput.value = agenticSettings.tavilyApiKey;
+                applyMaskedPlaceholder(tavilyInput, !!data.tavily_api_key_set, data.tavily_api_key_masked, 'tvly-... (paste Tavily API key)');
 
                 const searxngInput = document.getElementById('searxng-url-input');
                 if (searxngInput && (data.searxng_url || agenticSettings.searxngUrl)) {
@@ -4499,13 +4598,13 @@ function fetchSearchProviderSettings() {
                 }
 
                 const braveInput = document.getElementById('brave-api-key-input');
-                if (braveInput && agenticSettings.braveApiKey) braveInput.value = agenticSettings.braveApiKey;
+                applyMaskedPlaceholder(braveInput, !!data.brave_api_key_set, data.brave_api_key_masked, 'BSA... (paste Brave Search API key)');
 
                 const serperInput = document.getElementById('serper-api-key-input');
-                if (serperInput && agenticSettings.serperApiKey) serperInput.value = agenticSettings.serperApiKey;
+                applyMaskedPlaceholder(serperInput, !!data.serper_api_key_set, data.serper_api_key_masked, 'Paste Serper.dev API key');
 
                 const googleKeyInput = document.getElementById('google-api-key-input');
-                if (googleKeyInput && agenticSettings.googleApiKey) googleKeyInput.value = agenticSettings.googleApiKey;
+                applyMaskedPlaceholder(googleKeyInput, !!data.google_search_api_key_set, data.google_search_api_key_masked, 'AIza... (paste Google API key)');
 
                 const googleCxInput = document.getElementById('google-cx-input');
                 if (googleCxInput && (data.google_search_cx || agenticSettings.googleCx)) {
@@ -4870,23 +4969,71 @@ function renderAuthorizedPathsTags() {
     container.innerHTML = html;
 }
 
-function addAuthorizedPath() {
+async function syncAuthorizedPathsFromServer() {
+    try {
+        const res = await fetch(`${getApiBase()}/api/workspace/authorize`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && Array.isArray(data.authorized_paths)) {
+            agenticSettings.authorizedPaths = data.authorized_paths;
+            saveAgenticSettings();
+            renderAuthorizedPathsTags();
+        }
+    } catch (e) {}
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+    setTimeout(() => { syncAuthorizedPathsFromServer(); }, 150);
+});
+
+async function addAuthorizedPath() {
     const input = document.getElementById('agentic-new-path-input');
     if (!input) return;
     const path = input.value.trim();
     if (!path) return;
 
-    if (!agenticSettings.authorizedPaths.includes(path)) {
-        agenticSettings.authorizedPaths.push(path);
+    try {
+        const res = await fetch(`${getApiBase()}/api/workspace/authorize`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path, persist: true })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            alert(data.error || 'Failed to authorize external path on server.');
+            return;
+        }
+        if (Array.isArray(data.authorized_paths)) {
+            agenticSettings.authorizedPaths = data.authorized_paths;
+        } else if (!agenticSettings.authorizedPaths.includes(data.authorized_path || path)) {
+            agenticSettings.authorizedPaths.push(data.authorized_path || path);
+        }
         saveAgenticSettings();
         renderAuthorizedPathsTags();
+        input.value = '';
+    } catch (e) {
+        console.warn('Failed to authorize path on server:', e);
     }
-    input.value = '';
 }
 
-function removeAuthorizedPath(idx) {
+async function removeAuthorizedPath(idx) {
     if (idx >= 0 && idx < agenticSettings.authorizedPaths.length) {
-        agenticSettings.authorizedPaths.splice(idx, 1);
+        const removedPath = agenticSettings.authorizedPaths[idx];
+        try {
+            const res = await fetch(`${getApiBase()}/api/workspace/authorize`, {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: removedPath })
+            });
+            const data = await res.json();
+            if (res.ok && Array.isArray(data.authorized_paths)) {
+                agenticSettings.authorizedPaths = data.authorized_paths;
+            } else {
+                agenticSettings.authorizedPaths.splice(idx, 1);
+            }
+        } catch (e) {
+            agenticSettings.authorizedPaths.splice(idx, 1);
+        }
         saveAgenticSettings();
         renderAuthorizedPathsTags();
     }
@@ -5217,20 +5364,39 @@ function showAuthPrompt(tool, path, id, originalPrompt = null) {
     if (modal) modal.style.display = 'flex';
 }
 
-function resolveAuthPrompt(allow, always = false) {
+async function resolveAuthPrompt(allow, always = false) {
     const modal = document.getElementById('agentic-auth-modal');
     if (modal) modal.style.display = 'none';
 
     if (!currentPendingAuth) return;
-    const { tool, path, originalPrompt } = currentPendingAuth;
+    const pending = currentPendingAuth;
+    currentPendingAuth = null;
+    const { tool, path, originalPrompt } = pending;
 
     if (allow) {
-        if (!agenticSettings.authorizedPaths.includes(path)) {
-            agenticSettings.authorizedPaths.push(path);
+        try {
+            const res = await fetch(`${getApiBase()}/api/workspace/authorize`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path, persist: !!always })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                alert(data.error || `Server rejected authorization for "${path}".`);
+                return;
+            }
+            if (Array.isArray(data.authorized_paths)) {
+                agenticSettings.authorizedPaths = data.authorized_paths;
+            } else if (!agenticSettings.authorizedPaths.includes(data.authorized_path || path)) {
+                agenticSettings.authorizedPaths.push(data.authorized_path || path);
+            }
             if (always) {
                 saveAgenticSettings();
             }
             renderAuthorizedPathsTags();
+        } catch (e) {
+            console.warn('Server path authorization request failed:', e);
+            return;
         }
         if (chatInput && !isGenerating) {
             chatInput.value = (tool === 'security_audit' && originalPrompt)
@@ -5244,7 +5410,6 @@ function resolveAuthPrompt(allow, always = false) {
             sendMessage();
         }
     }
-    currentPendingAuth = null;
 }
 
 // CAPTCHA / Network Verification Modal Prompt & Proxy Assistant
@@ -5505,6 +5670,7 @@ function buildOptimizedMessagesPayload() {
                s.startsWith('[Mandatory Pre-Report Verification') ||
                s.startsWith('[Context Window Limit Reached') ||
                s.startsWith('[Audit Continuation') ||
+               s.startsWith('[System Tool Reminder') ||
                s.startsWith('Please provide the answer directly') ||
                s.startsWith('Please provide the complete answer');
     };
@@ -5558,6 +5724,36 @@ function buildOptimizedMessagesPayload() {
         n === 'avatar_expression' || n === 'express_emotion' || n === 'minnie_emotion'
     );
     const preservedMinnieToolCallIds = new Set();
+    const preservedRecentExampleToolCallIds = new Set();
+
+    // Locate the MOST RECENT completed prior-turn substantive tool_call message so at least 1 real
+    // <tool_call> -> <tool_response> structural example stays alive in context across long chats!
+    let latestPriorToolExampleIdx = -1;
+    if (lastUserIdx > 0 && Array.isArray(activeTools) && activeTools.length > 0) {
+        for (let i = lastUserIdx - 1; i >= 0; i--) {
+            const m = historySlice[i];
+            if (m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && hasCompletedSynthesisAfter[i]) {
+                const allowedSubstantive = m.tool_calls.filter(tc => {
+                    const fn = (tc && tc.function && tc.function.name) ? tc.function.name : (tc && tc.name ? tc.name : '');
+                    return fn && !isMinnieToolName(fn) && (activeTools.includes(fn) || fn.startsWith('mcp__') || fn.startsWith('tinobruno-'));
+                });
+                if (allowedSubstantive.length > 0) {
+                    latestPriorToolExampleIdx = i;
+                    for (const tc of m.tool_calls) {
+                        if (tc && tc.id) preservedRecentExampleToolCallIds.add(tc.id);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    const isUnfulfilledPriorActionStub = (rawTxt) => {
+        if (typeof rawTxt !== 'string') return false;
+        const stripped = rawTxt.replace(/\[\[minnie:[a-z_]+\]\]/gi, '').trim();
+        if (!stripped || stripped.length > 360 || stripped.includes('```') || /^\s*[-*]\s+/m.test(stripped)) return false;
+        return /(?:let\s+me\s+|let['’]?s\s+fix\s+that[\s\S]{0,60}?(?:going\s+to\s+|open\b|check\b)\s*|i['’]?ll\s+(?:go\s+ahead\s+and\s+)?|i\s+will\s+(?:go\s+ahead\s+and\s+)?|i\s+am\s+(?:actually\s+)?going\s+to\s+|going\s+to\s+)(?:actually\s+)?(?:go\s+)?(?:take\s+a\s+(?:quick\s+)?(?:look|peek)|check(?:\s+out)?|open|look\s+(?:at|into|up)|inspect|fetch|search)\b/i.test(stripped);
+    };
 
     let pendingPriorToolSummary = [];
     const flushPriorToolSummary = () => {
@@ -5660,8 +5856,11 @@ function buildOptimizedMessagesPayload() {
         const isCurrentActiveTurn = (lastUserIdx !== -1) ? (idx >= lastUserIdx) : (idx === historySlice.length - 1);
 
         // Condense completed prior-turn intermediate tool loops into a compact path/command manifest
-        // so follow-up turns retain 100% awareness of workspace repo folders and file paths without blowing the 8K context budget!
-        if (agenticSettings.compactToolOutputs !== false && !isCurrentActiveTurn && hasCompletedSynthesisAfter[idx]) {
+        // while keeping the MOST RECENT prior tool_call + compact tool response intact as a live syntax example!
+        const isPreservedRecentToolTurn = (idx === latestPriorToolExampleIdx) ||
+            ((msg.role === 'tool' || msg.role === 'function') && msg.tool_call_id && preservedRecentExampleToolCallIds.has(msg.tool_call_id));
+
+        if (agenticSettings.compactToolOutputs !== false && !isCurrentActiveTurn && hasCompletedSynthesisAfter[idx] && !isPreservedRecentToolTurn) {
             if (msg.role === 'assistant' && msg.tool_calls && Array.isArray(msg.tool_calls) && (!msg.content || msg.content.trim().length < 200)) {
                 const nonMinnieCalls = msg.tool_calls.filter(tc => {
                     const fn = (tc && tc.function && tc.function.name) ? tc.function.name : (tc && tc.name ? tc.name : '');
@@ -5713,6 +5912,9 @@ function buildOptimizedMessagesPayload() {
         flushPriorToolSummary();
 
         let safeContent = msg.content || '';
+        if (isPreservedRecentToolTurn && (msg.role === 'tool' || msg.role === 'function') && typeof safeContent === 'string' && safeContent.length > 440) {
+            safeContent = safeContent.slice(0, 420) + '\n...[earlier tool output truncated]';
+        }
         if (msg.role === 'assistant' && (!msg.tool_calls || msg.tool_calls.length === 0)) {
             if (typeof safeContent === 'string' && !safeContent.trim()) {
                 // Drop stale 0-token assistant turns so they never break alternating chat history
@@ -5723,6 +5925,13 @@ function buildOptimizedMessagesPayload() {
                  /^\s*\[Earlier\s+inspected\s+files\/commands\s+in\s+this\s+session:/i.test(safeContent))) {
                 continue;
             }
+            // Drop stale prior-turn unfulfilled action promises ("Let me check your repo!") so they never few-shot poison later turns!
+            if (!isCurrentActiveTurn && Array.isArray(activeTools) && activeTools.length > 0 && isUnfulfilledPriorActionStub(safeContent)) {
+                continue;
+            }
+        }
+        if (!isCurrentActiveTurn && isSyntheticHelperUserMsg(msg)) {
+            continue;
         }
 
         const cleanedMsg = {
@@ -5755,6 +5964,14 @@ function buildOptimizedMessagesPayload() {
             cleanedMsg.reasoning_note = msg.reasoning_note;
         }
 
+        if (cleanedMsg.role === 'user' && messagesToSend.length > 0 &&
+            messagesToSend[messagesToSend.length - 1].role === 'user' &&
+            typeof messagesToSend[messagesToSend.length - 1].content === 'string' &&
+            typeof cleanedMsg.content === 'string' &&
+            !messagesToSend[messagesToSend.length - 1].content.startsWith('[Workspace & Tool Activity')) {
+            messagesToSend[messagesToSend.length - 1].content += '\n\n' + cleanedMsg.content;
+            continue;
+        }
         messagesToSend.push(cleanedMsg);
     }
     flushPriorToolSummary();
@@ -8184,6 +8401,7 @@ async function sendMessage(options = {}) {
         } else {
 
         let turnFallbackMinnieExpr = null;
+        let unfulfilledToolPromiseRetried = false;
         const maxAuditVerifyRetries = isSecurityAuditTurn ? 2 : 0;
         for (let auditVerifyAttempt = 0; auditVerifyAttempt <= maxAuditVerifyRetries; auditVerifyAttempt++) {
 
@@ -9171,6 +9389,72 @@ async function sendMessage(options = {}) {
                     procBadge.innerHTML = `
                         <span class="thinking-spinner">progress_activity</span>
                         <span class="tool-action-label">Continuing codebase security audit (${distinctSourceFilesRead.size} source files inspected)...</span>
+                        <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                    `;
+                    messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                    continue;
+                }
+            }
+
+            // Universal Round-1 Unfulfilled Tool-Action Promise Gate (Chat & Agentic modes, Thinking ON or OFF):
+            // If the model announces "Let me check your repo!" / "I'll take a look right now!" with 0 <tool_call> tags,
+            // intercept before saving to chatHistory and immediately trigger the actual <tool_call>!
+            if (allowClientToolExecThisRound && validToolCalls.length === 0 && turnToolCallsCount === 0 &&
+                !unfulfilledToolPromiseRetried && round < maxRounds) {
+                const strippedPromise = stripToolCallsFromText(roundContent).replace(/\[\[minnie:[a-z_]+\]\]/gi, '').trim();
+                const promisesToolAction =
+                    strippedPromise.length > 0 && strippedPromise.length < 380 &&
+                    !strippedPromise.includes('```') &&
+                    !/^\s*[-*]\s+/m.test(strippedPromise) &&
+                    /(?:let\s+me\s+|let['’]?s\s+fix\s+that[\s\S]{0,60}?(?:going\s+to\s+|open\b|check\b)\s*|i['’]?ll\s+(?:go\s+ahead\s+and\s+)?|i\s+will\s+(?:go\s+ahead\s+and\s+)?|i\s+am\s+(?:actually\s+)?going\s+to\s+|going\s+to\s+|allow\s+me\s+to\s+)(?:actually\s+)?(?:go\s+)?(?:take\s+a\s+(?:quick\s+)?(?:look|peek)|check(?:\s+out)?|open|fetch|search|look\s+(?:at|into|up)|inspect|read|examine)\b/i.test(strippedPromise);
+
+                if (promisesToolAction) {
+                    unfulfilledToolPromiseRetried = true;
+                    // Find any explicit http(s) URL in current prompt or recent user messages to anchor fetch_url
+                    let recentUrlHint = '';
+                    const urlRx = /https?:\/\/[^\s<>"')`]+/i;
+                    const curUrlMatch = String(text || '').match(urlRx);
+                    if (curUrlMatch) {
+                        recentUrlHint = curUrlMatch[0].replace(/[.,;!?]+$/, '');
+                    } else {
+                        for (let hi = chatHistory.length - 1; hi >= Math.max(0, chatHistory.length - 12); hi--) {
+                            if (chatHistory[hi] && chatHistory[hi].role === 'user' && typeof chatHistory[hi].content === 'string') {
+                                const hm = chatHistory[hi].content.match(urlRx);
+                                if (hm) {
+                                    recentUrlHint = hm[0].replace(/[.,;!?]+$/, '');
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    console.log('[Unfulfilled Tool-Promise Gate] Model promised tool action without emitting <tool_call>; forcing immediate tool invocation...', { recentUrlHint });
+                    if (currentRoundCard) currentRoundCard.card.remove();
+                    totalDisplayStep = Math.max(0, totalDisplayStep - 1);
+                    mainContent.innerHTML = '';
+
+                    chatHistory.push({
+                        role: 'assistant',
+                        content: roundContent,
+                        reasoning_content: roundReasoning || undefined
+                    });
+                    const toolHint = recentUrlHint
+                        ? `invoke \`fetch_url\` on \`${recentUrlHint}\` right now using a \`<tool_call>\` XML block`
+                        : `emit the actual \`<tool_call>\` XML block (\`fetch_url\`, \`web_search\`, or \`read_file\`) right now`;
+                    chatHistory.push({
+                        role: 'user',
+                        content: `[System Tool Reminder: You just replied "${strippedPromise.slice(0, 120)}" without emitting any <tool_call> tag! Do NOT reply with another promise — ${toolHint}: <tool_call>{"name": "${recentUrlHint ? 'fetch_url' : 'web_search'}", "arguments": ${recentUrlHint ? JSON.stringify({ url: recentUrlHint }) : '{"query": "..."}'}} </tool_call>]`
+                    });
+
+                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                    if (!procBadge) {
+                        procBadge = document.createElement('div');
+                        procBadge.className = 'tool-activity-block active tool-processing-badge';
+                        procBadge.id = 'tool-proc-indicator';
+                        mainContent.appendChild(procBadge);
+                    }
+                    procBadge.innerHTML = `
+                        <span class="thinking-spinner">progress_activity</span>
+                        <span class="tool-action-label">Fetching &amp; inspecting requested resource...</span>
                         <div class="elaboration-dots"><span></span><span></span><span></span></div>
                     `;
                     messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });

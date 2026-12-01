@@ -36,11 +36,28 @@ void register_web_routes(httplib::Server& svr) {
         res.set_header("Expires", "0");
     };
 
-    svr.Get("/", [&serve_asset](const httplib::Request&, httplib::Response& res) {
+    auto inject_csrf_meta = [](std::string html) -> std::string {
+        const std::string meta_tag = "<meta name=\"moecher-csrf\" content=\"" + moecher::tooling::get_or_init_csrf_token() + "\">";
+        std::string lower = html;
+        for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+        size_t head_pos = lower.find("<head");
+        if (head_pos != std::string::npos) {
+            size_t close_pos = html.find('>', head_pos);
+            if (close_pos != std::string::npos) {
+                html.insert(close_pos + 1, "\n    " + meta_tag);
+                return html;
+            }
+        }
+        return meta_tag + "\n" + html;
+    };
+
+    svr.Get("/", [&serve_asset, &inject_csrf_meta](const httplib::Request&, httplib::Response& res) {
         serve_asset("web/index.html", moecher::embedded_web::INDEX_HTML(), "text/html; charset=utf-8", res);
+        res.body = inject_csrf_meta(std::move(res.body));
     });
-    svr.Get("/index.html", [&serve_asset](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/index.html", [&serve_asset, &inject_csrf_meta](const httplib::Request&, httplib::Response& res) {
         serve_asset("web/index.html", moecher::embedded_web::INDEX_HTML(), "text/html; charset=utf-8", res);
+        res.body = inject_csrf_meta(std::move(res.body));
     });
     svr.Get("/style.css", [&serve_asset](const httplib::Request&, httplib::Response& res) {
         serve_asset("web/style.css", moecher::embedded_web::STYLE_CSS(), "text/css; charset=utf-8", res);
@@ -66,11 +83,6 @@ void register_web_routes(httplib::Server& svr) {
         }
         if (target_url.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
-            res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE, PATCH, HEAD");
-            res.set_header("Access-Control-Allow-Headers", "*");
-            res.set_header("Access-Control-Expose-Headers", "*");
-            res.set_header("Access-Control-Allow-Credentials", "true");
             res.set_content("{\"error\":\"Missing ?url= parameter\"}", "application/json");
             return;
         }
@@ -79,7 +91,18 @@ void register_web_routes(httplib::Server& svr) {
         if (target_url.rfind("//", 0) == 0) {
             target_url = "https:" + target_url;
         } else if (target_url.rfind("http://", 0) != 0 && target_url.rfind("https://", 0) != 0) {
-            target_url = "https://" + target_url;
+            size_t scheme_sep = target_url.find("://");
+            if (scheme_sep == std::string::npos) {
+                target_url = "https://" + target_url;
+            }
+        }
+
+        std::string ssrf_err;
+        if (!moecher::tooling::validate_outbound_url_not_private(target_url, &ssrf_err)) {
+            res.status = 403;
+            json err = {{"error", ssrf_err}};
+            res.set_content(err.dump(), "application/json");
+            return;
         }
 
         // Capture incoming client headers & cookies to update browser impersonation context
@@ -353,13 +376,9 @@ void register_web_routes(httplib::Server& svr) {
             }
         }
 
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE, PATCH, HEAD");
-        res.set_header("Access-Control-Allow-Headers", "*");
-        res.set_header("Access-Control-Expose-Headers", "*");
-        res.set_header("Access-Control-Allow-Credentials", "true");
-        res.set_header("X-Frame-Options", "ALLOWALL");
-        res.set_header("Content-Security-Policy", "frame-ancestors *;");
+        // Isolate proxied third-party content inside an opaque-origin CSP sandbox so it can never touch same-origin tokens/storage
+        res.set_header("X-Frame-Options", "SAMEORIGIN");
+        res.set_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups; frame-ancestors 'self';");
 
         res.set_content(html, ct);
     };
@@ -367,11 +386,6 @@ void register_web_routes(httplib::Server& svr) {
     svr.Get("/api/proxy", handle_proxy_request);
     svr.Post("/api/proxy", handle_proxy_request);
     svr.Options("/api/proxy", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE, PATCH, HEAD");
-        res.set_header("Access-Control-Allow-Headers", "*");
-        res.set_header("Access-Control-Expose-Headers", "*");
-        res.set_header("Access-Control-Allow-Credentials", "true");
         res.status = 204;
     });
 
@@ -416,11 +430,6 @@ void register_web_routes(httplib::Server& svr) {
         std::string full_target = upstream_host + req.path + query_str;
         std::string proxied_url = "/api/proxy?url=" + moecher::tooling::url_encode(full_target);
 
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE, PATCH, HEAD");
-        res.set_header("Access-Control-Allow-Headers", "*");
-        res.set_header("Access-Control-Expose-Headers", "*");
-        res.set_header("Access-Control-Allow-Credentials", "true");
         res.set_header("Location", proxied_url);
         res.status = 302;
     };
