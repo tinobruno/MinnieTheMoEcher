@@ -155,12 +155,8 @@ static __device__ __forceinline__ int __dp4a(int srcA, int srcB, int c) {
 
 static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
     unsigned int x = a ^ b;
-    unsigned int r = 0;
-    if (x & 0x000000ffu) r |= 0x000000ffu;
-    if (x & 0x0000ff00u) r |= 0x0000ff00u;
-    if (x & 0x00ff0000u) r |= 0x00ff0000u;
-    if (x & 0xff000000u) r |= 0xff000000u;
-    return r;
+    unsigned int m = (((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x) & 0x80808080u;
+    return (m >> 7) * 0xffu;
 }
 static __device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) { return ~__vcmpne4(a, b); }
 static __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) {
@@ -316,13 +312,8 @@ static __device__ __forceinline__ int __popcll(unsigned long long x) { return __
 static __device__ __forceinline__ int __clz(int x) { return x ? __builtin_clz((unsigned int)x) : 32; }
 static __device__ __forceinline__ unsigned int __brev(unsigned int x) { return __builtin_bitreverse32(x); }
 static __device__ __forceinline__ unsigned int __byte_perm(unsigned int x, unsigned int y, unsigned int s) {
-    unsigned long long xy = ((unsigned long long)y << 32) | x;
-    unsigned int r = 0;
-    r |= ((unsigned int)((xy >> (((s >> 0) & 7) * 8)) & 0xff)) << 0;
-    r |= ((unsigned int)((xy >> (((s >> 4) & 7) * 8)) & 0xff)) << 8;
-    r |= ((unsigned int)((xy >> (((s >> 8) & 7) * 8)) & 0xff)) << 16;
-    r |= ((unsigned int)((xy >> (((s >> 12) & 7) * 8)) & 0xff)) << 24;
-    return r;
+    unsigned int amd_s = ((s & 0x7000u) << 12) | ((s & 0x0700u) << 8) | ((s & 0x0070u) << 4) | (s & 0x0007u);
+    return __builtin_amdgcn_perm(y, x, amd_s);
 }
 
 static __device__ __forceinline__ int __moecher_lane_id() {
@@ -356,9 +347,9 @@ static __device__ __forceinline__ T __shfl_down_sync(unsigned int, T var, int de
 template <typename T>
 static __device__ __forceinline__ T __shfl_xor_sync(unsigned int, T var, int laneMask, int width = 32) {
     (void)width;
-    int wl = __moecher_lane_id();
-    int src = wl ^ laneMask;
     if constexpr (sizeof(T) == 8) {
+        int wl = __moecher_lane_id();
+        int src = wl ^ laneMask;
         uint64_t u = __builtin_bit_cast(uint64_t, var);
         uint32_t lo = __builtin_amdgcn_ds_bpermute(src << 2, (int)(u & 0xffffffffu));
         uint32_t hi = __builtin_amdgcn_ds_bpermute(src << 2, (int)(u >> 32));
@@ -367,7 +358,15 @@ static __device__ __forceinline__ T __shfl_xor_sync(unsigned int, T var, int lan
     } else {
         int v = 0;
         __builtin_memcpy(&v, &var, sizeof(T));
-        int r = __builtin_amdgcn_ds_bpermute(src << 2, v);
+        int r;
+        if (__builtin_constant_p(laneMask) && laneMask == 1) {
+            r = __builtin_amdgcn_mov_dpp(v, 0xB1, 0xf, 0xf, true);
+        } else if (__builtin_constant_p(laneMask) && laneMask == 2) {
+            r = __builtin_amdgcn_mov_dpp(v, 0x4E, 0xf, 0xf, true);
+        } else {
+            int wl = __moecher_lane_id();
+            r = __builtin_amdgcn_ds_bpermute((wl ^ laneMask) << 2, v);
+        }
         T out;
         __builtin_memcpy(&out, &r, sizeof(T));
         return out;

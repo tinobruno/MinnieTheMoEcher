@@ -115,7 +115,8 @@ void qwen4_gr_read_cuda(
     void* x_q8_1_out = nullptr,
     const float* prev_sub_out = nullptr,
     bool pre_normed = false,
-    void* x_q8_1_peer_out = nullptr);
+    void* x_q8_1_peer_out = nullptr,
+    bool hc_is_q8_0 = false);
 
 // 4-stream Gated Residual Write:
 //   normed = rms_norm_per_stream(R, norm_w, eps)
@@ -219,7 +220,9 @@ void qwen4_qsa_decode_cuda(
     int32_t* d_sel_indices,
     void* q8_scratch,
     float eps,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0,
+    const int32_t* d_pos_ptr = nullptr,
+    int graph_bucket_max_n_kv = 0);
 
 // MoE Top-10 of 256 Router (+ optional fused Shared Expert sigmoid gate at scratch_logits[256]):
 //   Computes 256 BF16 router logits, full-256 softmax, selects top-10, and renormalizes with 2^-14 floor.
@@ -278,7 +281,10 @@ void qwen4_moe_decode_shexp_and_l1_cuda(
     const int32_t* d_top_idx,
     float* d_down_11,
     void* q8_scratch_11,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0,
+    const uint8_t* const* d_decode_exp_table = nullptr,
+    uint8_t* d_miss_stage_vram = nullptr,
+    size_t miss_stage_stride = 0);
 
 // Execute only the `n_gpu_misses` missed routed experts (writing their down outputs into d_down_11[d_miss_ptrs->slot[gm] * 2560]):
 void qwen4_moe_decode_misses_cuda(
@@ -399,7 +405,9 @@ void qwen4_ple_forward_batchM_cuda(
     float* scratch,
     void* q8_scratch,
     float eps,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0,
+    float* d_ckpt_ple_conv = nullptr,
+    float* d_save_ple_normd = nullptr);
 
 void qwen4_gr_read_batchM_cuda(
     float* R,
@@ -413,7 +421,8 @@ void qwen4_gr_read_batchM_cuda(
     cudaStream_t stream = 0,
     const uint16_t* inject_bf16 = nullptr,
     void* x_q8_1_out = nullptr,
-    const float* prev_sub_out = nullptr);
+    const float* prev_sub_out = nullptr,
+    bool hc_is_q8_0 = false);
 
 void qwen4_gr_write_batchM_cuda(
     float* R,
@@ -440,7 +449,13 @@ void qwen4_gdn_prefill_batchM_cuda(
     float* scratch,
     void* q8_scratch,
     float eps,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0,
+    float* d_ckpt_conv = nullptr,
+    float* d_save_qkv_raw = nullptr,
+    float* d_ckpt_ssm = nullptr,
+    float* d_save_qkv_conv = nullptr,
+    float* d_save_gate = nullptr,
+    float* d_save_beta = nullptr);
 
 void qwen4_qsa_prefill_batchM_cuda(
     const float* x_f32,
@@ -468,7 +483,9 @@ void qwen4_qsa_prefill_batchM_cuda(
     int32_t* d_sel_indices,
     void* q8_scratch,
     float eps,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0,
+    float* d_ckpt_idx_tail = nullptr,
+    float* d_save_idx_raw = nullptr);
 
 void qwen4_router_top10_batchM_cuda(
     const uint16_t* gate_inp_bf16,
@@ -479,7 +496,9 @@ void qwen4_router_top10_batchM_cuda(
     float* d_top_w,
     cudaStream_t stream = 0,
     int32_t* d_host_top_idx = nullptr,
-    float* d_host_top_w = nullptr);
+    float* d_host_top_w = nullptr,
+    const void* d_x_q8_1 = nullptr,
+    void* d_host_x_q8_1 = nullptr);
 
 void qwen4_shared_expert_batchM_cuda(
     const float* x_f32,
@@ -523,7 +542,10 @@ void qwen4_routed_experts_l1_hits_batchM_cuda(
     cudaStream_t stream = 0,
     const uint8_t* const* d_decode_exp_table = nullptr,
     int exact_tasks = -1,
-    int phase = 0);
+    int phase = 0,
+    uint8_t* d_stage_pool = nullptr,
+    size_t stage_stride_bytes = 0,
+    size_t expert_blob_bytes = 0);
 
 // Executes a host-prepared array of Qwen4MoETileTask (using either base_w + task.exp_id or d_gate/up/down_ptrs[task.exp_id])
 void qwen4_routed_experts_tasks_cuda(
@@ -551,6 +573,137 @@ void qwen4_argmax_f32_cuda(
     int32_t* d_out_idx,
     cudaStream_t stream = 0,
     int idx_offset = 0);
+
+// ============================================================================
+// Speculative Verification, Sub-ms Recurrent Rollback, & DFlash2 Block Drafter
+// ============================================================================
+
+constexpr int QWEN4_SPEC_MAX_M       = 8;
+constexpr int QWEN4_DFLASH2_LAYERS   = 5;
+constexpr int QWEN4_DFLASH2_BLOCK    = 8;
+constexpr int QWEN4_DFLASH2_GAMMA    = 7;
+constexpr int QWEN4_DFLASH2_TOPK     = 16;
+constexpr int QWEN4_DFLASH2_RANK     = 256;
+constexpr int QWEN4_DFLASH2_KV_RING  = 4096; // Power-of-2 ring >= 2048 sliding window + 8 block
+
+struct Qwen4DFlash2LayerDevice {
+    const void*     d_qkv_proj       = nullptr; // Q4_0 [6144, 2560] (contiguous q_proj[4096] + k_proj[1024] + v_proj[1024])
+    const void*     d_k_proj         = nullptr; // Q4_0 [1024, 2560]
+    const void*     d_v_proj         = nullptr; // Q4_0 [1024, 2560]
+    const void*     d_o_proj         = nullptr; // Q4_0 [2560, 4096]
+    const void*     d_gate_up_proj   = nullptr; // Q4_0 [15360, 2560] (contiguous gate_proj[7680] + up_proj[7680])
+    const void*     d_down_proj      = nullptr; // Q4_0 [2560, 7680]
+    const void*     d_attn_conv_proj = nullptr; // Q4_0 [640, 2560]
+    const void*     d_mlp_conv_proj  = nullptr; // Q4_0 [640, 2560]
+    const float*    d_input_ln       = nullptr; // F32 [2560]
+    const float*    d_post_attn_ln   = nullptr; // F32 [2560]
+    const float*    d_q_norm         = nullptr; // F32 [128]
+    const float*    d_k_norm         = nullptr; // F32 [128]
+    const float*    d_attn_conv_base = nullptr; // F32 [4, 2560]
+    const float*    d_mlp_conv_base  = nullptr; // F32 [4, 2560]
+    uint16_t*       d_k_cache        = nullptr; // BF16 [QWEN4_DFLASH2_KV_RING, 1024]
+    uint16_t*       d_v_cache        = nullptr; // BF16 [QWEN4_DFLASH2_KV_RING, 1024]
+};
+
+// Capture 4-stream mean of completed layer output d_R[M, 4, 2560] into BF16 d_tap_dst[M, 5, 2560] at tap_slot in 0..4
+void qwen4_capture_dflash_tap_cuda(
+    const float* d_R,
+    uint16_t* d_tap_dst,
+    int M,
+    int tap_slot,
+    cudaStream_t stream = 0);
+
+// Roll back Layer-1 PLE, all 36 GDN conv+SSM states, and all 12 QSA idx_tail states to exact step commit_len (1 <= commit_len < M <= 8)
+void qwen4_rollback_spec_state_cuda(
+    bool has_ple,
+    float* d_ple_conv_state,
+    const float* d_ckpt_ple_conv,
+    const float* d_save_ple_normd,
+    float* const* d_gdn_conv_ptrs,
+    const float* d_ckpt_gdn_conv_all,
+    const float* d_save_gdn_qkv_raw_all,
+    float* const* d_gdn_ssm_ptrs,
+    const float* d_ckpt_gdn_ssm_all,
+    const float* d_save_gdn_qkv_conv_all,
+    const float* d_save_gdn_gate_all,
+    const float* d_save_gdn_beta_all,
+    float* const* d_qsa_tail_ptrs,
+    const float* d_ckpt_qsa_tail_all,
+    const float* d_save_qsa_idx_raw_all,
+    int pos_start,
+    int commit_len,
+    cudaStream_t stream = 0);
+
+// Batched exact top-64 logits + token IDs (+ exact full-vocab max & sum_exp when inv_temp > 0) for M <= 8 verify rows
+// d_scratch_tmp must hold at least M * 64 * 64 * 2 floats (~256 KB for M=8)
+void qwen4_spec_topk64_lse_batchM_cuda(
+    const float* d_logits_batch,
+    int vocab_size,
+    int M,
+    int mask_id0,
+    int mask_id1,
+    int mask_id2,
+    int mask_id3,
+    float* d_scratch_tmp,
+    float* d_out_vals,
+    int32_t* d_out_ids,
+    float* d_out_max,
+    float* d_out_sum_exp,
+    float inv_temp,
+    cudaStream_t stream = 0);
+
+// Materialize N_toks target tap features [N_toks, 12800] BF16 into all 5 DFlash2 draft KV cache layers
+void qwen4_dflash2_append_kv_cuda(
+    const uint16_t* d_taps,
+    int pos_start,
+    int N_toks,
+    const void* d_fc_w,
+    const float* d_hidden_norm_w,
+    const Qwen4DFlash2LayerDevice* h_layers,
+    float* d_work_f32,
+    void* d_work_q8,
+    float eps,
+    cudaStream_t stream = 0);
+
+// Vectorized in-place addition of mapped pinned CPU MoE output [n_floats] into d_dst [n_floats]
+void qwen4_add_mapped_batchM_cuda(
+    float* d_dst,
+    const float* d_src_mapped,
+    int n_floats,
+    cudaStream_t stream = 0);
+
+// Propose up to 7 draft tokens in parallel using the 5-layer DFlash2 block-diffusion model + CandidateSelector
+void qwen4_dflash2_propose_block_cuda(
+    int32_t embd_type,
+    const void* d_anchor_embd_row,
+    const void* d_mask_embd_row,
+    int anchor_token_id,
+    int pos_start,
+    const Qwen4DFlash2LayerDevice* h_layers,
+    const float* d_final_norm_w,
+    int32_t target_out_type,
+    const void* d_target_out_w,
+    int vocab_size,
+    const void* d_sel_hidden_proj_w,
+    const void* d_sel_pred_codebook_q4,
+    const void* d_sel_succ_codebook_q4,
+    float temperature,
+    float top_p,
+    float min_p,
+    float draft_conf,
+    int max_drafts,
+    bool greedy,
+    const float* d_uniforms_7,
+    float* d_logits_work,
+    float* d_work_f32,
+    void* d_work_q8,
+    int32_t* d_out_tokens_7,
+    int32_t* d_out_num_drafts,
+    int32_t* d_out_cand_ids_7x16,
+    float* d_out_q_probs_7x16,
+    float eps,
+    cudaStream_t stream = 0);
+
 
 
 

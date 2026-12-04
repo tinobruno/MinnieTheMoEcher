@@ -27,6 +27,8 @@
 #include <vector>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
+#include <memory>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -38,8 +40,30 @@
 #include <windows.h>
 #endif
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define MOECHER_CPU_NOINLINE __declspec(noinline)
+#define MOECHER_AVX512_TARGET
+#else
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
+#define MOECHER_CPU_NOINLINE __attribute__((noinline))
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(__CUDACC__)
+#define MOECHER_AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")))
+#else
+#define MOECHER_AVX512_TARGET
+#endif
+#endif
+
 #if !defined(_MSC_VER) && !defined(__forceinline)
 #define __forceinline inline __attribute__((always_inline))
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+#define MOECHER_ENABLE_AVX512_VNNI 1
+#else
+#define MOECHER_ENABLE_AVX512_VNNI 0
 #endif
 
 namespace moecher {
@@ -697,29 +721,612 @@ static __forceinline void cpu_swiglu_and_q8_1_block32(
     const float* __restrict__ up32,
     block_q8_1* __restrict__ out_blk)
 {
-    float xi[32];
-    float amax = 0.0f;
-    float sum  = 0.0f;
-    for (int i = 0; i < 32; ++i) {
-        const float g = gate32[i];
-        const float u = up32[i];
-        float h = (g / (1.0f + std::exp(-g))) * u;
-        if (!std::isfinite(h)) h = 0.0f;
-        else if (h >  65504.0f) h =  65504.0f;
-        else if (h < -65504.0f) h = -65504.0f;
-        xi[i] = h;
-        const float a = std::fabs(h);
-        if (a > amax) amax = a;
-        sum += h;
+    alignas(32) float xi[32];
+    __m256 vmax = _mm256_setzero_ps();
+    __m256 vsum = _mm256_setzero_ps();
+    const __m256 vone    = _mm256_set1_ps(1.0f);
+    const __m256 vln2inv = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 vln2hi  = _mm256_set1_ps(0.693145751953125f);
+    const __m256 vln2lo  = _mm256_set1_ps(1.428606765330187e-6f);
+    const __m256 vc2     = _mm256_set1_ps(0.50000095f);
+    const __m256 vc3     = _mm256_set1_ps(0.16666655f);
+    const __m256 vc4     = _mm256_set1_ps(0.04166505f);
+    const __m256 vc5     = _mm256_set1_ps(0.00833345f);
+    const __m256 vclamp_lo = _mm256_set1_ps(-87.3f);
+    const __m256 vclamp_hi = _mm256_set1_ps( 87.3f);
+    const __m256 vmax_f16  = _mm256_set1_ps( 65504.0f);
+    const __m256 vmin_f16  = _mm256_set1_ps(-65504.0f);
+    const __m256 vsign_msk = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+
+    for (int i = 0; i < 32; i += 8) {
+        const __m256 g = _mm256_loadu_ps(gate32 + i);
+        const __m256 u = _mm256_loadu_ps(up32   + i);
+        // Fast minimax exp(-g) accurate to < 2 ULP across [-87.3, +87.3]
+        const __m256 x  = _mm256_min_ps(vclamp_hi, _mm256_max_ps(vclamp_lo, _mm256_sub_ps(_mm256_setzero_ps(), g)));
+        const __m256 kf = _mm256_round_ps(_mm256_mul_ps(x, vln2inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256 r  = _mm256_fnmadd_ps(kf, vln2lo, _mm256_fnmadd_ps(kf, vln2hi, x));
+        __m256 p = _mm256_fmadd_ps(vc5, r, vc4);
+        p = _mm256_fmadd_ps(p, r, vc3);
+        p = _mm256_fmadd_ps(p, r, vc2);
+        p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, vone));
+        const __m256i pow2 = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), _mm256_set1_epi32(127)), 23);
+        const __m256 exp_neg_g = _mm256_mul_ps(p, _mm256_castsi256_ps(pow2));
+        __m256 h = _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(vone, exp_neg_g)), u);
+        // Zero NaNs, then clamp to FP16 finite range
+        const __m256 finite_msk = _mm256_cmp_ps(h, h, _CMP_ORD_Q);
+        h = _mm256_and_ps(h, finite_msk);
+        h = _mm256_min_ps(vmax_f16, _mm256_max_ps(vmin_f16, h));
+        _mm256_store_ps(xi + i, h);
+        vmax = _mm256_max_ps(vmax, _mm256_and_ps(h, vsign_msk));
+        vsum = _mm256_add_ps(vsum, h);
     }
-    const float d = amax / 127.0f;
-    const float inv_d = (amax == 0.0f) ? 0.0f : (127.0f / amax);
-    for (int i = 0; i < 32; ++i) {
-        out_blk->qs[i] = (amax == 0.0f) ? 0 : (int8_t)std::roundf(xi[i] * inv_d);
+
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float amax = _mm_cvtss_f32(m4);
+
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    const float sum = _mm_cvtss_f32(s4);
+
+    if (amax == 0.0f) {
+        std::memset(out_blk->qs, 0, 32);
+        out_blk->data.data.d = 0;
+        out_blk->data.data.s = 0;
+        return;
+    }
+
+    const float d = amax * (1.0f / 127.0f);
+    const __m256 vinv_d = _mm256_set1_ps(127.0f / amax);
+    for (int i = 0; i < 32; i += 16) {
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(xi + i + 0), vinv_d));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(xi + i + 8), vinv_d));
+        const __m256i p16 = _mm256_packs_epi32(i0, i1);
+        const __m256i p16_ord = _mm256_permute4x64_epi64(p16, _MM_SHUFFLE(3, 1, 2, 0));
+        const __m128i p8 = _mm_packs_epi16(_mm256_castsi256_si128(p16_ord), _mm256_extracti128_si256(p16_ord, 1));
+        _mm_storeu_si128((__m128i*)(out_blk->qs + i), p8);
     }
     out_blk->data.data.d = cpu_fp32_to_fp16(d);
     out_blk->data.data.s = cpu_fp32_to_fp16(sum);
 }
+
+#if MOECHER_ENABLE_AVX512_VNNI
+// ============================================================================
+// Zen 5 / AVX-512 VNNI (512-bit vpdpbusd) Fast Row-Dot Kernels
+// Eliminates all inner-loop horizontal reductions (accumulates 16 FP32 lanes
+// across the entire 640 / 2560 row and reduces once at the end).
+// ============================================================================
+
+static inline bool detect_cpu_avx512_vnni() {
+#if defined(_MSC_VER)
+    int info[4] = {0};
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool fma     = (info[2] & (1 << 12)) != 0;
+    const bool f16c    = (info[2] & (1 << 29)) != 0;
+    if (!osxsave || !fma || !f16c) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    // Require XMM (bit 1), YMM (bit 2), and AVX-512 opmask/ZMM state (bits 5,6,7 = 0xE0)
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) return false;
+    __cpuidex(info, 7, 0);
+    const bool avx512f    = (info[1] & (1 << 16)) != 0;
+    const bool avx512bw   = (info[1] & (1 << 30)) != 0;
+    const bool avx512vl   = (info[1] & (1u << 31)) != 0;
+    const bool avx512vnni = (info[2] & (1 << 11)) != 0;
+    return avx512f && avx512bw && avx512vl && avx512vnni;
+#elif defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid_max(0, nullptr) || __get_cpuid_max(0, nullptr) < 7) return false;
+    __cpuid(1, eax, ebx, ecx, edx);
+    if (!(ecx & (1u << 27)) || !(ecx & (1u << 12)) || !(ecx & (1u << 29))) return false;
+    unsigned int xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0xE6u) != 0xE6u) return false;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    return ((ebx & (1u << 16)) != 0) && ((ebx & (1u << 30)) != 0) &&
+           ((ebx & (1u << 31)) != 0) && ((ecx & (1u << 11)) != 0);
+#else
+    return false;
+#endif
+}
+
+struct KSignsMaskTable {
+    uint8_t m[128];
+    KSignsMaskTable() {
+        for (int i = 0; i < 128; ++i) {
+            const uint64_t s64 = ksigns64[i];
+            uint8_t bits = 0;
+            for (int b = 0; b < 8; ++b) {
+                if ((s64 >> (8 * b)) & 0x80ULL) bits |= (uint8_t)(1u << b);
+            }
+            m[i] = bits;
+        }
+    }
+};
+
+static inline const uint8_t* get_ksigns_mask8() {
+    static const KSignsMaskTable tbl;
+    return tbl.m;
+}
+
+// Pre-unpacked activation cache for 32-row Stage-1 / Stage-2 tiles (fits in Zen 5 48 KB L1D!)
+struct alignas(64) Avx512PackedQ8 {
+    __m512i q64[256];      // Pairs of 32-byte block_q8_1::qs -> 64 bytes per __m512i (up to 16384 cols)
+    __m512i bias128[256];  // _mm512_dpbusd_epi32(0, 0x80, q64[p])
+    __m512i bias1[256];    // _mm512_dpbusd_epi32(0, 0x01, q64[p])
+    float   d[512];        // FP32 scale per 32-element block
+};
+
+MOECHER_AVX512_TARGET static __forceinline void avx512_pack_q8_vec(
+    const block_q8_1* __restrict__ x,
+    int n_cols,
+    Avx512PackedQ8& out)
+{
+    const int n_pairs = n_cols / 64;
+    const __m512i zero  = _mm512_setzero_si512();
+    const __m512i c128  = _mm512_set1_epi8((char)0x80);
+    const __m512i c1    = _mm512_set1_epi8(1);
+    for (int p = 0; p < n_pairs; ++p) {
+        const __m256i q0 = _mm256_loadu_si256((const __m256i*)x[2 * p + 0].qs);
+        const __m256i q1 = _mm256_loadu_si256((const __m256i*)x[2 * p + 1].qs);
+        const __m512i qp = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+        out.q64[p]     = qp;
+        out.bias128[p] = _mm512_dpbusd_epi32(zero, c128, qp);
+        out.bias1[p]   = _mm512_dpbusd_epi32(zero, c1,   qp);
+        out.d[2 * p + 0] = cpu_fp16_to_fp32(x[2 * p + 0].data.data.d);
+        out.d[2 * p + 1] = cpu_fp16_to_fp32(x[2 * p + 1].data.data.d);
+    }
+}
+
+MOECHER_AVX512_TARGET static __forceinline __m512 avx512_scale_quad(const __m512i idx_quad, float s00, float s01, float s10, float s11) {
+    const __m128 v4 = _mm_set_ps(s11, s10, s01, s00);
+    return _mm512_permutexvar_ps(idx_quad, _mm512_castps128_ps512(v4));
+}
+
+MOECHER_AVX512_TARGET static __forceinline __m512 avx512_scale_pair(float s0, float s1) {
+    return _mm512_mask_broadcastss_ps(_mm512_set1_ps(s0), (__mmask16)0xFF00u, _mm_set_ss(s1));
+}
+
+// TY = 20: IQ4_NL (39/48 Down layers!) — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_iq4_nl_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int n_pairs = n_cols / 64;
+    const block_iq4_nl* bq4 = (const block_iq4_nl*)row;
+    const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i*)kvalues_iq4nl), _mm_set1_epi8((char)0x80));
+    const __m512i lut512 = _mm512_broadcast_i32x4(lut128);
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    const __m512i zero   = _mm512_setzero_si512();
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int p = 0; p < n_pairs; ++p) {
+        const float dw0 = cpu_fp16_to_fp32(bq4[2 * p + 0].d);
+        const float dw1 = cpu_fp16_to_fp32(bq4[2 * p + 1].d);
+        const __m128i qs0 = _mm_loadu_si128((const __m128i*)bq4[2 * p + 0].qs);
+        const __m128i qs1 = _mm_loadu_si128((const __m128i*)bq4[2 * p + 1].qs);
+        const __m256i q0_32 = _mm256_inserti128_si256(_mm256_castsi128_si256(qs0), _mm_srli_epi16(qs0, 4), 1);
+        const __m256i q1_32 = _mm256_inserti128_si256(_mm256_castsi128_si256(qs1), _mm_srli_epi16(qs1, 4), 1);
+        const __m512i nib   = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(q0_32), q1_32, 1), mask0f);
+        const __m512i w_u8  = _mm512_shuffle_epi8(lut512, nib);
+
+        for (int t = 0; t < N_TOKS; ++t) {
+            const __m512i dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, w_u8, px[t]->q64[p]), px[t]->bias128[p]);
+            const __m512  sc  = avx512_scale_pair(dw0 * px[t]->d[2 * p + 0], dw1 * px[t]->d[2 * p + 1]);
+            acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, acc[t]);
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 42: Q2_0 (9/48 Down layers!) — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_q2_0_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int nb = n_cols / 64;
+    const block_q2_0* bq2 = (const block_q2_0*)row;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i m03  = _mm512_set1_epi32(0x00030003);
+    const __m512i m30  = _mm512_set1_epi32(0x03000300);
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d2 = cpu_fp16_to_fp32(bq2[kbx].d);
+        const __m512i v  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)bq2[kbx].qs));
+        const __m512i v0 = _mm512_or_si512(v, _mm512_slli_epi32(v, 12));
+        const __m512i v1 = _mm512_or_si512(_mm512_slli_epi32(v, 6), _mm512_slli_epi32(v, 18));
+        const __m512i u8 = _mm512_or_si512(_mm512_and_si512(v0, m03), _mm512_and_si512(v1, m30));
+
+        for (int t = 0; t < N_TOKS; ++t) {
+            const __m512i dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, u8, px[t]->q64[kbx]), px[t]->bias1[kbx]);
+            const __m512  sc  = avx512_scale_pair(d2 * px[t]->d[2 * kbx + 0], d2 * px[t]->d[2 * kbx + 1]);
+            acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, acc[t]);
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 22: IQ2_S (20/48 Gate/Up layers!) — 64 weights per vpdpbusd + __mmask64 sign negation
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_iq2_s_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int nb = n_cols / 256;
+    const block_iq2_s* bq2 = (const block_iq2_s*)row;
+    const __m512i zero     = _mm512_setzero_si512();
+    const __m512i idx_quad = _mm512_set_epi32(3,3,3,3, 2,2,2,2, 1,1,1,1, 0,0,0,0);
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d2 = 0.125f * cpu_fp16_to_fp32(bq2[kbx].d);
+        for (int b = 0; b < 8; b += 2) {
+            const int p = kbx * 4 + (b >> 1);
+            const uint8_t* qs0 = bq2[kbx].qs + 4 * (b + 0);
+            const uint8_t* qs1 = bq2[kbx].qs + 4 * (b + 1);
+            const int qh0 = bq2[kbx].qh[b + 0];
+            const int qh1 = bq2[kbx].qh[b + 1];
+            const __m256i g0 = _mm256_set_epi64x(
+                (long long)iq2s_grid[qs0[3] | ((qh0 << 2) & 0x300)],
+                (long long)iq2s_grid[qs0[2] | ((qh0 << 4) & 0x300)],
+                (long long)iq2s_grid[qs0[1] | ((qh0 << 6) & 0x300)],
+                (long long)iq2s_grid[qs0[0] | ((qh0 << 8) & 0x300)]);
+            const __m256i g1 = _mm256_set_epi64x(
+                (long long)iq2s_grid[qs1[3] | ((qh1 << 2) & 0x300)],
+                (long long)iq2s_grid[qs1[2] | ((qh1 << 4) & 0x300)],
+                (long long)iq2s_grid[qs1[1] | ((qh1 << 6) & 0x300)],
+                (long long)iq2s_grid[qs1[0] | ((qh1 << 8) & 0x300)]);
+            const __m512i grid512 = _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1);
+
+            uint64_t signs64;
+            std::memcpy(&signs64, bq2[kbx].qs + 32 + 4 * b, sizeof(uint64_t));
+            const __mmask64 smask = _cvtu64_mask64(signs64);
+
+            const float sc00 = d2 * (float)(2 * (bq2[kbx].scales[b + 0] & 0x0F) + 1);
+            const float sc01 = d2 * (float)(2 * (bq2[kbx].scales[b + 0] >> 4)   + 1);
+            const float sc10 = d2 * (float)(2 * (bq2[kbx].scales[b + 1] & 0x0F) + 1);
+            const float sc11 = d2 * (float)(2 * (bq2[kbx].scales[b + 1] >> 4)   + 1);
+
+            for (int t = 0; t < N_TOKS; ++t) {
+                const __m512i qv   = px[t]->q64[p];
+                const __m512i qsgn = _mm512_mask_sub_epi8(qv, smask, zero, qv);
+                const __m512i dot  = _mm512_dpbusd_epi32(zero, grid512, qsgn);
+                const float d8_0 = px[t]->d[2 * p + 0];
+                const float d8_1 = px[t]->d[2 * p + 1];
+                const __m512 sv  = avx512_scale_quad(idx_quad, sc00 * d8_0, sc01 * d8_0, sc10 * d8_1, sc11 * d8_1);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sv, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 18: IQ3_XXS (17/48 Gate/Up layers!) — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_iq3_xxs_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int nb = n_cols / 256;
+    const block_iq3_xxs* bq3 = (const block_iq3_xxs*)row;
+    const uint8_t* km8 = get_ksigns_mask8();
+    const __m512i zero = _mm512_setzero_si512();
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d3 = 0.25f * cpu_fp16_to_fp32(bq3[kbx].d);
+        for (int b = 0; b < 8; b += 2) {
+            const int p = kbx * 4 + (b >> 1);
+            const uint8_t* q3 = bq3[kbx].qs + 8 * b;
+            uint32_t aux0, aux1;
+            std::memcpy(&aux0, bq3[kbx].qs + 64 + 4 * (b + 0), sizeof(uint32_t));
+            std::memcpy(&aux1, bq3[kbx].qs + 64 + 4 * (b + 1), sizeof(uint32_t));
+
+            const __m512i grid512 = _mm512_set_epi32(
+                (int)iq3xxs_grid[q3[15]], (int)iq3xxs_grid[q3[14]], (int)iq3xxs_grid[q3[13]], (int)iq3xxs_grid[q3[12]],
+                (int)iq3xxs_grid[q3[11]], (int)iq3xxs_grid[q3[10]], (int)iq3xxs_grid[q3[9]],  (int)iq3xxs_grid[q3[8]],
+                (int)iq3xxs_grid[q3[7]],  (int)iq3xxs_grid[q3[6]],  (int)iq3xxs_grid[q3[5]],  (int)iq3xxs_grid[q3[4]],
+                (int)iq3xxs_grid[q3[3]],  (int)iq3xxs_grid[q3[2]],  (int)iq3xxs_grid[q3[1]],  (int)iq3xxs_grid[q3[0]]);
+
+            const uint64_t s_lo = (uint64_t)km8[(aux0 >>  0) & 0x7F]
+                                | ((uint64_t)km8[(aux0 >>  7) & 0x7F] << 8)
+                                | ((uint64_t)km8[(aux0 >> 14) & 0x7F] << 16)
+                                | ((uint64_t)km8[(aux0 >> 21) & 0x7F] << 24);
+            const uint64_t s_hi = (uint64_t)km8[(aux1 >>  0) & 0x7F]
+                                | ((uint64_t)km8[(aux1 >>  7) & 0x7F] << 8)
+                                | ((uint64_t)km8[(aux1 >> 14) & 0x7F] << 16)
+                                | ((uint64_t)km8[(aux1 >> 21) & 0x7F] << 24);
+            const __mmask64 smask = _cvtu64_mask64(s_lo | (s_hi << 32));
+
+            const float sc0 = d3 * (float)(2 * (int)(aux0 >> 28) + 1);
+            const float sc1 = d3 * (float)(2 * (int)(aux1 >> 28) + 1);
+
+            for (int t = 0; t < N_TOKS; ++t) {
+                const __m512i qv   = px[t]->q64[p];
+                const __m512i qsgn = _mm512_mask_sub_epi8(qv, smask, zero, qv);
+                const __m512i dot  = _mm512_dpbusd_epi32(zero, grid512, qsgn);
+                const __m512  sv   = avx512_scale_pair(sc0 * px[t]->d[2 * p + 0], sc1 * px[t]->d[2 * p + 1]);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sv, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 21: IQ3_S (10/48 Gate/Up layers!) — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_iq3_s_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int nb = n_cols / 256;
+    const block_iq3_s* bq3 = (const block_iq3_s*)row;
+    const __m512i zero = _mm512_setzero_si512();
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d3 = cpu_fp16_to_fp32(bq3[kbx].d);
+        for (int b = 0; b < 8; b += 2) {
+            const int p = kbx * 4 + (b >> 1);
+            const uint8_t* qs0 = bq3[kbx].qs + 8 * (b + 0);
+            const uint8_t* qs1 = bq3[kbx].qs + 8 * (b + 1);
+            const int qh0 = bq3[kbx].qh[b + 0];
+            const int qh1 = bq3[kbx].qh[b + 1];
+            const __m512i grid512 = _mm512_set_epi32(
+                (int)iq3s_grid[qs1[7] | ((qh1 << 1) & 0x100)], (int)iq3s_grid[qs1[6] | ((qh1 << 2) & 0x100)],
+                (int)iq3s_grid[qs1[5] | ((qh1 << 3) & 0x100)], (int)iq3s_grid[qs1[4] | ((qh1 << 4) & 0x100)],
+                (int)iq3s_grid[qs1[3] | ((qh1 << 5) & 0x100)], (int)iq3s_grid[qs1[2] | ((qh1 << 6) & 0x100)],
+                (int)iq3s_grid[qs1[1] | ((qh1 << 7) & 0x100)], (int)iq3s_grid[qs1[0] | ((qh1 << 8) & 0x100)],
+                (int)iq3s_grid[qs0[7] | ((qh0 << 1) & 0x100)], (int)iq3s_grid[qs0[6] | ((qh0 << 2) & 0x100)],
+                (int)iq3s_grid[qs0[5] | ((qh0 << 3) & 0x100)], (int)iq3s_grid[qs0[4] | ((qh0 << 4) & 0x100)],
+                (int)iq3s_grid[qs0[3] | ((qh0 << 5) & 0x100)], (int)iq3s_grid[qs0[2] | ((qh0 << 6) & 0x100)],
+                (int)iq3s_grid[qs0[1] | ((qh0 << 7) & 0x100)], (int)iq3s_grid[qs0[0] | ((qh0 << 8) & 0x100)]);
+
+            uint64_t signs64;
+            std::memcpy(&signs64, bq3[kbx].signs + 4 * b, sizeof(uint64_t));
+            const __mmask64 smask = _cvtu64_mask64(signs64);
+
+            const uint8_t sc_byte = bq3[kbx].scales[b >> 1];
+            const float sc0 = d3 * (float)(1 + 2 * (sc_byte & 0x0F));
+            const float sc1 = d3 * (float)(1 + 2 * (sc_byte >> 4));
+
+            for (int t = 0; t < N_TOKS; ++t) {
+                const __m512i qv   = px[t]->q64[p];
+                const __m512i qsgn = _mm512_mask_sub_epi8(qv, smask, zero, qv);
+                const __m512i dot  = _mm512_dpbusd_epi32(zero, grid512, qsgn);
+                const __m512  sv   = avx512_scale_pair(sc0 * px[t]->d[2 * p + 0], sc1 * px[t]->d[2 * p + 1]);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sv, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 23: IQ4_XS (Gate/Up + Dense) — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_iq4_xs_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int nb = n_cols / 256;
+    const block_iq4_xs* bq4 = (const block_iq4_xs*)row;
+    const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i*)kvalues_iq4nl), _mm_set1_epi8((char)0x80));
+    const __m512i lut512 = _mm512_broadcast_i32x4(lut128);
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    const __m512i zero   = _mm512_setzero_si512();
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d4 = cpu_fp16_to_fp32(bq4[kbx].d);
+        for (int b = 0; b < 8; b += 2) {
+            const int p    = kbx * 4 + (b >> 1);
+            const int iqs0 = 4 * (b + 0);
+            const int iqs1 = 4 * (b + 1);
+            const int ls0  = ((bq4[kbx].scales_l[iqs0 / 8] >> (iqs0 & 0x04)) & 0x0F) | (((bq4[kbx].scales_h >> (iqs0 / 2)) & 0x03) << 4);
+            const int ls1  = ((bq4[kbx].scales_l[iqs1 / 8] >> (iqs1 & 0x04)) & 0x0F) | (((bq4[kbx].scales_h >> (iqs1 / 2)) & 0x03) << 4);
+            const float sc0 = d4 * (float)(ls0 - 32);
+            const float sc1 = d4 * (float)(ls1 - 32);
+
+            const __m128i qs0 = _mm_loadu_si128((const __m128i*)(bq4[kbx].qs + 16 * (b + 0)));
+            const __m128i qs1 = _mm_loadu_si128((const __m128i*)(bq4[kbx].qs + 16 * (b + 1)));
+            const __m256i q0_32 = _mm256_inserti128_si256(_mm256_castsi128_si256(qs0), _mm_srli_epi16(qs0, 4), 1);
+            const __m256i q1_32 = _mm256_inserti128_si256(_mm256_castsi128_si256(qs1), _mm_srli_epi16(qs1, 4), 1);
+            const __m512i nib   = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(q0_32), q1_32, 1), mask0f);
+            const __m512i w_u8  = _mm512_shuffle_epi8(lut512, nib);
+
+            for (int t = 0; t < N_TOKS; ++t) {
+                const __m512i dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, w_u8, px[t]->q64[p]), px[t]->bias128[p]);
+                const __m512  sv  = avx512_scale_pair(sc0 * px[t]->d[2 * p + 0], sc1 * px[t]->d[2 * p + 1]);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sv, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 29: IQ1_M — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_iq1_m_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int nb = n_cols / 256;
+    const block_iq1_m* bq1 = (const block_iq1_m*)row;
+    const __m512i zero     = _mm512_setzero_si512();
+    const __m512i idx_quad = _mm512_set_epi32(3,3,3,3, 2,2,2,2, 1,1,1,1, 0,0,0,0);
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const uint16_t* sc = (const uint16_t*)bq1[kbx].scales;
+        const uint16_t u16_scale = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
+        const float d_super = 0.125f * cpu_fp16_to_fp32(u16_scale);
+
+        for (int iqs = 0; iqs < 8; iqs += 2) {
+            const int p = kbx * 4 + (iqs >> 1);
+            __m256i w256[2];
+            for (int s = 0; s < 2; ++s) {
+                const int ii = iqs + s;
+                const uint8_t* qs = bq1[kbx].qs + 4 * ii;
+                const uint8_t qh0 = bq1[kbx].qh[2 * ii + 0];
+                const uint8_t qh1 = bq1[kbx].qh[2 * ii + 1];
+                const int qhl0 = (qh0 >> 0) & 0x0F;
+                const int qhl1 = (qh0 >> 4) & 0x0F;
+                const int qhl2 = (qh1 >> 0) & 0x0F;
+                const int qhl3 = (qh1 >> 4) & 0x0F;
+                const __m256i g_s8 = _mm256_set_epi64x(
+                    (long long)iq1s_grid[qs[3] | ((qhl3 & 0x07) << 8)],
+                    (long long)iq1s_grid[qs[2] | ((qhl2 & 0x07) << 8)],
+                    (long long)iq1s_grid[qs[1] | ((qhl1 & 0x07) << 8)],
+                    (long long)iq1s_grid[qs[0] | ((qhl0 & 0x07) << 8)]);
+                const __m256i delta_pm1 = _mm256_set_epi64x(
+                    (qhl3 & 0x08) ? -0x0101010101010101LL : 0x0101010101010101LL,
+                    (qhl2 & 0x08) ? -0x0101010101010101LL : 0x0101010101010101LL,
+                    (qhl1 & 0x08) ? -0x0101010101010101LL : 0x0101010101010101LL,
+                    (qhl0 & 0x08) ? -0x0101010101010101LL : 0x0101010101010101LL);
+                w256[s] = _mm256_add_epi8(_mm256_sign_epi8(_mm256_set1_epi8(8), g_s8), delta_pm1);
+            }
+            const __m512i w64   = _mm512_inserti64x4(_mm512_castsi256_si512(w256[0]), w256[1], 1);
+            const __m512i w_abs = _mm512_abs_epi8(w64);
+            const __mmask64 neg = _mm512_movepi8_mask(w64);
+
+            const uint16_t sc_word = sc[iqs >> 1];
+            const float sc00 = d_super * (float)(2 * ((sc_word >> 0) & 0x07) + 1);
+            const float sc01 = d_super * (float)(2 * ((sc_word >> 3) & 0x07) + 1);
+            const float sc10 = d_super * (float)(2 * ((sc_word >> 6) & 0x07) + 1);
+            const float sc11 = d_super * (float)(2 * ((sc_word >> 9) & 0x07) + 1);
+
+            for (int t = 0; t < N_TOKS; ++t) {
+                const __m512i qv   = px[t]->q64[p];
+                const __m512i qsgn = _mm512_mask_sub_epi8(qv, neg, zero, qv);
+                const __m512i dot  = _mm512_dpbusd_epi32(zero, w_abs, qsgn);
+                const float d8_0 = px[t]->d[2 * p + 0];
+                const float d8_1 = px[t]->d[2 * p + 1];
+                const __m512 sv  = avx512_scale_quad(idx_quad, sc00 * d8_0, sc01 * d8_0, sc10 * d8_1, sc11 * d8_1);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sv, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// TY = 8: Q8_0 — 64 weights per vpdpbusd
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void row_dot_q8_0_avx512(
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    const int n_pairs = n_cols / 64;
+    const block_q8_0* bq8 = (const block_q8_0*)row;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i x80  = _mm512_set1_epi8((char)0x80);
+
+    __m512 acc[N_TOKS];
+    for (int t = 0; t < N_TOKS; ++t) acc[t] = _mm512_setzero_ps();
+
+    for (int p = 0; p < n_pairs; ++p) {
+        const float dw0 = cpu_fp16_to_fp32(bq8[2 * p + 0].d);
+        const float dw1 = cpu_fp16_to_fp32(bq8[2 * p + 1].d);
+        const __m256i w0 = _mm256_loadu_si256((const __m256i*)bq8[2 * p + 0].qs);
+        const __m256i w1 = _mm256_loadu_si256((const __m256i*)bq8[2 * p + 1].qs);
+        const __m512i w_u8 = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1), x80);
+
+        for (int t = 0; t < N_TOKS; ++t) {
+            const __m512i dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, w_u8, px[t]->q64[p]), px[t]->bias128[p]);
+            const __m512  sv  = avx512_scale_pair(dw0 * px[t]->d[2 * p + 0], dw1 * px[t]->d[2 * p + 1]);
+            acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sv, acc[t]);
+        }
+    }
+    for (int t = 0; t < N_TOKS; ++t) out_dots[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+template <int N_TOKS, typename PackedT>
+MOECHER_AVX512_TARGET static __forceinline void cpu_mmvq_row_dot_avx512(
+    int32_t ggml_type,
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    const block_q8_1* const* __restrict__ raw_x,
+    int n_cols,
+    float* __restrict__ out_dots)
+{
+    switch (ggml_type) {
+        case 20: row_dot_iq4_nl_avx512<N_TOKS>(row, px, n_cols, out_dots); return;
+        case 42: row_dot_q2_0_avx512<N_TOKS>  (row, px, n_cols, out_dots); return;
+        case 22: row_dot_iq2_s_avx512<N_TOKS> (row, px, n_cols, out_dots); return;
+        case 18: row_dot_iq3_xxs_avx512<N_TOKS>(row, px, n_cols, out_dots); return;
+        case 21: row_dot_iq3_s_avx512<N_TOKS> (row, px, n_cols, out_dots); return;
+        case 23: row_dot_iq4_xs_avx512<N_TOKS>(row, px, n_cols, out_dots); return;
+        case 29: row_dot_iq1_m_avx512<N_TOKS> (row, px, n_cols, out_dots); return;
+        case 8:  row_dot_q8_0_avx512<N_TOKS>  (row, px, n_cols, out_dots); return;
+        default:
+            for (int t = 0; t < N_TOKS; ++t) {
+                out_dots[t] = cpu_mmvq_row_dot(ggml_type, row, raw_x[t], n_cols);
+            }
+            return;
+    }
+}
+
+template <typename PackedT>
+MOECHER_AVX512_TARGET static inline void cpu_mmvq_row_dot_multi_avx512(
+    int32_t ggml_type,
+    const uint8_t* __restrict__ row,
+    const PackedT* const* __restrict__ px,
+    const block_q8_1* const* __restrict__ raw_x,
+    int n_cols,
+    int n_toks,
+    float* __restrict__ out_dots)
+{
+    switch (n_toks) {
+        case 1: cpu_mmvq_row_dot_avx512<1>(ggml_type, row, px, raw_x, n_cols, out_dots); break;
+        case 2: cpu_mmvq_row_dot_avx512<2>(ggml_type, row, px, raw_x, n_cols, out_dots); break;
+        case 3: cpu_mmvq_row_dot_avx512<3>(ggml_type, row, px, raw_x, n_cols, out_dots); break;
+        case 4: cpu_mmvq_row_dot_avx512<4>(ggml_type, row, px, raw_x, n_cols, out_dots); break;
+        default: {
+            for (int base = 0; base < n_toks; base += 4) {
+                const int sub = std::min(4, n_toks - base);
+                cpu_mmvq_row_dot_multi_avx512(ggml_type, row, px + base, raw_x + base, n_cols, sub, out_dots + base);
+            }
+            break;
+        }
+    }
+}
+#endif // MOECHER_ENABLE_AVX512_VNNI
 
 // ============================================================================
 // Persistent Low-Latency Hybrid CPU MoE Expert Thread Pool
@@ -736,6 +1343,10 @@ struct CpuExpertTaskDesc {
     const uint8_t* up_ptr   = nullptr;
     const uint8_t* down_ptr = nullptr;
     float          weight   = 0.0f;
+    int32_t        tok_idx  = 0;
+    int32_t        n_toks   = 1;
+    int32_t        multi_tok[8] = {0};
+    float          multi_w[8]   = {0.0f};
 };
 
 struct CpuMemcpyTaskDesc {
@@ -746,8 +1357,10 @@ struct CpuMemcpyTaskDesc {
 
 class CpuMoEExpertPool {
 public:
-    static constexpr int MAX_CPU_EXPERTS = 10;
-    static constexpr int MAX_INTER_DIM   = 16384;
+    static constexpr int MAX_VERIFY_CPU_EXPERTS = 48;
+    static constexpr int MAX_CPU_EXPERTS        = 288;
+    static constexpr int MAX_PACKED_TOKS        = 2064;
+    static constexpr int MAX_INTER_DIM          = 16384;
 
     static CpuMoEExpertPool& instance() {
         static CpuMoEExpertPool pool;
@@ -755,6 +1368,7 @@ public:
     }
 
     int num_threads() const { return n_threads_; }
+    bool has_avx512_vnni() const { return has_avx512_vnni_; }
 
     // Synchronous parallel evaluation of `n_experts` routed experts across caller + worker threads.
     // Uses lock-free work-unit completion counters (`s1_done`, `s2_done`) so an OS-preempted worker
@@ -768,16 +1382,23 @@ public:
         const void* h_x_q8_1,
         float* h_out_f32,
         int hidden_dim,
-        int inter_dim)
+        int inter_dim,
+        int batch_m = 1)
     {
         if (n_experts <= 0) return;
+        const int clamped_exp = std::min(n_experts, MAX_CPU_EXPERTS);
         const uint64_t next_ep = epoch_.load(std::memory_order_relaxed) + 1;
         JobSlot& slot = slots_[next_ep & (RING_SLOTS - 1)];
 
         slot.mode           = Mode::COMPUTE_EXPERTS;
-        slot.n_experts      = n_experts;
-        for (int e = 0; e < n_experts; ++e) {
-            slot.tasks[e] = tasks[e];
+        slot.n_experts      = clamped_exp;
+        slot.batch_m        = std::max(1, batch_m);
+        slot.tasks_ptr      = tasks;
+        if (clamped_exp <= MAX_VERIFY_CPU_EXPERTS) {
+            for (int e = 0; e < clamped_exp; ++e) {
+                slot.tasks_inline[e] = tasks[e];
+            }
+            slot.tasks_ptr = slot.tasks_inline;
         }
         slot.gate_type      = gate_type;
         slot.gate_row_bytes = gate_row_bytes;
@@ -790,16 +1411,59 @@ public:
         slot.hidden_dim     = hidden_dim;
         slot.inter_dim      = inter_dim;
         slot.inter_blocks   = inter_dim / 32;
-        slot.s1_total       = n_experts * slot.inter_blocks;
+        slot.s1_total       = clamped_exp * slot.inter_blocks;
         slot.s2_total       = (hidden_dim + 31) / 32; // 32-row chunks (80 chunks for 2560)
 
         slot.s1_next.store(0, std::memory_order_relaxed);
         slot.s1_done.store(0, std::memory_order_relaxed);
         slot.s2_next.store(0, std::memory_order_relaxed);
         slot.s2_done.store(0, std::memory_order_relaxed);
+        for (int e = 0; e < clamped_exp; ++e) {
+            slot.s1_exp_rem[e].store(slot.inter_blocks, std::memory_order_relaxed);
+        }
+
+#if MOECHER_ENABLE_AVX512_VNNI
+        if (has_avx512_vnni_) {
+            const size_t x_tok_blks = (size_t)(hidden_dim / 32);
+            if (slot.batch_m <= 8) {
+                slot.n_pack_toks = 0;
+                for (int m = 0; m < slot.batch_m; ++m) {
+                    avx512_pack_q8_vec(slot.x_q8_1 + (size_t)m * x_tok_blks, hidden_dim, packed_x_[m]);
+                }
+            } else {
+                const int map_cap = std::min(slot.batch_m, MAX_PACKED_TOKS);
+                std::memset(prefill_tok_to_px_.data(), -1, (size_t)map_cap * sizeof(int16_t));
+                int n_pt = 0;
+                for (int e = 0; e < clamped_exp; ++e) {
+                    const auto& tk = slot.tasks_ptr[e];
+                    const int nt = std::clamp((int)tk.n_toks, 1, 8);
+                    for (int c = 0; c < nt; ++c) {
+                        const int tidx = std::clamp((int)((tk.n_toks > 1) ? tk.multi_tok[c] : tk.tok_idx), 0, slot.batch_m - 1);
+                        int px_i = -1;
+                        if (tidx < map_cap) {
+                            px_i = (int)prefill_tok_to_px_[tidx];
+                        } else {
+                            for (int q = 0; q < n_pt; ++q) {
+                                if (prefill_pack_tok_ids_[q] == tidx) { px_i = q; break; }
+                            }
+                        }
+                        if (px_i < 0 && n_pt < MAX_PACKED_TOKS) {
+                            px_i = n_pt++;
+                            prefill_pack_tok_ids_[px_i] = tidx;
+                            if (tidx < map_cap) prefill_tok_to_px_[tidx] = (int16_t)px_i;
+                        }
+                        prefill_task_px_idx_[(size_t)e * 8 + c] = (uint16_t)std::max(0, px_i);
+                    }
+                }
+                slot.n_pack_toks = n_pt;
+                slot.s0_next.store(0, std::memory_order_relaxed);
+                slot.s0_done.store(0, std::memory_order_relaxed);
+            }
+        }
+#endif
 
         dispatch_epoch(next_ep);
-        run_expert_stages(slot);
+        run_expert_stages(slot, 0);
         while (slot.s2_done.load(std::memory_order_acquire) < slot.s2_total) {
             _mm_pause();
         }
@@ -859,13 +1523,19 @@ private:
     };
 
     struct alignas(64) JobSlot {
+        std::atomic<int>         s0_next{0};
+        std::atomic<int>         s0_done{0};
         std::atomic<int>         s1_next{0};
         std::atomic<int>         s1_done{0};
         std::atomic<int>         s2_next{0};
         std::atomic<int>         s2_done{0};
+        std::atomic<int>         s1_exp_rem[MAX_CPU_EXPERTS];
         Mode                     mode           = Mode::COMPUTE_EXPERTS;
         int                      n_experts      = 0;
-        CpuExpertTaskDesc        tasks[MAX_CPU_EXPERTS];
+        int                      batch_m        = 1;
+        int                      n_pack_toks    = 0;
+        const CpuExpertTaskDesc* tasks_ptr      = nullptr;
+        CpuExpertTaskDesc        tasks_inline[MAX_VERIFY_CPU_EXPERTS];
         int32_t                  gate_type      = 0;
         size_t                   gate_row_bytes = 0;
         int32_t                  up_type        = 0;
@@ -886,15 +1556,57 @@ private:
         void*                    custom_ctx     = nullptr;
     };
 
+    static void configure_high_perf_thread(int ideal_lp = -1) {
+#if defined(_WIN32)
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        if (ideal_lp >= 0) {
+            (void)SetThreadIdealProcessor(GetCurrentThread(), (DWORD)ideal_lp);
+        }
+        struct ThreadPowerThrottlingState {
+            ULONG Version;
+            ULONG ControlMask;
+            ULONG StateMask;
+        };
+        ThreadPowerThrottlingState pts{1u, 0x1u /* EXECUTION_SPEED */, 0u /* Disable EcoQoS / unpark */};
+        using SetThreadInformation_t = BOOL(WINAPI*)(HANDLE, int, PVOID, DWORD);
+        if (HMODULE hK32 = GetModuleHandleA("kernel32.dll")) {
+            if (auto fnSetInfo = reinterpret_cast<SetThreadInformation_t>(GetProcAddress(hK32, "SetThreadInformation"))) {
+                (void)fnSetInfo(GetCurrentThread(), 4 /* ThreadPowerThrottling */, &pts, sizeof(pts));
+            }
+        }
+#else
+        (void)ideal_lp;
+#endif
+    }
+
     CpuMoEExpertPool() {
+        prefill_inter_q8_1_ = std::make_unique<block_q8_1[]>((size_t)MAX_CPU_EXPERTS * (MAX_INTER_DIM / 32));
+#if MOECHER_ENABLE_AVX512_VNNI
+        has_avx512_vnni_ = detect_cpu_avx512_vnni();
+        prefill_packed_inter_ = std::make_unique<Avx512PackedInter[]>((size_t)MAX_CPU_EXPERTS * 8);
+        prefill_px_ = std::make_unique<Avx512PackedHidden[]>(MAX_PACKED_TOKS);
+        prefill_pack_tok_ids_.resize(MAX_PACKED_TOKS, 0);
+        prefill_task_px_idx_.resize((size_t)MAX_CPU_EXPERTS * 8, 0);
+        prefill_tok_to_px_.resize(MAX_PACKED_TOKS, -1);
+#endif
         const int hw = (int)std::thread::hardware_concurrency();
-        // Default to 10 threads (1 caller + 9 workers): evenly divides 20 Stage-1 blocks and 80 Stage-2 chunks
-        // while leaving cores free for the CUDA driver and OS scheduler.
-        n_threads_ = std::clamp(hw >= 16 ? 10 : (hw / 2), 2, 10);
-        const int n_workers = n_threads_ - 1;
+        configure_high_perf_thread(hw >= 32 ? 0 : -1);
+        // Default to 15 threads on >= 32-thread SMT desktop CPUs (14 workers on Cores 1..14 + caller on Core 0, leaving Core 15 for WDDM/SDMA);
+        // overridable via MOECHER_CPU_THREADS=1..32.
+        int def_threads = std::clamp(hw >= 32 ? 15 : (hw >= 16 ? 10 : std::max(2, hw / 2)), 2, 16);
+        if (const char* env_ct = std::getenv("MOECHER_CPU_THREADS"); env_ct && env_ct[0] != '\0') {
+            def_threads = std::clamp(std::atoi(env_ct), 1, 32);
+        }
+        n_threads_ = def_threads;
+        const int n_workers = std::max(0, n_threads_ - 1);
         workers_.resize(n_workers);
         for (int t = 0; t < n_workers; ++t) {
-            workers_[t] = std::thread([this]() { worker_loop(); });
+            const int worker_slot = std::min(t + 1, 31);
+            const int ideal_lp    = (hw >= 32 && t < 15) ? (2 * (t + 1)) : -1;
+            workers_[t] = std::thread([this, worker_slot, ideal_lp]() {
+                configure_high_perf_thread(ideal_lp);
+                worker_loop(worker_slot);
+            });
         }
     }
 
@@ -918,8 +1630,54 @@ private:
         }
     }
 
-    void run_expert_stages(JobSlot& slot) {
+#if MOECHER_ENABLE_AVX512_VNNI
+    struct alignas(64) Avx512PackedHidden {
+        __m512i q64[64];     // up to 4096 hidden_dim (12.8 KB per token -> fits in L3 3D V-Cache!)
+        __m512i bias128[64];
+        __m512i bias1[64];
+        float   d[128];
+    };
+
+    struct alignas(64) Avx512PackedInter {
+        __m512i q64[32];     // up to 2048 inter_dim (10 pairs = 640 B for Qwen4 inter_dim=640!)
+        __m512i bias128[32];
+        __m512i bias1[32];
+        float   d[64];
+    };
+
+    template <typename PackedHiddenT>
+    MOECHER_AVX512_TARGET static __forceinline void avx512_pack_hidden_vec(
+        const block_q8_1* __restrict__ x,
+        int n_cols,
+        PackedHiddenT& out)
+    {
+        const int n_pairs = n_cols / 64;
+        const __m512i zero  = _mm512_setzero_si512();
+        const __m512i c128  = _mm512_set1_epi8((char)0x80);
+        const __m512i c1    = _mm512_set1_epi8(1);
+        for (int p = 0; p < n_pairs; ++p) {
+            const __m256i q0 = _mm256_loadu_si256((const __m256i*)x[2 * p + 0].qs);
+            const __m256i q1 = _mm256_loadu_si256((const __m256i*)x[2 * p + 1].qs);
+            const __m512i qp = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+            out.q64[p]       = qp;
+            out.bias128[p]   = _mm512_dpbusd_epi32(zero, c128, qp);
+            out.bias1[p]     = _mm512_dpbusd_epi32(zero, c1,   qp);
+            out.d[2 * p + 0] = cpu_fp16_to_fp32(x[2 * p + 0].data.data.d);
+            out.d[2 * p + 1] = cpu_fp16_to_fp32(x[2 * p + 1].data.data.d);
+        }
+    }
+
+    MOECHER_AVX512_TARGET static __forceinline void avx512_pack_inter_vec(
+        const block_q8_1* __restrict__ x,
+        int n_cols,
+        Avx512PackedQ8& out_view)
+    {
+        avx512_pack_q8_vec(x, n_cols, out_view);
+    }
+
+    MOECHER_CPU_NOINLINE MOECHER_AVX512_TARGET void run_expert_stages_avx512(JobSlot& slot, int tid_slot) {
         const int n_exp          = slot.n_experts;
+        const int batch_m        = slot.batch_m;
         const int n_inter_blocks = slot.inter_blocks;
         const int s1_total       = slot.s1_total;
         const int32_t g_type     = slot.gate_type;
@@ -928,55 +1686,463 @@ private:
         const size_t  u_rb       = slot.up_row_bytes;
         const block_q8_1* x_q8   = slot.x_q8_1;
         const int hidden_dim     = slot.hidden_dim;
+        const int inter_dim      = slot.inter_dim;
+        const size_t x_tok_blks  = (size_t)(hidden_dim / 32);
+        const bool use_prepacked_inter = (inter_dim <= 2048);
+        const int n_pack_toks    = slot.n_pack_toks;
+        const CpuExpertTaskDesc* tasks_arr = slot.tasks_ptr;
+        const bool use_compact_prefill_px = (n_pack_toks > 0 && hidden_dim <= 4096);
+        block_q8_1* inter_buf = (n_exp <= MAX_VERIFY_CPU_EXPERTS) ? inter_q8_1_inline_ : prefill_inter_q8_1_.get();
+        Avx512PackedInter* pi_buf = (n_exp <= MAX_VERIFY_CPU_EXPERTS) ? &packed_inter_inline_[0][0] : prefill_packed_inter_.get();
 
-        // Stage 1: Fused Gate + Up + SwiGLU + Q8_1 Quantization (32 rows per work unit)
+        if (use_compact_prefill_px) {
+            while (true) {
+                const int p = slot.s0_next.fetch_add(1, std::memory_order_relaxed);
+                if (p >= n_pack_toks) break;
+                avx512_pack_hidden_vec(x_q8 + (size_t)prefill_pack_tok_ids_[p] * x_tok_blks, hidden_dim, prefill_px_[p]);
+                slot.s0_done.fetch_add(1, std::memory_order_release);
+            }
+            while (slot.s0_done.load(std::memory_order_acquire) < n_pack_toks) {
+                _mm_pause();
+            }
+        }
+
+        // Stage 1: Fused Gate + Up + SwiGLU + Q8_1 Quantization (inline packed_x_[8] for decode/verify, compact L3-resident prefill_px_ for prefill!)
         while (true) {
             const int u = slot.s1_next.fetch_add(1, std::memory_order_relaxed);
             if (u >= s1_total) break;
             const int e  = u / n_inter_blocks;
             const int ib = u % n_inter_blocks;
             const int r0 = ib * 32;
-            const uint8_t* g_base = slot.tasks[e].gate_ptr + (size_t)r0 * g_rb;
-            const uint8_t* u_base = slot.tasks[e].up_ptr   + (size_t)r0 * u_rb;
+            const auto& task       = tasks_arr[e];
+            const uint8_t* g_base  = task.gate_ptr + (size_t)r0 * g_rb;
+            const uint8_t* u_base  = task.up_ptr   + (size_t)r0 * u_rb;
+            const int nt           = std::clamp((int)task.n_toks, 1, 8);
 
-            float gate32[32];
-            float up32[32];
-            for (int i = 0; i < 32; ++i) {
-                gate32[i] = cpu_mmvq_row_dot(g_type, g_base + (size_t)i * g_rb, x_q8, hidden_dim);
-                up32[i]   = cpu_mmvq_row_dot(u_type, u_base + (size_t)i * u_rb, x_q8, hidden_dim);
+            alignas(32) float gate32[8][32];
+            alignas(32) float up32[8][32];
+            if (batch_m <= 8) {
+                const block_q8_1*     raw_x[8];
+                const Avx512PackedQ8* px_ptrs[8];
+                for (int c = 0; c < nt; ++c) {
+                    const int tidx = std::clamp((int)((task.n_toks > 1) ? task.multi_tok[c] : task.tok_idx), 0, 7);
+                    raw_x[c]   = x_q8 + (size_t)tidx * x_tok_blks;
+                    px_ptrs[c] = &packed_x_[tidx];
+                }
+                if (nt == 1) {
+                    for (int i = 0; i < 32; ++i) {
+                        if (i + 2 < 32) _mm_prefetch((const char*)(g_base + (size_t)(i + 2) * g_rb), _MM_HINT_T0);
+                        cpu_mmvq_row_dot_avx512<1>(g_type, g_base + (size_t)i * g_rb, px_ptrs, raw_x, hidden_dim, &gate32[0][i]);
+                    }
+                    for (int i = 0; i < 32; ++i) {
+                        if (i + 2 < 32) _mm_prefetch((const char*)(u_base + (size_t)(i + 2) * u_rb), _MM_HINT_T0);
+                        cpu_mmvq_row_dot_avx512<1>(u_type, u_base + (size_t)i * u_rb, px_ptrs, raw_x, hidden_dim, &up32[0][i]);
+                    }
+                } else {
+                    float gd[8], ud[8];
+                    for (int i = 0; i < 32; ++i) {
+                        if (i + 2 < 32) _mm_prefetch((const char*)(g_base + (size_t)(i + 2) * g_rb), _MM_HINT_T0);
+                        cpu_mmvq_row_dot_multi_avx512(g_type, g_base + (size_t)i * g_rb, px_ptrs, raw_x, hidden_dim, nt, gd);
+                        for (int c = 0; c < nt; ++c) gate32[c][i] = gd[c];
+                    }
+                    for (int i = 0; i < 32; ++i) {
+                        if (i + 2 < 32) _mm_prefetch((const char*)(u_base + (size_t)(i + 2) * u_rb), _MM_HINT_T0);
+                        cpu_mmvq_row_dot_multi_avx512(u_type, u_base + (size_t)i * u_rb, px_ptrs, raw_x, hidden_dim, nt, ud);
+                        for (int c = 0; c < nt; ++c) up32[c][i] = ud[c];
+                    }
+                }
+            } else {
+                const block_q8_1*         raw_x[8];
+                const Avx512PackedHidden* ph_ptrs[8];
+                Avx512PackedQ8*           fb_x = thread_px_[tid_slot & 31];
+                const Avx512PackedQ8*     fb_ptrs[8];
+                for (int c = 0; c < nt; ++c) {
+                    const int tidx = std::clamp((int)((task.n_toks > 1) ? task.multi_tok[c] : task.tok_idx), 0, batch_m - 1);
+                    raw_x[c] = x_q8 + (size_t)tidx * x_tok_blks;
+                    if (use_compact_prefill_px) {
+                        ph_ptrs[c] = &prefill_px_[prefill_task_px_idx_[(size_t)e * 8 + c]];
+                    } else {
+                        avx512_pack_q8_vec(raw_x[c], hidden_dim, fb_x[c]);
+                        fb_ptrs[c] = &fb_x[c];
+                    }
+                }
+                if (use_compact_prefill_px) {
+                    if (nt == 1) {
+                        for (int i = 0; i < 32; ++i) {
+                            if (i + 2 < 32) _mm_prefetch((const char*)(g_base + (size_t)(i + 2) * g_rb), _MM_HINT_T0);
+                            cpu_mmvq_row_dot_avx512<1>(g_type, g_base + (size_t)i * g_rb, ph_ptrs, raw_x, hidden_dim, &gate32[0][i]);
+                        }
+                        for (int i = 0; i < 32; ++i) {
+                            if (i + 2 < 32) _mm_prefetch((const char*)(u_base + (size_t)(i + 2) * u_rb), _MM_HINT_T0);
+                            cpu_mmvq_row_dot_avx512<1>(u_type, u_base + (size_t)i * u_rb, ph_ptrs, raw_x, hidden_dim, &up32[0][i]);
+                        }
+                    } else {
+                        float gd[8], ud[8];
+                        for (int i = 0; i < 32; ++i) {
+                            if (i + 2 < 32) _mm_prefetch((const char*)(g_base + (size_t)(i + 2) * g_rb), _MM_HINT_T0);
+                            cpu_mmvq_row_dot_multi_avx512(g_type, g_base + (size_t)i * g_rb, ph_ptrs, raw_x, hidden_dim, nt, gd);
+                            for (int c = 0; c < nt; ++c) gate32[c][i] = gd[c];
+                        }
+                        for (int i = 0; i < 32; ++i) {
+                            if (i + 2 < 32) _mm_prefetch((const char*)(u_base + (size_t)(i + 2) * u_rb), _MM_HINT_T0);
+                            cpu_mmvq_row_dot_multi_avx512(u_type, u_base + (size_t)i * u_rb, ph_ptrs, raw_x, hidden_dim, nt, ud);
+                            for (int c = 0; c < nt; ++c) up32[c][i] = ud[c];
+                        }
+                    }
+                } else {
+                    float gd[8], ud[8];
+                    for (int i = 0; i < 32; ++i) {
+                        cpu_mmvq_row_dot_multi_avx512(g_type, g_base + (size_t)i * g_rb, fb_ptrs, raw_x, hidden_dim, nt, gd);
+                        for (int c = 0; c < nt; ++c) gate32[c][i] = gd[c];
+                    }
+                    for (int i = 0; i < 32; ++i) {
+                        cpu_mmvq_row_dot_multi_avx512(u_type, u_base + (size_t)i * u_rb, fb_ptrs, raw_x, hidden_dim, nt, ud);
+                        for (int c = 0; c < nt; ++c) up32[c][i] = ud[c];
+                    }
+                }
             }
-            cpu_swiglu_and_q8_1_block32(gate32, up32, &inter_q8_1_[e * (MAX_INTER_DIM / 32) + ib]);
+            for (int c = 0; c < nt; ++c) {
+                block_q8_1* dst_blk = &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks + ib];
+                cpu_swiglu_and_q8_1_block32(gate32[c], up32[c], dst_blk);
+            }
+            if (use_prepacked_inter && slot.s1_exp_rem[e].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                const int n_pairs  = inter_dim / 64;
+                const __m512i zero = _mm512_setzero_si512();
+                const __m512i c128 = _mm512_set1_epi8((char)0x80);
+                const __m512i c1   = _mm512_set1_epi8(1);
+                for (int c = 0; c < nt; ++c) {
+                    const block_q8_1* iq8 = &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks];
+                    auto& pi = pi_buf[e * 8 + c];
+                    for (int p = 0; p < n_pairs; ++p) {
+                        const __m256i q0 = _mm256_loadu_si256((const __m256i*)iq8[2 * p + 0].qs);
+                        const __m256i q1 = _mm256_loadu_si256((const __m256i*)iq8[2 * p + 1].qs);
+                        const __m512i qp = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+                        pi.q64[p]        = qp;
+                        pi.bias128[p]    = _mm512_dpbusd_epi32(zero, c128, qp);
+                        pi.bias1[p]      = _mm512_dpbusd_epi32(zero, c1,   qp);
+                        pi.d[2 * p + 0]  = cpu_fp16_to_fp32(iq8[2 * p + 0].data.data.d);
+                        pi.d[2 * p + 1]  = cpu_fp16_to_fp32(iq8[2 * p + 1].data.data.d);
+                    }
+                }
+            }
             slot.s1_done.fetch_add(1, std::memory_order_release);
         }
 
-        // Wait for all `s1_total` Stage-1 work units to finish (never waits for preempted idle threads!)
         while (slot.s1_done.load(std::memory_order_acquire) < s1_total) {
             _mm_pause();
         }
 
-        // Stage 2: Down Projection + Weighted Accumulation across `n_exp` experts (32 rows per work unit)
+        // Stage 2: Down Projection + Weighted Accumulation (zero-copy pointer array to packed_inter_, 0 extra barriers!)
+        const int s2_total   = slot.s2_total;
+        const int32_t d_type = slot.down_type;
+        const size_t  d_rb   = slot.down_row_bytes;
+        float* out_f32       = slot.out_f32;
+        Avx512PackedQ8* fallback_px = thread_px_[tid_slot & 31];
+
+        if (batch_m <= 1) {
+            while (true) {
+                const int c_blk = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
+                if (c_blk >= s2_total) break;
+                const int r_start = c_blk * 32;
+                const int n_rows  = std::min(32, hidden_dim - r_start);
+                alignas(32) float acc32[32] = {0.0f};
+                for (int e = 0; e < n_exp; ++e) {
+                    const block_q8_1* iq8 = &inter_buf[e * (MAX_INTER_DIM / 32)];
+                    const block_q8_1* raw_iq[1] = {iq8};
+                    const uint8_t* d_base = slot.tasks_ptr[e].down_ptr + (size_t)r_start * d_rb;
+                    const float wt = slot.tasks_ptr[e].weight;
+                    if (use_prepacked_inter) {
+                        const Avx512PackedInter* pi_ptrs[1] = {&pi_buf[e * 8]};
+                        for (int i = 0; i < n_rows; ++i) {
+                            if (i + 2 < n_rows) _mm_prefetch((const char*)(d_base + (size_t)(i + 2) * d_rb), _MM_HINT_T0);
+                            float dv = 0.0f;
+                            cpu_mmvq_row_dot_avx512<1>(d_type, d_base + (size_t)i * d_rb, pi_ptrs, raw_iq, inter_dim, &dv);
+                            acc32[i] += wt * dv;
+                        }
+                    } else {
+                        avx512_pack_q8_vec(iq8, inter_dim, fallback_px[0]);
+                        const Avx512PackedQ8* fb_ptrs[1] = {&fallback_px[0]};
+                        for (int i = 0; i < n_rows; ++i) {
+                            float dv = 0.0f;
+                            cpu_mmvq_row_dot_avx512<1>(d_type, d_base + (size_t)i * d_rb, fb_ptrs, raw_iq, inter_dim, &dv);
+                            acc32[i] += wt * dv;
+                        }
+                    }
+                }
+                std::memcpy(out_f32 + r_start, acc32, (size_t)n_rows * sizeof(float));
+                slot.s2_done.fetch_add(1, std::memory_order_release);
+            }
+        } else if (batch_m <= 16) {
+            const int m_lim = batch_m;
+            while (true) {
+                const int c_blk = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
+                if (c_blk >= s2_total) break;
+                const int r_start = c_blk * 32;
+                const int n_rows  = std::min(32, hidden_dim - r_start);
+                alignas(32) float acc_m[16][32] = {{0.0f}};
+
+                for (int e = 0; e < n_exp; ++e) {
+                    const auto& task = tasks_arr[e];
+                    const int nt = std::clamp((int)task.n_toks, 1, 8);
+                    const uint8_t* d_base = task.down_ptr + (size_t)r_start * d_rb;
+                    const block_q8_1* raw_iq[8];
+                    const Avx512PackedInter* pi_ptrs[8];
+                    const Avx512PackedQ8*    fb_ptrs[8];
+                    for (int c = 0; c < nt; ++c) {
+                        raw_iq[c] = &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks];
+                        if (use_prepacked_inter) {
+                            pi_ptrs[c] = &pi_buf[e * 8 + c];
+                        } else {
+                            avx512_pack_q8_vec(raw_iq[c], inter_dim, fallback_px[c]);
+                            fb_ptrs[c] = &fallback_px[c];
+                        }
+                    }
+                    if (nt == 1) {
+                        const int tm = (task.n_toks > 1) ? task.multi_tok[0] : task.tok_idx;
+                        const float wt = (task.n_toks > 1) ? task.multi_w[0] : task.weight;
+                        if ((unsigned)tm < (unsigned)m_lim) {
+                            if (use_prepacked_inter) {
+                                for (int i = 0; i < n_rows; ++i) {
+                                    if (i + 2 < n_rows) _mm_prefetch((const char*)(d_base + (size_t)(i + 2) * d_rb), _MM_HINT_T0);
+                                    float dv = 0.0f;
+                                    cpu_mmvq_row_dot_avx512<1>(d_type, d_base + (size_t)i * d_rb, pi_ptrs, raw_iq, inter_dim, &dv);
+                                    acc_m[tm][i] += wt * dv;
+                                }
+                            } else {
+                                for (int i = 0; i < n_rows; ++i) {
+                                    float dv = 0.0f;
+                                    cpu_mmvq_row_dot_avx512<1>(d_type, d_base + (size_t)i * d_rb, fb_ptrs, raw_iq, inter_dim, &dv);
+                                    acc_m[tm][i] += wt * dv;
+                                }
+                            }
+                        }
+                    } else {
+                        float dv[8];
+                        for (int i = 0; i < n_rows; ++i) {
+                            if (i + 2 < n_rows) _mm_prefetch((const char*)(d_base + (size_t)(i + 2) * d_rb), _MM_HINT_T0);
+                            if (use_prepacked_inter) {
+                                cpu_mmvq_row_dot_multi_avx512(d_type, d_base + (size_t)i * d_rb, pi_ptrs, raw_iq, inter_dim, nt, dv);
+                            } else {
+                                cpu_mmvq_row_dot_multi_avx512(d_type, d_base + (size_t)i * d_rb, fb_ptrs, raw_iq, inter_dim, nt, dv);
+                            }
+                            for (int c = 0; c < nt; ++c) {
+                                const int tm = task.multi_tok[c];
+                                if ((unsigned)tm < (unsigned)m_lim) {
+                                    acc_m[tm][i] += task.multi_w[c] * dv[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                for (int m = 0; m < m_lim; ++m) {
+                    std::memcpy(out_f32 + (size_t)m * hidden_dim + r_start, acc_m[m], (size_t)n_rows * sizeof(float));
+                }
+                slot.s2_done.fetch_add(1, std::memory_order_release);
+            }
+        } else {
+            while (true) {
+                const int c_blk = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
+                if (c_blk >= s2_total) break;
+                const int r_start = c_blk * 32;
+                const int n_rows  = std::min(32, hidden_dim - r_start);
+                for (int m = 0; m < batch_m; ++m) {
+                    std::memset(out_f32 + (size_t)m * hidden_dim + r_start, 0, (size_t)n_rows * sizeof(float));
+                }
+
+                for (int e = 0; e < n_exp; ++e) {
+                    const auto& task = tasks_arr[e];
+                    const int nt = std::clamp((int)task.n_toks, 1, 8);
+                    const uint8_t* d_base = task.down_ptr + (size_t)r_start * d_rb;
+                    const block_q8_1* raw_iq[8];
+                    const Avx512PackedInter* pi_ptrs[8];
+                    const Avx512PackedQ8*    fb_ptrs[8];
+                    for (int c = 0; c < nt; ++c) {
+                        raw_iq[c] = &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks];
+                        if (use_prepacked_inter) {
+                            pi_ptrs[c] = &pi_buf[e * 8 + c];
+                        } else {
+                            avx512_pack_q8_vec(raw_iq[c], inter_dim, fallback_px[c]);
+                            fb_ptrs[c] = &fallback_px[c];
+                        }
+                    }
+                    if (nt == 1) {
+                        const int tm = (task.n_toks > 1) ? task.multi_tok[0] : task.tok_idx;
+                        const float wt = (task.n_toks > 1) ? task.multi_w[0] : task.weight;
+                        if ((unsigned)tm < (unsigned)batch_m) {
+                            float* dst = out_f32 + (size_t)tm * hidden_dim + r_start;
+                            if (use_prepacked_inter) {
+                                for (int i = 0; i < n_rows; ++i) {
+                                    if (i + 2 < n_rows) _mm_prefetch((const char*)(d_base + (size_t)(i + 2) * d_rb), _MM_HINT_T0);
+                                    float dv = 0.0f;
+                                    cpu_mmvq_row_dot_avx512<1>(d_type, d_base + (size_t)i * d_rb, pi_ptrs, raw_iq, inter_dim, &dv);
+                                    dst[i] += wt * dv;
+                                }
+                            } else {
+                                for (int i = 0; i < n_rows; ++i) {
+                                    float dv = 0.0f;
+                                    cpu_mmvq_row_dot_avx512<1>(d_type, d_base + (size_t)i * d_rb, fb_ptrs, raw_iq, inter_dim, &dv);
+                                    dst[i] += wt * dv;
+                                }
+                            }
+                        }
+                    } else {
+                        float dv[8];
+                        for (int i = 0; i < n_rows; ++i) {
+                            if (i + 2 < n_rows) _mm_prefetch((const char*)(d_base + (size_t)(i + 2) * d_rb), _MM_HINT_T0);
+                            if (use_prepacked_inter) {
+                                cpu_mmvq_row_dot_multi_avx512(d_type, d_base + (size_t)i * d_rb, pi_ptrs, raw_iq, inter_dim, nt, dv);
+                            } else {
+                                cpu_mmvq_row_dot_multi_avx512(d_type, d_base + (size_t)i * d_rb, fb_ptrs, raw_iq, inter_dim, nt, dv);
+                            }
+                            for (int c = 0; c < nt; ++c) {
+                                const int tm = task.multi_tok[c];
+                                if ((unsigned)tm < (unsigned)batch_m) {
+                                    out_f32[(size_t)tm * hidden_dim + r_start + i] += task.multi_w[c] * dv[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                slot.s2_done.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+#endif
+
+    MOECHER_CPU_NOINLINE void run_expert_stages_avx2(JobSlot& slot) {
+        const int n_exp          = slot.n_experts;
+        const int batch_m        = slot.batch_m;
+        const int n_inter_blocks = slot.inter_blocks;
+        const int s1_total       = slot.s1_total;
+        const int32_t g_type     = slot.gate_type;
+        const size_t  g_rb       = slot.gate_row_bytes;
+        const int32_t u_type     = slot.up_type;
+        const size_t  u_rb       = slot.up_row_bytes;
+        const block_q8_1* x_q8   = slot.x_q8_1;
+        const int hidden_dim     = slot.hidden_dim;
+        const size_t x_tok_blks  = (size_t)(hidden_dim / 32);
+        block_q8_1* inter_buf    = (n_exp <= MAX_VERIFY_CPU_EXPERTS) ? inter_q8_1_inline_ : prefill_inter_q8_1_.get();
+
+        while (true) {
+            const int u = slot.s1_next.fetch_add(1, std::memory_order_relaxed);
+            if (u >= s1_total) break;
+            const int e  = u / n_inter_blocks;
+            const int ib = u % n_inter_blocks;
+            const int r0 = ib * 32;
+            const auto& task      = slot.tasks_ptr[e];
+            const uint8_t* g_base = task.gate_ptr + (size_t)r0 * g_rb;
+            const uint8_t* u_base = task.up_ptr   + (size_t)r0 * u_rb;
+            const int nt          = std::clamp((int)task.n_toks, 1, 8);
+
+            for (int c = 0; c < nt; ++c) {
+                const int tidx = (task.n_toks > 1) ? task.multi_tok[c] : task.tok_idx;
+                const block_q8_1* x_tok = x_q8 + (size_t)tidx * x_tok_blks;
+                alignas(32) float gate32[32];
+                alignas(32) float up32[32];
+                for (int i = 0; i < 32; ++i) {
+                    gate32[i] = cpu_mmvq_row_dot(g_type, g_base + (size_t)i * g_rb, x_tok, hidden_dim);
+                    up32[i]   = cpu_mmvq_row_dot(u_type, u_base + (size_t)i * u_rb, x_tok, hidden_dim);
+                }
+                cpu_swiglu_and_q8_1_block32(gate32, up32, &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks + ib]);
+            }
+            slot.s1_done.fetch_add(1, std::memory_order_release);
+        }
+
+        while (slot.s1_done.load(std::memory_order_acquire) < s1_total) {
+            _mm_pause();
+        }
+
         const int s2_total    = slot.s2_total;
         const int32_t d_type  = slot.down_type;
         const size_t  d_rb    = slot.down_row_bytes;
         const int inter_dim   = slot.inter_dim;
         float* out_f32        = slot.out_f32;
 
-        while (true) {
-            const int c = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
-            if (c >= s2_total) break;
-            const int r_start = c * 32;
-            const int r_end   = std::min(r_start + 32, hidden_dim);
-            for (int r = r_start; r < r_end; ++r) {
-                float acc = 0.0f;
+        if (batch_m <= 1) {
+            while (true) {
+                const int c_blk = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
+                if (c_blk >= s2_total) break;
+                const int r_start = c_blk * 32;
+                const int n_rows  = std::min(32, hidden_dim - r_start);
+                alignas(32) float acc32[32] = {0.0f};
                 for (int e = 0; e < n_exp; ++e) {
-                    const uint8_t* d_row = slot.tasks[e].down_ptr + (size_t)r * d_rb;
-                    const block_q8_1* iq8 = &inter_q8_1_[e * (MAX_INTER_DIM / 32)];
-                    acc += slot.tasks[e].weight * cpu_mmvq_row_dot(d_type, d_row, iq8, inter_dim);
+                    const block_q8_1* iq8 = &inter_buf[e * (MAX_INTER_DIM / 32)];
+                    const uint8_t* d_base = slot.tasks_ptr[e].down_ptr + (size_t)r_start * d_rb;
+                    const float wt = slot.tasks_ptr[e].weight;
+                    for (int i = 0; i < n_rows; ++i) {
+                        acc32[i] += wt * cpu_mmvq_row_dot(d_type, d_base + (size_t)i * d_rb, iq8, inter_dim);
+                    }
                 }
-                out_f32[r] = acc;
+                std::memcpy(out_f32 + r_start, acc32, (size_t)n_rows * sizeof(float));
+                slot.s2_done.fetch_add(1, std::memory_order_release);
             }
-            slot.s2_done.fetch_add(1, std::memory_order_release);
+        } else if (batch_m <= 16) {
+            const int m_lim = batch_m;
+            while (true) {
+                const int c_blk = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
+                if (c_blk >= s2_total) break;
+                const int r_start = c_blk * 32;
+                const int n_rows  = std::min(32, hidden_dim - r_start);
+                alignas(32) float acc_m[16][32] = {{0.0f}};
+                for (int e = 0; e < n_exp; ++e) {
+                    const auto& task = slot.tasks_ptr[e];
+                    const int nt = std::clamp((int)task.n_toks, 1, 8);
+                    const uint8_t* d_base = task.down_ptr + (size_t)r_start * d_rb;
+                    for (int c = 0; c < nt; ++c) {
+                        const int tm = (task.n_toks > 1) ? task.multi_tok[c] : task.tok_idx;
+                        const float wt = (task.n_toks > 1) ? task.multi_w[c] : task.weight;
+                        if ((unsigned)tm < (unsigned)m_lim) {
+                            const block_q8_1* iq8 = &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks];
+                            for (int i = 0; i < n_rows; ++i) {
+                                acc_m[tm][i] += wt * cpu_mmvq_row_dot(d_type, d_base + (size_t)i * d_rb, iq8, inter_dim);
+                            }
+                        }
+                    }
+                }
+                for (int m = 0; m < m_lim; ++m) {
+                    std::memcpy(out_f32 + (size_t)m * hidden_dim + r_start, acc_m[m], (size_t)n_rows * sizeof(float));
+                }
+                slot.s2_done.fetch_add(1, std::memory_order_release);
+            }
+        } else {
+            while (true) {
+                const int c_blk = slot.s2_next.fetch_add(1, std::memory_order_relaxed);
+                if (c_blk >= s2_total) break;
+                const int r_start = c_blk * 32;
+                const int n_rows  = std::min(32, hidden_dim - r_start);
+                for (int m = 0; m < batch_m; ++m) {
+                    std::memset(out_f32 + (size_t)m * hidden_dim + r_start, 0, (size_t)n_rows * sizeof(float));
+                }
+                for (int e = 0; e < n_exp; ++e) {
+                    const auto& task = slot.tasks_ptr[e];
+                    const int nt = std::clamp((int)task.n_toks, 1, 8);
+                    const uint8_t* d_base = task.down_ptr + (size_t)r_start * d_rb;
+                    for (int c = 0; c < nt; ++c) {
+                        const int tm = (task.n_toks > 1) ? task.multi_tok[c] : task.tok_idx;
+                        const float wt = (task.n_toks > 1) ? task.multi_w[c] : task.weight;
+                        if ((unsigned)tm < (unsigned)batch_m) {
+                            const block_q8_1* iq8 = &inter_buf[e * (MAX_INTER_DIM / 32) + c * n_inter_blocks];
+                            float* dst = out_f32 + (size_t)tm * hidden_dim + r_start;
+                            for (int i = 0; i < n_rows; ++i) {
+                                dst[i] += wt * cpu_mmvq_row_dot(d_type, d_base + (size_t)i * d_rb, iq8, inter_dim);
+                            }
+                        }
+                    }
+                }
+                slot.s2_done.fetch_add(1, std::memory_order_release);
+            }
         }
+    }
+
+    void run_expert_stages(JobSlot& slot, int tid_slot) {
+#if MOECHER_ENABLE_AVX512_VNNI
+        if (has_avx512_vnni_) {
+            run_expert_stages_avx512(slot, tid_slot);
+            return;
+        }
+#endif
+        (void)tid_slot;
+        run_expert_stages_avx2(slot);
     }
 
     void run_memcpy_stage(JobSlot& slot) {
@@ -1010,36 +2176,42 @@ private:
         }
     }
 
-    void worker_loop() {
+    void worker_loop(int tid_slot) {
         uint64_t last_ep = 0;
         uint32_t spin = 0;
+        auto spin_start = std::chrono::steady_clock::now();
         while (!stop_.load(std::memory_order_relaxed)) {
             uint64_t ep = epoch_.load(std::memory_order_acquire);
             if (ep == last_ep) {
-                if (++spin < 1000000u) {
-                    _mm_pause();
-                } else {
-                    // Idle for > ~10 ms: park on condition variable (0% idle CPU usage)
-                    sleeping_workers_.fetch_add(1, std::memory_order_release);
-                    {
-                        std::unique_lock<std::mutex> lk(cv_mtx_);
-                        cv_.wait(lk, [&]() {
-                            return stop_.load(std::memory_order_relaxed) ||
-                                   epoch_.load(std::memory_order_acquire) != last_ep;
-                        });
+                _mm_pause();
+                if ((++spin & 8191u) == 0u) {
+                    const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - spin_start).count();
+                    if (idle_ms >= 100) {
+                        // Idle for >= 100 ms (past DFlash2 draft + inter-step gaps): park on condition variable (0% idle CPU)
+                        sleeping_workers_.fetch_add(1, std::memory_order_release);
+                        {
+                            std::unique_lock<std::mutex> lk(cv_mtx_);
+                            cv_.wait(lk, [&]() {
+                                return stop_.load(std::memory_order_relaxed) ||
+                                       epoch_.load(std::memory_order_acquire) != last_ep;
+                            });
+                        }
+                        sleeping_workers_.fetch_sub(1, std::memory_order_release);
+                        spin = 0;
+                        spin_start = std::chrono::steady_clock::now();
                     }
-                    sleeping_workers_.fetch_sub(1, std::memory_order_release);
-                    spin = 0;
                 }
                 continue;
             }
             spin = 0;
+            spin_start = std::chrono::steady_clock::now();
             last_ep = ep;
             if (stop_.load(std::memory_order_relaxed)) break;
 
             JobSlot& slot = slots_[ep & (RING_SLOTS - 1)];
             if (slot.mode == Mode::COMPUTE_EXPERTS) {
-                run_expert_stages(slot);
+                run_expert_stages(slot, tid_slot);
             } else if (slot.mode == Mode::MEMCPY_GATHER) {
                 run_memcpy_stage(slot);
             } else {
@@ -1049,6 +2221,7 @@ private:
     }
 
     int n_threads_ = 1;
+    bool has_avx512_vnni_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     alignas(64) std::atomic<uint64_t> epoch_{0};
@@ -1057,7 +2230,21 @@ private:
     std::condition_variable           cv_;
 
     JobSlot                  slots_[RING_SLOTS];
-    alignas(64) block_q8_1   inter_q8_1_[MAX_CPU_EXPERTS * (MAX_INTER_DIM / 32)];
+#if MOECHER_ENABLE_AVX512_VNNI
+    alignas(64) Avx512PackedQ8              packed_x_[8];
+    alignas(64) block_q8_1                  inter_q8_1_inline_[MAX_VERIFY_CPU_EXPERTS * (MAX_INTER_DIM / 32)];
+    alignas(64) Avx512PackedInter           packed_inter_inline_[MAX_VERIFY_CPU_EXPERTS][8];
+    alignas(64) Avx512PackedQ8              thread_px_[32][8];
+    std::unique_ptr<block_q8_1[]>           prefill_inter_q8_1_;
+    std::unique_ptr<Avx512PackedInter[]>    prefill_packed_inter_;
+    std::unique_ptr<Avx512PackedHidden[]>   prefill_px_;
+    std::vector<int32_t>                    prefill_pack_tok_ids_;
+    std::vector<uint16_t>                   prefill_task_px_idx_;
+    std::vector<int16_t>                    prefill_tok_to_px_;
+#else
+    alignas(64) block_q8_1                  inter_q8_1_inline_[MAX_VERIFY_CPU_EXPERTS * (MAX_INTER_DIM / 32)];
+    std::unique_ptr<block_q8_1[]>           prefill_inter_q8_1_;
+#endif
 };
 
 } // namespace cpu_moe

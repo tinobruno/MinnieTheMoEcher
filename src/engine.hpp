@@ -7,6 +7,7 @@
 #include "cpu/cpu_moe_experts.hpp"
 #include "expert_loader.hpp"
 #include "speculative.hpp"
+#include "qwen4_dflash2.hpp"
 #include "tokenizer.hpp"
 #include "multimodal.hpp"
 #include "zdb.hpp"
@@ -1878,13 +1879,21 @@ public:
 
         if (cfg_.is_qwen4_exp()) {
             enable_batched_prefill_ = true;
-            enable_spec_ = false;
-            default_enable_spec_ = false;
+            const char* env_no_spec = std::getenv("MOECHER_NO_SPEC");
+            const bool q4_spec_on = !(env_no_spec && env_no_spec[0] == '1');
+            enable_spec_ = q4_spec_on;
+            default_enable_spec_ = q4_spec_on;
             enable_mtp_ = false;
             default_enable_mtp_ = false;
-            enable_pld_ = false;
-            default_enable_pld_ = false;
+            enable_pld_ = q4_spec_on;
+            default_enable_pld_ = q4_spec_on;
             if (!load_qwen4_exp(manifest, base_dir, max_vram_gb, dram_cache_gb)) return false;
+            if (!qwen4_state_ || !qwen4_state_->spec_rollback_ready) {
+                enable_spec_ = false;
+                default_enable_spec_ = false;
+                enable_pld_ = false;
+                default_enable_pld_ = false;
+            }
             has_vision_ = false;
             vision_tower_cfg_.available = false;
             if (enable_vision_ && manifest.contains("mmproj_gguf") && manifest["mmproj_gguf"].is_string()) {
@@ -4583,7 +4592,7 @@ public:
 
             // Check if currently generating inside a tool call block (only needed when speculative drafting is active)
             bool in_tool_call = false;
-            if ((cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron()) && enable_spec_) {
+            if ((cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron() || cfg_.is_qwen4_exp()) && enable_spec_) {
                 size_t last_tc_open = generated_text.rfind("<tool_call>");
                 if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<tool_calls>");
                 if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<|tool call begin|>");
@@ -4600,6 +4609,332 @@ public:
                     if (last_tc_close == std::string::npos || last_tc_close < last_tc_open) {
                         in_tool_call = true;
                     }
+                }
+            }
+
+            // 2a. Qwen3.8-Flash-Next (qwen4exp) Parallel Block-Diffusion (DFlash2) + PLD Speculative Loop
+            //     Supports BOTH visible content AND <think> reasoning, plus lossless greedy (temp=0) & stochastic (temp>0) verification!
+            const bool qwen4_think_budget_ok = !in_think_block || (max_thinking_tokens <= 0) || (thinking_tokens_generated + 8 < max_thinking_tokens);
+            const bool qwen4_content_budget_ok = in_think_block || (content_tokens_generated + 2 < max_tokens);
+            const bool qwen4_allow_draft = cfg_.is_qwen4_exp() && enable_spec_ && qwen4_state_ && qwen4_state_->spec_rollback_ready &&
+                                           !in_tool_call && qwen4_think_budget_ok && qwen4_content_budget_ok &&
+                                           (position + QWEN4_SPEC_MAX_M + 1 < cfg_.max_seq_len) && !g_stop_requested.load();
+
+            if (qwen4_allow_draft) {
+                auto& st = *qwen4_state_;
+                if (!emit_token_cpu(next_token, t)) {
+                    finish_reason = "stop";
+                    break;
+                }
+
+                std::vector<int> cand_tokens;
+                cand_tokens.reserve(QWEN4_SPEC_MAX_M);
+                cand_tokens.push_back(next_token);
+
+                int32_t sel_cand_ids[7 * 16] = {0};
+                float   sel_q_probs[7 * 16]  = {0.0f};
+                bool    used_dflash2 = false;
+
+                if (st.dflash2.loaded) {
+                    const float draft_top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.95f;
+                    const float draft_min_p = (min_p > 0.0f) ? min_p : 0.0f;
+                    auto td0 = std::chrono::steady_clock::now();
+                    st.dflash2.propose_block(
+                        next_token,
+                        position,
+                        st.token_embd_type,
+                        st.h_token_embd,
+                        st.token_embd_row_bytes,
+                        st.output_type,
+                        st.d_output,
+                        cfg_.vocab_size,
+                        temperature,
+                        draft_top_p,
+                        draft_min_p,
+                        rng_,
+                        buf_logits_batch_.f32(),
+                        cand_tokens,
+                        sel_cand_ids,
+                        sel_q_probs,
+                        main_stream_);
+                    auto td1 = std::chrono::steady_clock::now();
+                    total_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+                    used_dflash2 = (cand_tokens.size() > 1);
+                } else if (enable_pld_ && !history.empty()) {
+                    auto td0 = std::chrono::steady_clock::now();
+                    // Require >= 3-gram match (with up to 5-gram lookback) so non-matching fresh generation stays on the 45 tok/s zero-sync 1-token path!
+                    std::vector<int> pld_cands = PromptLookupDrafter::draft(history, 4, 5, 3);
+                    for (int tok : pld_cands) {
+                        if ((!in_think_block || think_block_ended) && (tok == think_start_id || tok == think_end_id)) {
+                            break;
+                        }
+                        if ((int)cand_tokens.size() >= QWEN4_SPEC_MAX_M) break;
+                        cand_tokens.push_back(tok);
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    total_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+                }
+
+                // Clamp drafted length to remaining max_tokens (in content mode) and physical max_seq_len
+                if (!in_think_block) {
+                    const int rem_content = std::max(1, max_tokens - content_tokens_generated);
+                    if ((int)cand_tokens.size() > rem_content) {
+                        cand_tokens.resize((size_t)rem_content);
+                    }
+                }
+                while (cand_tokens.size() > 1 && (int)(position + cand_tokens.size()) >= cfg_.max_seq_len) {
+                    cand_tokens.pop_back();
+                }
+
+                const int M = (int)cand_tokens.size();
+                if (M >= 2) {
+                    auto tv0 = std::chrono::steady_clock::now();
+                    forward_verify_batch_qwen4_exp(cand_tokens.data(), position, M);
+
+                    if (current_rep_penalty_ > 1.0f) {
+                        apply_repetition_penalty_to_batch(
+                            buf_logits_batch_.f32(), M, history, in_think_block, content_start_history_idx,
+                            cand_tokens.data() + 1);
+                    }
+
+                    // Determine per-batch special token masks matching single-token decode rules
+                    int m0 = -1, m1 = -1, m2 = -1, m3 = -1;
+                    if (!in_think_block || think_block_ended) {
+                        m0 = think_start_id;
+                        m1 = think_end_id;
+                        if (disallow_tool_calls_) {
+                            m2 = tool_call_start_id;
+                            m3 = dsml_begin_id;
+                        } else if (!has_non_ws_content && content_tokens_generated < 6) {
+                            m2 = cfg_.eos_token_id;
+                            m3 = (eos2_id >= 0) ? eos2_id : im_end_id;
+                        }
+                    } else {
+                        m0 = cfg_.eos_token_id;
+                        m1 = eos2_id;
+                        m2 = im_end_id;
+                        if (thinking_tokens_generated < 1) m3 = think_end_id;
+                    }
+
+                    const float inv_temp = (temperature > 0.0f) ? (1.0f / std::max(temperature, 1e-5f)) : 0.0f;
+                    qwen4_spec_topk64_lse_batchM_cuda(
+                        buf_logits_batch_.f32(),
+                        cfg_.vocab_size,
+                        M,
+                        m0, m1, m2, m3,
+                        st.d_scratch_dev[0],
+                        st.d_spec_verify_out->top_vals,
+                        st.d_spec_verify_out->top_ids,
+                        st.d_spec_verify_out->row_max,
+                        st.d_spec_verify_out->row_sum_exp,
+                        inv_temp,
+                        main_stream_);
+                    CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+
+                    auto tv1 = std::chrono::steady_clock::now();
+                    total_verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+
+                    const int num_verify = M - 1;
+                    int accepted    = 0;
+                    int bonus_token = -1;
+                    bool hit_stop_during_accept = false;
+                    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+
+                    auto is_stop_or_delim = [&](int tok) -> bool {
+                        if (!in_think_block) {
+                            if (tok == cfg_.eos_token_id || (eos2_id >= 0 && tok == eos2_id) || (im_end_id >= 0 && tok == im_end_id)) return true;
+                            if (content_tokens_generated > 0 && (tok == user_id || tok == asst_id)) return true;
+                            if (content_tokens_generated > 0 && !custom_stop_ids.empty() &&
+                                std::find(custom_stop_ids.begin(), custom_stop_ids.end(), tok) != custom_stop_ids.end()) return true;
+                        }
+                        return false;
+                    };
+
+                    // Helper to build filtered & renormalized target distribution over top-64 candidates for row k
+                    auto build_target_dist = [&](int row_k, float p_out[64], int32_t id_out[64], int& n_supp) {
+                        const float*   tv = st.h_spec_verify_out->top_vals + row_k * 64;
+                        const int32_t* ti = st.h_spec_verify_out->top_ids  + row_k * 64;
+                        const int eff_k   = (top_k > 0) ? std::min(top_k, 64) : 64;
+                        const float eff_top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.95f;
+                        const float eff_min_p = (min_p > 0.0f) ? min_p : 0.0f;
+                        const float g_max = st.h_spec_verify_out->row_max[row_k];
+                        const float g_sum = std::max(st.h_spec_verify_out->row_sum_exp[row_k], 1e-20f);
+
+                        float raw_p[64];
+                        int cnt = 0;
+                        for (int j = 0; j < eff_k; ++j) {
+                            if (tv[j] <= -1e25f || ti[j] < 0 || ti[j] >= cfg_.vocab_size) break;
+                            raw_p[cnt] = std::exp((tv[j] - g_max) * inv_temp) / g_sum;
+                            id_out[cnt] = ti[j];
+                            cnt++;
+                        }
+                        if (cnt == 0) {
+                            p_out[0]  = 1.0f;
+                            id_out[0] = (ti[0] >= 0 && ti[0] < cfg_.vocab_size) ? ti[0] : 0;
+                            n_supp    = 1;
+                            return;
+                        }
+                        const float p0_floor = raw_p[0] * eff_min_p;
+                        float cum = 0.0f;
+                        int keep = 0;
+                        for (int j = 0; j < cnt; ++j) {
+                            if (j > 0 && eff_min_p > 0.0f && raw_p[j] < p0_floor) break;
+                            p_out[keep] = raw_p[j];
+                            cum += raw_p[j];
+                            keep++;
+                            if (cum >= eff_top_p) break;
+                        }
+                        if (keep <= 0) keep = 1;
+                        float renorm = 0.0f;
+                        for (int j = 0; j < keep; ++j) renorm += p_out[j];
+                        const float inv_r = (renorm > 0.0f) ? (1.0f / renorm) : 1.0f;
+                        for (int j = 0; j < keep; ++j) p_out[j] *= inv_r;
+                        n_supp = keep;
+                    };
+
+                    if (temperature <= 0.0f) {
+                        for (int k = 0; k < num_verify; ++k) {
+                            const int pred_k     = st.h_spec_verify_out->top_ids[k * 64 + 0];
+                            const int draft_cand = cand_tokens[k + 1];
+                            const bool allow_think_tok = in_think_block && !think_block_ended;
+                            if (pred_k == draft_cand &&
+                                (allow_think_tok || (pred_k != think_start_id && pred_k != think_end_id)))
+                            {
+                                if (is_stop_or_delim(draft_cand)) {
+                                    bonus_token = draft_cand;
+                                    break;
+                                }
+                                accepted++;
+                                const bool was_in_think = in_think_block;
+                                if (!emit_token_cpu(draft_cand, t)) {
+                                    finish_reason = "stop";
+                                    hit_stop_during_accept = true;
+                                    break;
+                                }
+                                if ((was_in_think && !in_think_block) || (!in_think_block && content_tokens_generated >= max_tokens)) {
+                                    break;
+                                }
+                            } else {
+                                bonus_token = pred_k;
+                                break;
+                            }
+                        }
+                        if (!hit_stop_during_accept && bonus_token < 0) {
+                            bonus_token = st.h_spec_verify_out->top_ids[accepted * 64 + 0];
+                        }
+                    } else {
+                        for (int k = 0; k < num_verify; ++k) {
+                            float   p_supp[64];
+                            int32_t id_supp[64];
+                            int     n_supp = 0;
+                            build_target_dist(k, p_supp, id_supp, n_supp);
+
+                            const int draft_cand = cand_tokens[k + 1];
+                            float p_draft = 0.0f;
+                            for (int j = 0; j < n_supp; ++j) {
+                                if (id_supp[j] == draft_cand) { p_draft = p_supp[j]; break; }
+                            }
+                            float q_draft = 1.0f;
+                            if (used_dflash2) {
+                                q_draft = 0.0f;
+                                for (int j = 0; j < 16; ++j) {
+                                    if (sel_cand_ids[k * 16 + j] == draft_cand) {
+                                        q_draft = sel_q_probs[k * 16 + j];
+                                        break;
+                                    }
+                                }
+                            }
+
+                            const bool allow_think_tok = in_think_block && !think_block_ended;
+                            const bool valid_tok = allow_think_tok || (draft_cand != think_start_id && draft_cand != think_end_id);
+                            const float acc_prob = (valid_tok && p_draft > 0.0f)
+                                ? std::min(1.0f, p_draft / std::max(q_draft, 1e-8f))
+                                : 0.0f;
+
+                            if (acc_prob > 0.0f && (acc_prob >= 1.0f || udist(rng_) < acc_prob)) {
+                                if (is_stop_or_delim(draft_cand)) {
+                                    bonus_token = draft_cand;
+                                    break;
+                                }
+                                accepted++;
+                                const bool was_in_think = in_think_block;
+                                if (!emit_token_cpu(draft_cand, t)) {
+                                    finish_reason = "stop";
+                                    hit_stop_during_accept = true;
+                                    break;
+                                }
+                                if ((was_in_think && !in_think_block) || (!in_think_block && content_tokens_generated >= max_tokens)) {
+                                    break;
+                                }
+                            } else {
+                                // Rejected at k: sample bonus_token from normalized residual max(0, p_k - q_k)!
+                                float res_p[64];
+                                float res_sum = 0.0f;
+                                for (int j = 0; j < n_supp; ++j) {
+                                    const int vid = id_supp[j];
+                                    float qv = 0.0f;
+                                    if (used_dflash2) {
+                                        for (int s = 0; s < 16; ++s) {
+                                            if (sel_cand_ids[k * 16 + s] == vid) { qv = sel_q_probs[k * 16 + s]; break; }
+                                        }
+                                    } else if (vid == draft_cand) {
+                                        qv = 1.0f;
+                                    }
+                                    const float rv = std::max(0.0f, p_supp[j] - qv);
+                                    res_p[j] = rv;
+                                    res_sum += rv;
+                                }
+                                const float* draw_p = (res_sum > 1e-8f) ? res_p : p_supp;
+                                const float  draw_s = (res_sum > 1e-8f) ? res_sum : 1.0f;
+                                const float  u_res  = udist(rng_) * draw_s;
+                                float cdf = 0.0f;
+                                bonus_token = id_supp[n_supp - 1];
+                                for (int j = 0; j < n_supp; ++j) {
+                                    cdf += draw_p[j];
+                                    if (u_res <= cdf) { bonus_token = id_supp[j]; break; }
+                                }
+                                break;
+                            }
+                        }
+                        if (!hit_stop_during_accept && bonus_token < 0) {
+                            float   p_supp[64];
+                            int32_t id_supp[64];
+                            int     n_supp = 0;
+                            build_target_dist(accepted, p_supp, id_supp, n_supp);
+                            const float u_b = udist(rng_);
+                            float cdf = 0.0f;
+                            bonus_token = id_supp[n_supp - 1];
+                            for (int j = 0; j < n_supp; ++j) {
+                                cdf += p_supp[j];
+                                if (u_b <= cdf) { bonus_token = id_supp[j]; break; }
+                            }
+                        }
+                    }
+
+                    spec_cycles++;
+                    spec_drafted  += num_verify;
+                    spec_accepted += accepted;
+
+                    const int commit_len = accepted + 1;
+                    commit_verify_batch_qwen4_exp(position, M, commit_len);
+                    position        += commit_len;
+                    decode_step_idx_ += commit_len;
+
+                    if (hit_stop_during_accept) break;
+                    if (!in_think_block && content_tokens_generated >= max_tokens) {
+                        finish_reason = "length";
+                        break;
+                    }
+                    next_token = bonus_token;
+                    draft_streak = (accepted == 0) ? 0 : std::min(draft_streak + accepted, 6);
+                    continue;
+                } else {
+                    forward_token(next_token, position);
+                    position++;
+                    decode_step_idx_++;
+                    next_token = -1;
+                    draft_streak = 0;
+                    continue;
                 }
             }
 
@@ -6896,36 +7231,52 @@ public:
         return sample_from_logits_ptr(buf_logits_.f32(), temperature, history, step, is_reasoning, top_k, top_p, min_p, content_start_idx);
     }
 
-    void apply_repetition_penalty_to_batch(float* logits_batch, int M, const std::vector<int>& history, bool is_reasoning = true, int content_start_idx = 0) {
+    void apply_repetition_penalty_to_batch(float* logits_batch, int M, const std::vector<int>& history, bool is_reasoning = true, int content_start_idx = 0, const int* step_cands = nullptr) {
         float eff_penalty = current_rep_penalty_;
         if (eff_penalty <= 1.0f || history.empty()) return;
         static int32_t* d_rep_hist = nullptr;
         static int32_t* h_rep_hist = nullptr;
         static const int MAX_REP_HIST = 2048;
         if (!d_rep_hist) {
-            CUDA_CHECK(cudaMalloc(&d_rep_hist, MAX_REP_HIST * sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost((void**)&h_rep_hist, MAX_REP_HIST * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_rep_hist, (MAX_REP_HIST + 16) * sizeof(int32_t)));
+            CUDA_CHECK(cudaMallocHost((void**)&h_rep_hist, (MAX_REP_HIST + 16) * sizeof(int32_t)));
         }
         int hist_len = (int)history.size();
         int prompt_base = std::max(0, prompt_token_count_);
         int start_idx = is_reasoning ? prompt_base : std::max(prompt_base, content_start_idx);
         int available = std::max(0, hist_len - start_idx);
         int n_penalize = std::min(available, MAX_REP_HIST);
-        if (n_penalize > 0) {
+        if (n_penalize > 0 || (step_cands != nullptr && M > 1)) {
             thread_local std::unordered_set<int32_t> seen;
             seen.clear();
-            const int* src_ptr = history.data() + (hist_len - n_penalize);
             int n_unique = 0;
-            for (int i = 0; i < n_penalize; i++) {
-                int32_t tok = src_ptr[i];
-                if (tok >= 0 && seen.insert(tok).second) {
-                    h_rep_hist[n_unique++] = tok;
+            if (n_penalize > 0) {
+                const int* src_ptr = history.data() + (hist_len - n_penalize);
+                for (int i = 0; i < n_penalize; i++) {
+                    int32_t tok = src_ptr[i];
+                    if (tok >= 0 && seen.insert(tok).second) {
+                        h_rep_hist[n_unique++] = tok;
+                    }
+                }
+            }
+            int cand_end_cnt[16] = {0};
+            cand_end_cnt[0] = n_unique;
+            if (step_cands != nullptr && M > 1) {
+                for (int m = 1; m < M && m < 16; ++m) {
+                    const int32_t ctok = step_cands[m - 1];
+                    if (ctok >= 0 && seen.insert(ctok).second) {
+                        h_rep_hist[n_unique++] = ctok;
+                    }
+                    cand_end_cnt[m] = n_unique;
                 }
             }
             if (n_unique > 0) {
                 CUDA_CHECK(cudaMemcpyAsync(d_rep_hist, h_rep_hist, n_unique * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                 for (int m = 0; m < M; m++) {
-                    apply_repetition_penalty_cuda(logits_batch + (size_t)m * cfg_.vocab_size, d_rep_hist, n_unique, eff_penalty, main_stream_);
+                    const int row_cnt = (step_cands != nullptr && m < 16) ? cand_end_cnt[m] : cand_end_cnt[0];
+                    if (row_cnt > 0) {
+                        apply_repetition_penalty_cuda(logits_batch + (size_t)m * cfg_.vocab_size, d_rep_hist, row_cnt, eff_penalty, main_stream_);
+                    }
                 }
             }
         }

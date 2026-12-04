@@ -21,6 +21,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dxgi.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -1175,9 +1176,116 @@ cudaError_t moecher_amd_get_device_properties(cudaDeviceProp* prop, int device) 
     return cudaSuccess;
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+static size_t query_wddm_adapter_used_vram_bytes(size_t hip_total_bytes) {
+    static std::once_flag s_dxgi_once;
+    static wchar_t s_luid_prefix[64] = {0};
+    std::call_once(s_dxgi_once, [hip_total_bytes]() {
+        HMODULE hDxgi = LoadLibraryA("dxgi.dll");
+        if (!hDxgi) return;
+        using CreateDXGIFactory1_t = HRESULT(WINAPI*)(REFIID, void**);
+        auto fnCreate = reinterpret_cast<CreateDXGIFactory1_t>(GetProcAddress(hDxgi, "CreateDXGIFactory1"));
+        if (!fnCreate) return;
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(fnCreate(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return;
+        IDXGIAdapter1* adapter = nullptr;
+        size_t best_diff = static_cast<size_t>(-1);
+        LUID best_luid{};
+        bool found = false;
+        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                if (desc.VendorId == 0x1002 && desc.DedicatedVideoMemory > 0) {
+                    const size_t vmem = static_cast<size_t>(desc.DedicatedVideoMemory);
+                    const size_t diff = (vmem > hip_total_bytes) ? (vmem - hip_total_bytes) : (hip_total_bytes - vmem);
+                    if (!found || diff < best_diff) {
+                        best_diff = diff;
+                        best_luid = desc.AdapterLuid;
+                        found = true;
+                    }
+                }
+            }
+            adapter->Release();
+        }
+        factory->Release();
+        if (found) {
+            std::swprintf(s_luid_prefix, 64, L"luid_0x%08lx_0x%08lx",
+                          static_cast<unsigned long>(best_luid.HighPart),
+                          static_cast<unsigned long>(best_luid.LowPart));
+        }
+    });
+
+    static HMODULE s_pdh = LoadLibraryA("pdh.dll");
+    if (!s_pdh) return 0;
+    using PdhOpenQueryW_t        = long(WINAPI*)(LPCWSTR, DWORD_PTR, HANDLE*);
+    using PdhAddEnglishCounterW_t = long(WINAPI*)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE*);
+    using PdhCollectQueryData_t  = long(WINAPI*)(HANDLE);
+    struct PdhFmtValue {
+        DWORD    CStatus;
+        LONGLONG largeValue;
+    };
+    struct PdhFmtItemW {
+        LPWSTR      szName;
+        PdhFmtValue FmtValue;
+    };
+    using PdhGetFormattedCounterArrayW_t = long(WINAPI*)(HANDLE, DWORD, DWORD*, DWORD*, PdhFmtItemW*);
+    using PdhCloseQuery_t                = long(WINAPI*)(HANDLE);
+
+    static auto fnOpen    = reinterpret_cast<PdhOpenQueryW_t>(GetProcAddress(s_pdh, "PdhOpenQueryW"));
+    static auto fnAdd     = reinterpret_cast<PdhAddEnglishCounterW_t>(GetProcAddress(s_pdh, "PdhAddEnglishCounterW"));
+    static auto fnCollect = reinterpret_cast<PdhCollectQueryData_t>(GetProcAddress(s_pdh, "PdhCollectQueryData"));
+    static auto fnGetArr  = reinterpret_cast<PdhGetFormattedCounterArrayW_t>(GetProcAddress(s_pdh, "PdhGetFormattedCounterArrayW"));
+    static auto fnClose   = reinterpret_cast<PdhCloseQuery_t>(GetProcAddress(s_pdh, "PdhCloseQuery"));
+    if (!fnOpen || !fnAdd || !fnCollect || !fnGetArr || !fnClose) return 0;
+
+    HANDLE hQuery = nullptr;
+    if (fnOpen(nullptr, 0, &hQuery) != 0 || !hQuery) return 0;
+    HANDLE hCounter = nullptr;
+    size_t used_bytes = 0;
+    if (fnAdd(hQuery, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &hCounter) == 0 &&
+        fnCollect(hQuery) == 0) {
+        DWORD buf_sz = 0, item_cnt = 0;
+        constexpr DWORD kPdhFmtLarge = 0x00000400;
+        fnGetArr(hCounter, kPdhFmtLarge, &buf_sz, &item_cnt, nullptr);
+        if (buf_sz > 0 && item_cnt > 0) {
+            std::vector<uint8_t> buf(buf_sz);
+            auto* items = reinterpret_cast<PdhFmtItemW*>(buf.data());
+            if (fnGetArr(hCounter, kPdhFmtLarge, &buf_sz, &item_cnt, items) == 0) {
+                size_t matched_sum = 0;
+                size_t max_any = 0;
+                const size_t pfx_len = std::wcslen(s_luid_prefix);
+                for (DWORD i = 0; i < item_cnt; ++i) {
+                    if (!items[i].szName || items[i].FmtValue.largeValue <= 0) continue;
+                    const size_t val = static_cast<size_t>(items[i].FmtValue.largeValue);
+                    if (val > max_any) max_any = val;
+                    if (pfx_len > 0 && _wcsnicmp(items[i].szName, s_luid_prefix, pfx_len) == 0) {
+                        matched_sum += val;
+                    }
+                }
+                used_bytes = (pfx_len > 0 && matched_sum > 0) ? matched_sum : max_any;
+            }
+        }
+    }
+    fnClose(hQuery);
+    return used_bytes;
+}
+#endif
+
 cudaError_t moecher_amd_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     if (!ensure_runtime_initialized() || !g_hip.hipMemGetInfo) return cudaErrorInitializationError;
-    return map_hip_err(g_hip.hipMemGetInfo(free_bytes, total_bytes));
+    size_t hip_free = 0, hip_total = 0;
+    cudaError_t st = map_hip_err(g_hip.hipMemGetInfo(&hip_free, &hip_total));
+    if (st != cudaSuccess) return st;
+#if defined(_WIN32) || defined(_WIN64)
+    const size_t wddm_used = query_wddm_adapter_used_vram_bytes(hip_total);
+    if (wddm_used > 0) {
+        const size_t phys_free = (hip_total > wddm_used) ? (hip_total - wddm_used) : 0;
+        if (phys_free < hip_free) hip_free = phys_free;
+    }
+#endif
+    if (free_bytes)  *free_bytes  = hip_free;
+    if (total_bytes) *total_bytes = hip_total;
+    return cudaSuccess;
 }
 
 cudaError_t moecher_amd_device_synchronize(void) {
@@ -1276,6 +1384,7 @@ cudaError_t moecher_amd_stream_begin_capture(cudaStream_t stream, cudaStreamCapt
         if (env[0] == '1') return cudaErrorNotSupported;
     }
     if (!ensure_runtime_initialized() || !g_hip.hipStreamBeginCapture) return cudaErrorNotSupported;
+    if (g_hip.hipSetDevice) g_hip.hipSetDevice(0);
     // Pre-compile and pre-resolve any registered modules before HIP stream capture begins
     RegisteredModule* mods = get_modules();
     for (int id = 0; id < MOD_COUNT; ++id) {
@@ -1303,6 +1412,7 @@ cudaError_t moecher_amd_graph_instantiate(cudaGraphExec_t* pGraphExec, cudaGraph
 
 cudaError_t moecher_amd_graph_launch(cudaGraphExec_t graphExec, cudaStream_t stream) {
     if (!ensure_runtime_initialized() || !g_hip.hipGraphLaunch) return cudaErrorNotSupported;
+    if (g_hip.hipSetDevice) g_hip.hipSetDevice(0);
     return map_hip_err(g_hip.hipGraphLaunch(graphExec, stream));
 }
 
