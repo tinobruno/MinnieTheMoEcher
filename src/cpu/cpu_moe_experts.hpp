@@ -67,6 +67,8 @@ using ggml_host::block_q4_1;
 using ggml_host::block_q5_0;
 using ggml_host::block_q5_1;
 using ggml_host::block_q8_0;
+using ggml_host::block_q2_K;
+using ggml_host::block_q3_K;
 using ggml_host::block_q4_K;
 using ggml_host::block_q5_K;
 using ggml_host::block_q6_K;
@@ -668,6 +670,112 @@ static __forceinline float row_dot_bf16_avx2(const uint8_t* row, const block_q8_
     return sumf;
 }
 
+// TY = 0: F32 (Float32 weights)
+static __forceinline float row_dot_f32_avx2(const uint8_t* row, const block_q8_1* x, int n_cols) {
+    const int nb = n_cols / 32;
+    const float* wf = (const float*)row;
+    float sumf = 0.0f;
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d8 = cpu_fp16_to_fp32(x[kbx].data.data.d);
+        __m256 acc = _mm256_setzero_ps();
+        for (int g = 0; g < 4; ++g) {
+            const __m256 w8 = _mm256_loadu_ps(wf + kbx * 32 + g * 8);
+            const __m128i q8 = _mm_loadl_epi64((const __m128i*)(x[kbx].qs + g * 8));
+            const __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+            acc = _mm256_fmadd_ps(w8, qf, acc);
+        }
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        sumf += d8 * _mm_cvtss_f32(s4);
+    }
+    return sumf;
+}
+
+// TY = 10: Q2_K (256 weights per block_q2_K)
+static __forceinline float row_dot_q2_K_avx2(const uint8_t* row, const block_q8_1* x, int n_cols) {
+    const int nb = n_cols / 256;
+    const block_q2_K* bq2 = (const block_q2_K*)row;
+    float sumf = 0.0f;
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d2 = cpu_fp16_to_fp32(bq2[kbx].data.data.d);
+        const float m2 = cpu_fp16_to_fp32(bq2[kbx].data.data.dmin);
+        const block_q8_1* bq8 = x + kbx * 8;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            const uint8_t* q = bq2[kbx].qs + 32 * half_idx;
+            const uint8_t* sc = bq2[kbx].scales + 8 * half_idx;
+            for (int l = 0; l < 4; ++l) {
+                const block_q8_1& xblk = bq8[half_idx * 4 + l];
+                const float d8 = cpu_fp16_to_fp32(xblk.data.data.d);
+                const uint8_t sc0 = sc[2 * l + 0];
+                const uint8_t sc1 = sc[2 * l + 1];
+                const int shift = 2 * l;
+                int dot0 = 0, sum0 = 0, dot1 = 0, sum1 = 0;
+                for (int i = 0; i < 16; ++i) {
+                    const int qv0 = (q[i] >> shift) & 3;
+                    const int qv1 = (q[16 + i] >> shift) & 3;
+                    dot0 += qv0 * (int)xblk.qs[i];
+                    sum0 += (int)xblk.qs[i];
+                    dot1 += qv1 * (int)xblk.qs[16 + i];
+                    sum1 += (int)xblk.qs[16 + i];
+                }
+                sumf_d += d8 * (float)(dot0 * (sc0 & 0x0F) + dot1 * (sc1 & 0x0F));
+                sumf_m += d8 * (float)(sum0 * (sc0 >> 4)   + sum1 * (sc1 >> 4));
+            }
+        }
+        sumf += d2 * sumf_d - m2 * sumf_m;
+    }
+    return sumf;
+}
+
+// TY = 11: Q3_K (256 weights per block_q3_K)
+static __forceinline float row_dot_q3_K_avx2(const uint8_t* row, const block_q8_1* x, int n_cols) {
+    const int nb = n_cols / 256;
+    const block_q3_K* bq3 = (const block_q3_K*)row;
+    float sumf = 0.0f;
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const float d3 = cpu_fp16_to_fp32(bq3[kbx].d);
+        const block_q8_1* bq8 = x + kbx * 8;
+        uint32_t aux[4];
+        std::memcpy(aux, bq3[kbx].scales, 12);
+        uint32_t tmp = aux[2];
+        const uint32_t kmask1 = 0x03030303u;
+        const uint32_t kmask2 = 0x0f0f0f0fu;
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const int8_t* scales = (const int8_t*)aux;
+
+        float block_sum = 0.0f;
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            const uint8_t* q  = bq3[kbx].qs + 32 * half_idx;
+            const uint8_t* hm = bq3[kbx].hmask;
+            for (int l = 0; l < 4; ++l) {
+                const block_q8_1& xblk = bq8[half_idx * 4 + l];
+                const float d8 = cpu_fp16_to_fp32(xblk.data.data.d);
+                const int is0 = 8 * half_idx + 2 * l + 0;
+                const int is1 = 8 * half_idx + 2 * l + 1;
+                const int shift = 2 * l;
+                const uint8_t mbit = (uint8_t)(1u << (4 * half_idx + l));
+                int dot0 = 0, dot1 = 0;
+                for (int i = 0; i < 16; ++i) {
+                    const int qv0 = ((q[i] >> shift) & 3) - ((hm[i] & mbit) ? 0 : 4);
+                    const int qv1 = ((q[16 + i] >> shift) & 3) - ((hm[16 + i] & mbit) ? 0 : 4);
+                    dot0 += qv0 * (int)xblk.qs[i];
+                    dot1 += qv1 * (int)xblk.qs[16 + i];
+                }
+                block_sum += d8 * (float)(dot0 * ((int)scales[is0] - 32) + dot1 * ((int)scales[is1] - 32));
+            }
+        }
+        sumf += d3 * block_sum;
+    }
+    return sumf;
+}
+
 // Dispatch any GGML/GSQ type row dot product against block_q8_1 input vector
 static __forceinline float cpu_mmvq_row_dot(int32_t ggml_type, const uint8_t* row, const block_q8_1* x, int n_cols) {
     switch (ggml_type) {
@@ -680,6 +788,8 @@ static __forceinline float cpu_mmvq_row_dot(int32_t ggml_type, const uint8_t* ro
         case 21: return row_dot_iq3_s_avx2(row, x, n_cols);
         case 20: return row_dot_iq4_nl_avx2(row, x, n_cols);
         case 23: return row_dot_iq4_xs_avx2(row, x, n_cols);
+        case 10: return row_dot_q2_K_avx2(row, x, n_cols);
+        case 11: return row_dot_q3_K_avx2(row, x, n_cols);
         case 12: return row_dot_q4_K_avx2(row, x, n_cols);
         case 13: return row_dot_q5_K_avx2(row, x, n_cols);
         case 14: return row_dot_q6_K_avx2(row, x, n_cols);
@@ -687,6 +797,7 @@ static __forceinline float cpu_mmvq_row_dot(int32_t ggml_type, const uint8_t* ro
         case 8:  return row_dot_q8_0_avx2(row, x, n_cols);
         case 1:  return row_dot_f16_avx2(row, x, n_cols);
         case 30: return row_dot_bf16_avx2(row, x, n_cols);
+        case 0:  return row_dot_f32_avx2(row, x, n_cols);
         default: return 0.0f;
     }
 }

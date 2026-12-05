@@ -396,6 +396,17 @@ if (thinkingEnabled) {
             reasoningEffort.value = (restored !== 'none') ? restored : 'high';
             localStorage.setItem('moecher_reasoning_effort', reasoningEffort.value);
         }
+        const isQw4 = !!(typeof currentModelId === 'string' && currentModelId.toLowerCase().includes('qwen4'));
+        if (isQw4 && tempSlider) {
+            const curT = parseFloat(tempSlider.value);
+            if (!checked && Math.abs(curT - 1.0) < 0.02) {
+                tempSlider.value = '0.70';
+                if (tempVal) tempVal.textContent = '0.70';
+            } else if (checked && Math.abs(curT - 0.7) < 0.02) {
+                tempSlider.value = '1.00';
+                if (tempVal) tempVal.textContent = '1.00';
+            }
+        }
     });
 }
 
@@ -414,7 +425,7 @@ if (reasoningEffort) {
                 localStorage.setItem('moecher_thinking_enabled', 'true');
             }
             if (thinkingBudget) {
-                const presetMap = { low: '1024', medium: '4096', high: '8192' };
+                const presetMap = { low: '1024', medium: '4096', high: '8192', xhigh: '12288', max: '16384' };
                 if (presetMap[val]) {
                     thinkingBudget.value = presetMap[val];
                     localStorage.setItem('moecher_thinking_budget', presetMap[val]);
@@ -7204,7 +7215,8 @@ async function sendMessage(options = {}) {
 
     const isEffortNone = reasoningEffort ? (reasoningEffort.value === 'none') : false;
     const isThinkingChecked = thinkingEnabled ? thinkingEnabled.checked : true;
-    const baseThinking = attachedImg ? false : ((isThinkingChecked && !isEffortNone) || isSecurityAuditTurn);
+    const isQwen4Family = !!(typeof currentModelId === 'string' && currentModelId.toLowerCase().includes('qwen4'));
+    const baseThinking = (attachedImg && !isQwen4Family) ? false : ((isThinkingChecked && !isEffortNone) || isSecurityAuditTurn);
     // Voice prompt speed optimization: disable thinking on the fly for fast conversational responses (unless running a security audit)
     const isVoiceBypassThinking = !isSecurityAuditTurn && wasVoicePrompt && (typeof voiceSettings === 'undefined' || voiceSettings.disableThinkingForVoice !== false);
     const isThinking = isVoiceBypassThinking ? false : baseThinking;
@@ -8438,6 +8450,11 @@ async function sendMessage(options = {}) {
                 max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
                 temperature: turnTemperature,
                 repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
+                ...(isQwen4Family ? {
+                    top_p: isThinking ? 0.95 : 0.80,
+                    top_k: 20,
+                    presence_penalty: isThinking ? 0.0 : 1.5
+                } : {}),
                 stream: true,
                 enable_thinking: isThinking,
                 thinking: {

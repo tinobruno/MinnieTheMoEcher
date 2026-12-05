@@ -115,6 +115,14 @@ static bool inspect_model_manifest(const std::filesystem::path& manifest_file, D
             total_bytes += std::filesystem::file_size(exp_resolved, ec);
         }
     }
+    if (j.contains("ple_bin") && j["ple_bin"].is_string()) {
+        std::string ple_resolved = resolve_manifest_bin_path(base_dir, j["ple_bin"].get<std::string>());
+        if (!ple_resolved.empty()) total_bytes += std::filesystem::file_size(ple_resolved, ec);
+    }
+    if (j.contains("vision_bin") && j["vision_bin"].is_string()) {
+        std::string vis_resolved = resolve_manifest_bin_path(base_dir, j["vision_bin"].get<std::string>());
+        if (!vis_resolved.empty()) total_bytes += std::filesystem::file_size(vis_resolved, ec);
+    }
 
     std::string name = mc.value("model_name", "");
     if (name.empty()) name = mc.value("model_id", "");
@@ -141,7 +149,7 @@ static bool inspect_model_manifest(const std::filesystem::path& manifest_file, D
     out.n_experts = n_routed;
     out.max_seq_len = mc.value("max_seq_len", mc.value("original_seq_len", 32768));
     out.has_vision = mc.value("has_vision", false) || j.contains("visual_config") || mc.contains("vision_config") ||
-                     j.contains("mmproj_gguf") ||
+                     j.contains("vision_bin") || j.contains("mmproj_gguf") ||
                      std::filesystem::exists(base_dir / "vision" / "moecher_manifest.json", ec);
     out.total_weights_gb = (double)total_bytes / (1024.0 * 1024.0 * 1024.0);
     return true;
@@ -597,6 +605,8 @@ int main(int argc, char** argv) {
                 const char* size_label;
             };
             static const DownloadablePkg kPackages[] = {
+                {"qwen4_16g",          "Qwen4 35B-A3B Vision+MTP (IQ2_XXS — 16GB All-VRAM)",   "~17.2 GB"},
+                {"qwen4_q4",           "Qwen4 35B-A3B Vision+MTP (Q4_K — 16GB Hybrid / 24GB)", "~25.5 GB"},
                 {"qwen_13g",           "Qwen 3.8 27B Vision (13GB/16GB GPU & Apple Silicon)", "~13.8 GB"},
                 {"qwen_flash_next",    "Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M 16GB/24GB Hybrid)", "~55.2 GB"},
                 {"nemotron",           "NVIDIA Nemotron 3.5 Lightning (30B-A3B NVFP4 + Vision)", "~21.6 GB"},

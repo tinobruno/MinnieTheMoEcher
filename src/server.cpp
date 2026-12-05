@@ -197,7 +197,7 @@ void rebuild_system_prefix(
         full_prompt_text = custom_full_prompt;
     } else {
         bool is_qwen = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.is_qwen4_exp() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
-        if (g_enable_tools && !resolved_tools.empty()) {
+        if (g_enable_tools && !resolved_tools.empty() && !engine.cfg_.is_qwen4()) {
             full_prompt_text = base_prompt + build_dynamic_tools_prompt(resolved_tools, is_qwen);
         } else {
             full_prompt_text = base_prompt;
@@ -243,7 +243,7 @@ void rebuild_system_prefix(
 
     std::vector<int> prompt = engine.apply_chat_template(default_messages, true, "high", resolved_tools);
 
-    bool is_chatml = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.architecture == ModelArch::QWEN2 || engine.cfg_.is_qwen4_exp() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
+    bool is_chatml = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.architecture == ModelArch::QWEN2 || engine.cfg_.is_qwen4_exp() || engine.cfg_.is_qwen4() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
     int user_start = is_chatml
                          ? engine.tokenizer_.get_token_id("<|im_start|>")
                          : engine.tokenizer_.get_token_id("<｜User｜>");
@@ -302,7 +302,7 @@ static std::vector<int> build_continuation_prompt(
     const auto& tok = engine.tokenizer_;
     std::vector<int> result = engine.turn_kv_snapshot_.tokens;
 
-    bool is_chatml = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.architecture == ModelArch::QWEN2 || engine.cfg_.is_qwen4_exp() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
+    bool is_chatml = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.architecture == ModelArch::QWEN2 || engine.cfg_.is_qwen4_exp() || engine.cfg_.is_qwen4() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
     if (is_chatml) {
         int IM_START = tok.get_token_id("<|im_start|>");
         int IM_END = tok.get_token_id("<|im_end|>");
@@ -314,14 +314,28 @@ static std::vector<int> build_continuation_prompt(
             std::string content = get_message_content_string(msg);
             result.push_back(IM_START);
             if (role == "tool" || role == "function") {
-                auto u_enc = tok.encode("user\n<tool_response>\n" + content + "\n</tool_response>");
-                result.insert(result.end(), u_enc.begin(), u_enc.end());
+                if (engine.cfg_.is_qwen4()) {
+                    auto hdr = tok.encode("tool\n");
+                    auto body_enc = tok.encode_ordinary(content);
+                    result.insert(result.end(), hdr.begin(), hdr.end());
+                    result.insert(result.end(), body_enc.begin(), body_enc.end());
+                } else {
+                    auto u_enc = tok.encode("user\n<tool_response>\n" + content + "\n</tool_response>");
+                    result.insert(result.end(), u_enc.begin(), u_enc.end());
+                }
             } else {
                 if (engine.cfg_.is_nemotron() && enable_thinking && (reasoning_effort == "efficient" || reasoning_effort == "medium" || reasoning_effort == "low")) {
                     content += "\n\n{reasoning effort: efficient}";
                 }
-                auto u_enc = tok.encode("user\n" + content);
-                result.insert(result.end(), u_enc.begin(), u_enc.end());
+                if (engine.cfg_.is_qwen4()) {
+                    auto hdr = tok.encode("user\n");
+                    auto body_enc = tok.encode_ordinary(content);
+                    result.insert(result.end(), hdr.begin(), hdr.end());
+                    result.insert(result.end(), body_enc.begin(), body_enc.end());
+                } else {
+                    auto u_enc = tok.encode("user\n" + content);
+                    result.insert(result.end(), u_enc.begin(), u_enc.end());
+                }
             }
             result.push_back(IM_END);
             result.insert(result.end(), nl.begin(), nl.end());
@@ -329,7 +343,10 @@ static std::vector<int> build_continuation_prompt(
         result.push_back(IM_START);
         auto asst_enc = tok.encode("assistant\n");
         result.insert(result.end(), asst_enc.begin(), asst_enc.end());
-        if (engine.cfg_.is_nemotron()) {
+        if (engine.cfg_.is_qwen4()) {
+            auto th_enc = tok.encode(enable_thinking ? "<think>" : "<think></think>");
+            result.insert(result.end(), th_enc.begin(), th_enc.end());
+        } else if (engine.cfg_.is_nemotron()) {
             if (enable_thinking) {
                 auto th_enc = tok.encode("<think>\n");
                 result.insert(result.end(), th_enc.begin(), th_enc.end());
@@ -459,6 +476,13 @@ static bool check_and_build_continuation(
     }
 
     if (new_msgs.empty()) return false;
+    // On Qwen4, a new `user` turn advances `last_query_index` (stripping prior `<think>` blocks per encoding_qwen4.py),
+    // so only use raw turn-snapshot continuation when continuing tool responses within the same turn or when thinking is off.
+    if (engine.cfg_.is_qwen4() && enable_thinking) {
+        for (const auto& nm : new_msgs) {
+            if (nm.value("role", "") == "user") return false;
+        }
+    }
 
     out_prompt = build_continuation_prompt(engine, new_msgs, enable_thinking, reasoning_effort);
     return true;
@@ -1582,7 +1606,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     g_server_config.reasoning_effort = model_default_effort;
     g_server_config.thinking_budget = model_default_budget > 0 ? model_default_budget : 2048;
     g_server_config.thinking_enabled = model_thinking_enabled;
-    g_server_config.cpu_experts = engine.cfg_.is_qwen4_exp() ? engine.default_enable_cpu_experts_ : false;
+    const bool supports_cpu_exp = engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram());
+    g_server_config.cpu_experts = supports_cpu_exp ? engine.default_enable_cpu_experts_ : false;
     engine.enable_cpu_experts_ = g_server_config.cpu_experts;
     engine.default_enable_cpu_experts_ = g_server_config.cpu_experts;
     engine.enable_anti_loop_ = model_anti_loop;
@@ -1851,8 +1876,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"thinking_budget", g_server_config.thinking_budget},
             {"thinking_enabled", g_server_config.thinking_enabled},
             {"anti_loop", engine.default_enable_anti_loop_},
-            {"supports_cpu_experts", engine.cfg_.is_qwen4_exp()},
-            {"cpu_experts", engine.cfg_.is_qwen4_exp() ? engine.default_enable_cpu_experts_ : false},
+            {"supports_cpu_experts", engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())},
+            {"cpu_experts", (engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())) ? engine.default_enable_cpu_experts_ : false},
             {"tokens_count", engine.system_kv_snapshot_.valid ? engine.system_kv_snapshot_.tokens.size() : 0}
         };
         res.set_content(body.dump(), "application/json");
@@ -1939,8 +1964,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"temperature", g_server_config.temperature >= 0.0f ? g_server_config.temperature : 1.00f},
             {"repetition_penalty", g_server_config.repetition_penalty > 0.0f ? g_server_config.repetition_penalty : 1.00f},
             {"anti_loop", engine.default_enable_anti_loop_},
-            {"supports_cpu_experts", engine.cfg_.is_qwen4_exp()},
-            {"cpu_experts", engine.cfg_.is_qwen4_exp() ? engine.default_enable_cpu_experts_ : false},
+            {"supports_cpu_experts", engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())},
+            {"cpu_experts", (engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())) ? engine.default_enable_cpu_experts_ : false},
             {"tokens_count", engine.system_kv_snapshot_.valid ? engine.system_kv_snapshot_.tokens.size() : 0}
         };
         res.set_content(body.dump(), "application/json");
@@ -2116,13 +2141,15 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             ? "Hybrid Mamba-2 SSM + GQA Attention + Sparse MoE (NVFP4)"
             : (engine.cfg_.is_deepseek_v41()
                 ? "Sparse MoE (15,360 Experts) + Single-Pass Mega-mHC (NVFP4)"
+                : (engine.cfg_.is_qwen4()
+                    ? "Hybrid 30x GDN + 10x QSA Sparse Attention + 256-Expert MoE + PLE + NextN MTP"
                 : (engine.cfg_.is_qwen4_exp()
                     ? "Hybrid GDN + Query-Sparse Attention + 256-Expert MoE + 131K PLE N-Gram"
                     : ((engine.cfg_.architecture == ModelArch::QWEN)
                         ? "DeltaNet Linear Attention + MTP Speculative Decoding"
                     : (model_id.find("coder") != std::string::npos
                         ? "MoE Coder (64 Experts)"
-                        : "Sparse MoE (11,008 Experts) + MLA Latent Attention"))));
+                        : "Sparse MoE (11,008 Experts) + MLA Latent Attention")))));
         json sys_res = get_system_resource_telemetry();
         json rec_sampling = engine.get_model_recommended_sampling();
         json llm_cfg = moecher::tooling::get_llm_provider_settings();
@@ -2228,13 +2255,15 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             ? "Hybrid Mamba-2 SSM + GQA Attention + Sparse MoE (NVFP4)"
             : (engine.cfg_.is_deepseek_v41()
                 ? "Sparse MoE (15,360 Experts) + Single-Pass Mega-mHC (NVFP4)"
+                : (engine.cfg_.is_qwen4()
+                    ? "Hybrid 30x GDN + 10x QSA Sparse Attention + 256-Expert MoE + PLE + NextN MTP"
                 : (engine.cfg_.is_qwen4_exp()
                     ? "Hybrid GDN + Query-Sparse Attention + 256-Expert MoE + 131K PLE N-Gram"
                     : ((engine.cfg_.architecture == ModelArch::QWEN)
                         ? "DeltaNet Linear Attention + MTP Speculative Decoding"
                     : (model_id.find("coder") != std::string::npos
                         ? "MoE Coder (64 Experts)"
-                        : "Sparse MoE (11,008 Experts) + MLA Latent Attention"))));
+                        : "Sparse MoE (11,008 Experts) + MLA Latent Attention")))));
         json sys_res = get_system_resource_telemetry();
         json rec_sampling = engine.get_model_recommended_sampling();
         json llm_cfg = moecher::tooling::get_llm_provider_settings();
@@ -2472,10 +2501,11 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 (engine.cfg_.default_repetition_penalty > 0.0f ? engine.cfg_.default_repetition_penalty :
                 rec.value("repetition_penalty", 1.00f)));
             float repetition_penalty = request.value("repetition_penalty", default_rep);
-            float presence_penalty = request.value("presence_penalty", 0.0f);
+            const bool has_explicit_presence = request.contains("presence_penalty") && !request["presence_penalty"].is_null();
+            float presence_penalty = has_explicit_presence ? request.value("presence_penalty", 0.0f) : -1.0f;
             float frequency_penalty = request.value("frequency_penalty", 0.0f);
-            if (repetition_penalty <= 1.0f && (presence_penalty > 0.0f || frequency_penalty > 0.0f)) {
-                repetition_penalty = 1.0f + std::max(presence_penalty, frequency_penalty) * 0.1f;
+            if (!engine.cfg_.is_qwen4() && repetition_penalty <= 1.0f && ((presence_penalty > 0.0f) || frequency_penalty > 0.0f)) {
+                repetition_penalty = 1.0f + std::max(std::max(0.0f, presence_penalty), frequency_penalty) * 0.1f;
             }
             std::vector<std::string> stop_words;
             if (request.contains("stop")) {
@@ -3183,7 +3213,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 // SSE streaming
                 res.set_chunked_content_provider(
                     "text/event-stream",
-                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn](size_t offset, httplib::DataSink &sink) {
+                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, presence_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn](size_t offset, httplib::DataSink &sink) {
                         if (offset > 0) return false;
                         std::lock_guard<std::mutex> lock(g_engine_mutex);
 
@@ -3434,7 +3464,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                 int eff_max_tokens = std::min(max_tokens, (std::max)(1, (int)(engine.cfg_.max_seq_len - prompt.size() - 1)));
                                 engine.disallow_tool_calls_ = synthesis_only || !g_enable_tools || tools.empty();
                                 engine.generate(prompt, eff_max_tokens, temperature, token_stream_cb, repetition_penalty, req_thinking, req_thinking_tokens, top_p, min_p, top_k,
-                                   d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words);
+                                   d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words, presence_penalty);
                                 engine.disallow_tool_calls_ = false;
 
                                 if (is_tool_handling) {
@@ -4441,7 +4471,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             int eff_max_tokens = std::min(max_tokens, (std::max)(1, (int)(engine.cfg_.max_seq_len - prompt.size() - 1)));
                             engine.disallow_tool_calls_ = synthesis_only || !g_enable_tools || tools.empty();
                             response_text = engine.generate(prompt, eff_max_tokens, temperature, nullptr, repetition_penalty, req_thinking, req_thinking_tokens, top_p, min_p, top_k,
-                                                            d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words);
+                                                            d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words, presence_penalty);
                             engine.disallow_tool_calls_ = false;
                             finish_reason = engine.last_finish_reason_;
 

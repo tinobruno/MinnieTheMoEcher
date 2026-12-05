@@ -4,7 +4,10 @@
 #include "logging.hpp"
 #include "activations.cuh"
 #include "cuda/qwen4_kernels.cuh"
+#include "cuda/qwen4_family_kernels.cuh"
 #include "cpu/cpu_moe_experts.hpp"
+#include "models/qwen4/qwen4_config.hpp"
+#include "models/qwen4/qwen4_chat.hpp"
 #include "expert_loader.hpp"
 #include "speculative.hpp"
 #include "tokenizer.hpp"
@@ -53,6 +56,7 @@ public:
             return cfg_.is_nemotron_bolt() ? "nemotron-3.5-bolt" : "nemotron-3.5-flash";
         }
         if (cfg_.is_qwen4_exp()) { return "qwen3.8-flash-next"; }
+        if (cfg_.is_qwen4()) { return "qwen4-35b-a3b"; }
         if (cfg_.architecture == ModelArch::QWEN2) {
             return "qwen2.5-vl-3b";
         }
@@ -80,6 +84,7 @@ public:
             return cfg_.is_nemotron_bolt() ? "Nemotron 3.5 Bolt" : "Nemotron 3.5 Flash";
         }
         if (cfg_.is_qwen4_exp()) { return "Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M)"; }
+        if (cfg_.is_qwen4()) { return "Qwen4 35B-A3B"; }
         if (cfg_.architecture == ModelArch::QWEN2) {
             return "Qwen 2.5 VL 3B";
         }
@@ -248,6 +253,13 @@ public:
     void reset_all_kv_caches() {
         if (cfg_.is_qwen4_exp()) {
             reset_state_qwen4_exp();
+            cached_tokens_.clear();
+            live_context_tokens_.store(0, std::memory_order_relaxed);
+            argmax_cache_valid_ = false;
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            reset_state_qwen4_family();
             cached_tokens_.clear();
             live_context_tokens_.store(0, std::memory_order_relaxed);
             argmax_cache_valid_ = false;
@@ -964,7 +976,8 @@ public:
             expert_loader_.set_active_device(dev);
             return;
         }
-        if (cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->loaded) {
+        if ((cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->loaded) ||
+            (cfg_.is_qwen4() && qwen4_family_state_ && qwen4_family_state_->loaded)) {
             std::swap(main_stream_, pp_peer_.main_stream_);
             std::swap(main_event_, pp_peer_.main_event_);
             std::swap(cublas_handle_, pp_peer_.cublas_handle_);
@@ -1628,13 +1641,14 @@ public:
 
         // Parse config
         cfg_.from_json(manifest["model_config"]);
-        if (!cfg_.is_qwen4_exp()) {
+        if (!cfg_.is_qwen4_exp() && !cfg_.is_qwen4()) {
             enable_cpu_experts_ = false;
             default_enable_cpu_experts_ = false;
         }
         if (cfg_.is_deepseek_v41()) apply_sampling_defaults_deepseek_v41();
         else if (cfg_.is_deepseek()) apply_sampling_defaults_deepseek();
         else if (cfg_.is_nemotron()) apply_sampling_defaults_nemotron();
+        else if (cfg_.is_qwen4()) apply_sampling_defaults_qwen4_family();
         else if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) apply_sampling_defaults_qwen();
         if (max_seq_len_override > 0) {
             int eff_seq_len = max_seq_len_override;
@@ -1838,7 +1852,7 @@ public:
             gpu_caps_.total_vram_bytes <= 17ULL * 1024 * 1024 * 1024) {
             // Hybrid Linear-Attention / Sparse-KV models (Qwen DeltaNet+FP8 GQA = 32 KB/tok, Nemotron Mamba+GQA, Qwen4-Exp)
             // use only ~512 MB for 16K context on a 16GB GPU, whereas full-GQA BF16 models require 8192 to avoid paging.
-            const bool is_sparse_kv_hybrid = (cfg_.is_qwen() || cfg_.is_qwen4_exp() || cfg_.is_nemotron());
+            const bool is_sparse_kv_hybrid = (cfg_.is_qwen() || cfg_.is_qwen4_exp() || cfg_.is_qwen4() || cfg_.is_nemotron());
             const int target_16gb_ctx = is_sparse_kv_hybrid ? 16384 : 8192;
             if (cfg_.max_seq_len > target_16gb_ctx) {
                 LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to %d (%s KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
@@ -1900,6 +1914,54 @@ public:
                     has_vision_                   = true;
                     LOG_INFO("[Vision] Qwen3.8-Flash-Next Vision Tower enabled (%s, 27 ViT blocks -> 576x%d, on-demand lazy loading).",
                              mmproj_p.filename().string().c_str(), cfg_.hidden_size);
+                }
+            }
+            expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
+            expert_token_counts_.resize(cfg_.num_hidden_layers);
+            for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
+            return true;
+        }
+
+        if (cfg_.is_qwen4()) {
+            enable_batched_prefill_ = true;
+            enable_pld_ = false;
+            default_enable_pld_ = false;
+            enable_tree_mtp_ = false;
+            default_enable_tree_mtp_ = false;
+            if (!load_qwen4_family(manifest, base_dir, max_vram_gb, dram_cache_gb)) return false;
+            const bool mtp_avail = (qwen4_family_state_ && qwen4_family_state_->has_mtp);
+            enable_mtp_ = mtp_avail;
+            default_enable_mtp_ = mtp_avail;
+            enable_spec_ = mtp_avail;
+            default_enable_spec_ = mtp_avail;
+            if (qwen4_family_all_vram()) {
+                enable_cpu_experts_ = false;
+                default_enable_cpu_experts_ = false;
+            }
+            has_vision_ = false;
+            vision_tower_cfg_.available = false;
+            if (enable_vision_) {
+                if (manifest.contains("vision_bin") && manifest["vision_bin"].is_string() &&
+                    manifest.contains("vision_tensors") && manifest["vision_tensors"].is_object()) {
+                    std::filesystem::path vis_p = base_dir / manifest["vision_bin"].get<std::string>();
+                    if (std::filesystem::exists(vis_p)) {
+                        vision_tower_cfg_.available   = true;
+                        vision_tower_cfg_.dense_path  = (base_dir / manifest.value("dense_bin", "resident.bin")).string();
+                        vision_tower_cfg_.vision_bin  = vis_p.string();
+                        vision_tower_cfg_.tensor_map  = manifest["vision_tensors"];
+                        vision_tower_cfg_.output_dim  = cfg_.hidden_size;
+                        has_vision_                   = true;
+                        LOG_INFO("[Vision] Qwen4 Native Vision Tower enabled (%s, 27 ViT blocks -> 576x%d, on-demand lazy loading).",
+                                 vis_p.filename().string().c_str(), cfg_.hidden_size);
+                    }
+                } else if (manifest.contains("mmproj_gguf") && manifest["mmproj_gguf"].is_string()) {
+                    std::filesystem::path mmproj_p = base_dir / manifest["mmproj_gguf"].get<std::string>();
+                    if (std::filesystem::exists(mmproj_p)) {
+                        vision_tower_cfg_.available   = true;
+                        vision_tower_cfg_.mmproj_gguf = mmproj_p.string();
+                        vision_tower_cfg_.output_dim  = cfg_.hidden_size;
+                        has_vision_                   = true;
+                    }
                 }
             }
             expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
@@ -2717,6 +2779,10 @@ public:
             forward_token_qwen4_exp(token_id, position, true);
             return;
         }
+        if (cfg_.is_qwen4()) {
+            forward_token_qwen4_family(token_id, position, true);
+            return;
+        }
         if (graph_captured_) {
             ensure_single_step_host_ring();
             const size_t ring_slot = (h_single_ring_cursor_++) & (H_SINGLE_RING_CAP - 1);
@@ -2747,6 +2813,10 @@ public:
             forward_token_qwen4_exp(token_id, position, do_compute_logits);
             return;
         }
+        if (cfg_.is_qwen4()) {
+            forward_token_qwen4_family(token_id, position, do_compute_logits);
+            return;
+        }
         ensure_single_step_host_ring();
         const size_t ring_slot = (h_single_ring_cursor_++) & (H_SINGLE_RING_CAP - 1);
         int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
@@ -2774,6 +2844,10 @@ public:
     void forward_token_device_body(int token_id, int position, bool do_compute_logits = true) {
         if (cfg_.is_qwen4_exp()) {
             forward_token_qwen4_exp(token_id, position, do_compute_logits);
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            forward_token_qwen4_family(token_id, position, do_compute_logits);
             return;
         }
         int dim = cfg_.hidden_size;
@@ -3007,6 +3081,10 @@ public:
             snapshot_kv_qwen4_exp(snap, tokens);
             return;
         }
+        if (cfg_.is_qwen4()) {
+            snapshot_kv_qwen4_family(snap, tokens);
+            return;
+        }
         snap.tokens = tokens;
         snap.layers.resize(cfg_.num_hidden_layers);
 
@@ -3158,6 +3236,10 @@ public:
         if (!snap.valid) return;
         if (cfg_.is_qwen4_exp()) {
             restore_kv_qwen4_exp(snap);
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            restore_kv_qwen4_family(snap);
             return;
         }
 
@@ -3329,6 +3411,14 @@ public:
         } else if (cfg_.is_qwen4_exp()) {
             if (enable_batched_prefill_ && prefix_tokens.size() > 1) {
                 prefill_prompt_batched_qwen4_exp(prefix_tokens, 0, /*compute_last_logits=*/false);
+            } else {
+                for (size_t i = 0; i < prefix_tokens.size(); i++) {
+                    forward_token_eager(prefix_tokens[i], (int)i, false);
+                }
+            }
+        } else if (cfg_.is_qwen4()) {
+            if (enable_batched_prefill_ && prefix_tokens.size() > 1) {
+                prefill_prompt_batched_qwen4_family(prefix_tokens, 0, /*compute_last_logits=*/false);
             } else {
                 for (size_t i = 0; i < prefix_tokens.size(); i++) {
                     forward_token_eager(prefix_tokens[i], (int)i, false);
@@ -3556,6 +3646,15 @@ public:
                         forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
                     }
                 }
+            } else if (cfg_.is_qwen4()) {
+                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                if (enable_batched_prefill_ && remaining > 1) {
+                    prefill_prompt_batched_qwen4_family(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                } else {
+                    for (size_t i = prefix_len; i < prompt.size(); i++) {
+                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    }
+                }
             } else if (cfg_.is_deepseek_v41()) {
                 size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
@@ -3650,7 +3749,8 @@ public:
                          int visual_start_pos = -1,
                          int visual_num_tokens = 0,
                          bool bypass_prefix_cache = false,
-                         const std::vector<std::string>& stop_words = {}) {
+                         const std::vector<std::string>& stop_words = {},
+                         float presence_penalty = -1.0f) {
         expert_loader_.begin_request_epoch();
         std::vector<int> custom_stop_ids;
         for (const auto& sw : stop_words) {
@@ -3910,6 +4010,15 @@ public:
                         forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
                     }
                 }
+            } else if (cfg_.is_qwen4()) {
+                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                if (enable_batched_prefill_ && remaining > 1) {
+                    prefill_prompt_batched_qwen4_family(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                } else {
+                    for (size_t i = prefix_len; i < prompt.size(); i++) {
+                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    }
+                }
             } else if (cfg_.is_deepseek_v41()) {
                 size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
@@ -3946,7 +4055,7 @@ public:
         active_visual_embeddings_ = nullptr;
         visual_embed_start_pos_ = -1;
         visual_embed_num_tokens_ = 0;
-        if (had_multimodal && cfg_.is_qwen4_exp() && num_gpus_ == 1) {
+        if (had_multimodal && (cfg_.is_qwen4_exp() || cfg_.is_qwen4()) && num_gpus_ == 1) {
             unload_vision_tower();
         }
 
@@ -3995,7 +4104,7 @@ public:
         int tool_call_end_id = tokenizer_.get_token_id("</tool_call>");
         int dsml_begin_id = tokenizer_.get_token_id("<｜tool call begin｜>");
 
-        if (enable_thinking && !had_multimodal) {
+        if (enable_thinking && (!had_multimodal || cfg_.is_qwen4())) {
             int remaining_ctx = (int)cfg_.max_seq_len - (int)prompt.size() - 32;
             if (remaining_ctx < 128) remaining_ctx = 128;
             // Allow up to 65% of remaining KV headroom for <think> so reasoning completes naturally before </think>,
@@ -4012,10 +4121,10 @@ public:
                  think_start_id, think_end_id, cfg_.eos_token_id, eos2_id, user_id, asst_id, max_thinking_tokens);
 
         // Track whether we are inside a <think> block
-        // DeepSeek V3/V4 and Nemotron thinking mode: the chat template appends <think> to the prompt,
-        // so the model starts generation INSIDE the think block.
-        bool in_think_block = enable_thinking && !had_multimodal;
-        if (had_multimodal) {
+        // DeepSeek V3/V4, Nemotron, and Qwen4 thinking mode (including native multimodal thinking on Qwen4):
+        // the chat template appends <think> to the prompt, so the model starts generation INSIDE the think block.
+        bool in_think_block = enable_thinking && (!had_multimodal || cfg_.is_qwen4());
+        if (had_multimodal && !cfg_.is_qwen4()) {
             enable_thinking = false;
             max_thinking_tokens = 0;
             in_think_block = false;
@@ -4024,11 +4133,18 @@ public:
         int content_start_history_idx = in_think_block ? -1 : (int)history.size();
         std::string finish_reason = "length";
 
-        // Set per-request repetition penalty (only apply default if unset / <= 0.0f)
+        // Set per-request repetition & presence penalties
         if (repetition_penalty <= 0.0f) {
             repetition_penalty = cfg_.default_repetition_penalty > 0.0f ? cfg_.default_repetition_penalty : 1.0f;
         }
         current_rep_penalty_ = repetition_penalty;
+        if (presence_penalty >= 0.0f) {
+            current_presence_penalty_ = presence_penalty;
+        } else if (cfg_.is_qwen4()) {
+            current_presence_penalty_ = enable_thinking ? 0.0f : 1.5f;
+        } else {
+            current_presence_penalty_ = (cfg_.default_presence_penalty >= 0.0f) ? cfg_.default_presence_penalty : 0.0f;
+        }
         if (cfg_.is_qwen4_exp() && qwen4_state_) {
             qwen4_state_->greedy_mask_id0 = think_start_id;
             qwen4_state_->greedy_mask_id1 = think_end_id;
@@ -4123,7 +4239,7 @@ public:
             }
 
             std::string token_text = tokenizer_.decode({next_token});
-            int min_thinking_tokens = 1;
+            int min_thinking_tokens = cfg_.is_qwen4() ? 0 : 1;
             if (in_think_block && thinking_tokens_generated >= min_thinking_tokens && (token_text.find("</think>") != std::string::npos || (token_buffer + token_text).find("</think>") != std::string::npos)) {
                 in_think_block = false;
                 think_block_ended = true;
@@ -4272,7 +4388,7 @@ public:
             if (on_token) {
                 on_token("", false); // Signal end of reasoning to stream consumer
             }
-            if (!cfg_.is_deepseek_v41() && !cfg_.is_nemotron()) {
+            if (!cfg_.is_deepseek_v41() && !cfg_.is_nemotron() && !cfg_.is_qwen4()) {
                 std::vector<int> transition_tokens = tokenizer_.encode("\n\n");
                 for (int tok_id : transition_tokens) {
                     track_current_token_ = false; // Synthetic transition tokens not tracked
@@ -4510,7 +4626,7 @@ public:
                     if (im_end_id >= 0) {
                         CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + im_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
-                    int min_thinking_tokens = 1;
+                    int min_thinking_tokens = cfg_.is_qwen4() ? 0 : 1;
                     if (thinking_tokens_generated < min_thinking_tokens && think_end_id >= 0) {
                         CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
@@ -4583,7 +4699,7 @@ public:
 
             // Check if currently generating inside a tool call block (only needed when speculative drafting is active)
             bool in_tool_call = false;
-            if ((cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron()) && enable_spec_) {
+            if ((cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron() || cfg_.is_qwen4()) && enable_spec_) {
                 size_t last_tc_open = generated_text.rfind("<tool_call>");
                 if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<tool_calls>");
                 if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<|tool call begin|>");
@@ -4600,6 +4716,71 @@ public:
                     if (last_tc_close == std::string::npos || last_tc_close < last_tc_open) {
                         in_tool_call = true;
                     }
+                }
+            }
+
+            // 2a. Qwen4 Family Native NextN MTP Speculative Verification (`mtp_k_ = 0` -> auto `1` on <=18GB GPUs; `--mtp-k 1..4` supported)
+            const int eff_qwen4_k = (mtp_k_ > 0) ? std::clamp(mtp_k_, 1, 4) : 1;
+            const bool qwen4_mtp_budget_ok = in_think_block
+                ? (max_thinking_tokens <= 0 || thinking_tokens_generated + eff_qwen4_k + 2 < max_thinking_tokens)
+                : (content_tokens_generated + eff_qwen4_k + 2 < max_tokens);
+            const bool allow_qwen4_mtp = cfg_.is_qwen4() && enable_spec_ && enable_mtp_ &&
+                                         qwen4_family_state_ && qwen4_family_state_->has_mtp && qwen4_family_state_->mtp_R_valid &&
+                                         !in_tool_call && stop_words.empty() &&
+                                         qwen4_mtp_budget_ok &&
+                                         (position + eff_qwen4_k + 3 < cfg_.max_seq_len) && !g_stop_requested.load();
+            if (allow_qwen4_mtp) {
+                if (!emit_token_cpu(next_token, t)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                int draft_toks[4] = {-1, -1, -1, -1};
+                bool dirty_mtp_tail = false;
+                auto td0 = std::chrono::steady_clock::now();
+                const int n_drafted = draft_mtp_tokens_qwen4_family(
+                    next_token, position, eff_qwen4_k,
+                    think_start_id, think_end_id, in_think_block,
+                    eos2_id, im_end_id, draft_toks, dirty_mtp_tail);
+                auto td1 = std::chrono::steady_clock::now();
+                total_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+                if (n_drafted > 0) {
+                    auto tv0 = std::chrono::steady_clock::now();
+                    int n_acc = 0;
+                    int ver_next = -1;
+                    verify_mtp_multi_qwen4_family(
+                        next_token, draft_toks, n_drafted, dirty_mtp_tail, position,
+                        temperature, history, in_think_block,
+                        top_k, top_p, min_p, content_start_history_idx,
+                        think_start_id, think_end_id,
+                        disallow_tool_calls_, tool_call_start_id, tool_call_end_id,
+                        n_acc, ver_next);
+                    auto tv1 = std::chrono::steady_clock::now();
+                    total_verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+
+                    spec_cycles++;
+                    spec_drafted += n_drafted;
+                    spec_accepted += n_acc;
+                    bool stopped_early = false;
+                    for (int j = 0; j < n_acc; ++j) {
+                        if (!emit_token_cpu(draft_toks[j], t)) {
+                            finish_reason = "stop";
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    if (stopped_early) break;
+                    position += (n_acc + 1);
+                    decode_step_idx_ += (n_acc + 1);
+                    next_token = ver_next;
+                    continue;
+                } else {
+                    // Draft token 0 was EOS/control: `d_mtp_R_last` was already consumed at `position - 1`; run normal step for `next_token`
+                    forward_token(next_token, position);
+                    position++;
+                    decode_step_idx_++;
+                    next_token = -1;
+                    continue;
                 }
             }
 
@@ -4979,7 +5160,7 @@ public:
         // Separate reasoning tokens and content tokens
         std::vector<int> reasoning_ids;
         std::vector<int> content_ids;
-        bool is_in_think = (enable_thinking && !had_multimodal);
+        bool is_in_think = (enable_thinking && (!had_multimodal || cfg_.is_qwen4()));
         bool think_already_ended = false;
         for (int id : output_ids) {
             if (think_start_id >= 0 && id == think_start_id) {
@@ -6833,12 +7014,15 @@ public:
 
 #include "models/model_qwen4.inl"
 
+#include "models/qwen4/model_qwen4_family.inl"
+
     // ── Model-Specific Protocol & Chat Templating Dispatchers ────────────────
 
     std::string get_model_default_system_prompt() const {
         if (cfg_.is_deepseek_v41()) return get_default_system_prompt_deepseek_v41();
         if (cfg_.is_deepseek()) return get_default_system_prompt_deepseek_v4();
         if (cfg_.is_nemotron()) return get_default_system_prompt_nemotron();
+        if (cfg_.is_qwen4()) return moecher::qwen4::get_default_system_prompt_qwen4_family();
         if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) return get_default_system_prompt_qwen();
         return "";
     }
@@ -6847,6 +7031,7 @@ public:
         if (cfg_.is_deepseek_v41()) return get_recommended_sampling_deepseek_v41();
         if (cfg_.is_deepseek()) return get_recommended_sampling_deepseek_v4();
         if (cfg_.is_nemotron()) return get_recommended_sampling_nemotron();
+        if (cfg_.is_qwen4()) return moecher::qwen4::get_recommended_sampling_qwen4_family();
         if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) return get_recommended_sampling_qwen();
         return {
             {"temperature", cfg_.default_temperature},
@@ -6872,6 +7057,9 @@ public:
         if (cfg_.is_nemotron()) {
             return format_chat_prompt_nemotron(messages, enable_thinking, reasoning_effort, tools, model_has_vision);
         }
+        if (cfg_.is_qwen4()) {
+            return moecher::qwen4::format_chat_prompt_qwen4_family(tokenizer_, messages, enable_thinking, reasoning_effort, tools, model_has_vision);
+        }
         if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) {
             return format_chat_prompt_qwen(messages, enable_thinking, reasoning_effort, tools, model_has_vision);
         }
@@ -6889,7 +7077,8 @@ public:
 
     // ── Sample from logits ──────────────────────────────────────────────────
 
-    float current_rep_penalty_ = 1.0f;  // Set per-request by generate()
+    float current_rep_penalty_ = 1.0f;       // Set per-request by generate()
+    float current_presence_penalty_ = 0.0f;  // Set per-request by generate() (applied post-</think> per Rule #5)
 
     int sample_token(float temperature, const std::vector<int>& history, int step = 0, bool is_reasoning = true,
                      int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0) {
@@ -6897,8 +7086,9 @@ public:
     }
 
     void apply_repetition_penalty_to_batch(float* logits_batch, int M, const std::vector<int>& history, bool is_reasoning = true, int content_start_idx = 0) {
-        float eff_penalty = current_rep_penalty_;
-        if (eff_penalty <= 1.0f || history.empty()) return;
+        const float eff_penalty = current_rep_penalty_;
+        const float eff_pres    = is_reasoning ? 0.0f : current_presence_penalty_;
+        if ((eff_penalty <= 1.0f && eff_pres <= 0.0f) || history.empty()) return;
         static int32_t* d_rep_hist = nullptr;
         static int32_t* h_rep_hist = nullptr;
         static const int MAX_REP_HIST = 2048;
@@ -6925,7 +7115,13 @@ public:
             if (n_unique > 0) {
                 CUDA_CHECK(cudaMemcpyAsync(d_rep_hist, h_rep_hist, n_unique * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                 for (int m = 0; m < M; m++) {
-                    apply_repetition_penalty_cuda(logits_batch + (size_t)m * cfg_.vocab_size, d_rep_hist, n_unique, eff_penalty, main_stream_);
+                    float* l_m = logits_batch + (size_t)m * cfg_.vocab_size;
+                    if (eff_penalty > 1.0f) {
+                        apply_repetition_penalty_cuda(l_m, d_rep_hist, n_unique, eff_penalty, main_stream_);
+                    }
+                    if (eff_pres > 0.0f) {
+                        moecher::qwen4::qf4_apply_presence_penalty_cuda(l_m, d_rep_hist, n_unique, eff_pres, main_stream_);
+                    }
                 }
             }
         }
@@ -7447,6 +7643,40 @@ public:
             max_comp_entries_max_layer    = max_blocks;
         }
 
+        if (cfg_.is_qwen4() && qwen4_family_state_ && qwen4_family_state_->loaded) {
+            const auto& st = *qwen4_family_state_;
+            const auto& qc = st.qcfg;
+            const size_t clamped_tok = std::min<size_t>(active_tok, (size_t)max_seq);
+            const size_t cr          = std::max<size_t>(1, (size_t)qc.indexer_compress_ratio);
+            const size_t max_blocks  = ((size_t)max_seq + cr - 1) / cr;
+            const size_t act_blocks  = (clamped_tok + cr - 1) / cr;
+            for (const auto& lw : st.layers) {
+                if (lw.is_qsa) {
+                    const size_t kv_layer_alloc = 2 * (size_t)max_seq * st.dims.qsa_kv_dim() * sizeof(uint16_t);
+                    const size_t kv_layer_act   = 2 * clamped_tok * st.dims.qsa_kv_dim() * sizeof(uint16_t);
+                    raw_kv_alloc  += kv_layer_alloc;
+                    raw_kv_active += kv_layer_act;
+
+                    idx_source_layers++;
+                    const size_t idx_layer_alloc = (max_blocks * qc.indexer_head_dim + cr * (qc.indexer_head_dim + 3)) * sizeof(float);
+                    const size_t idx_layer_act   = (act_blocks * qc.indexer_head_dim + (active_tok > 0 ? cr * (qc.indexer_head_dim + 3) : 0)) * sizeof(float);
+                    idx_kv_alloc  += idx_layer_alloc;
+                    idx_kv_active += idx_layer_act;
+                } else {
+                    const size_t s_b = (3 * (size_t)st.dims.gdn_qkv_dim() + (size_t)qc.gdn_v_heads * qc.gdn_v_head_dim * qc.gdn_v_head_dim) * sizeof(float);
+                    ssm_alloc += s_b;
+                    if (active_tok > 0) ssm_active += s_b;
+                }
+            }
+            if (st.has_ple) {
+                const size_t ple_b = (size_t)qc.ple_hist_len() * st.dims.hc_total() * sizeof(float);
+                ssm_alloc += ple_b;
+                if (active_tok > 0) ssm_active += ple_b;
+            }
+            active_comp_entries_max_layer = act_blocks;
+            max_comp_entries_max_layer    = max_blocks;
+        }
+
         size_t rope_alloc = rope_freqs_.size_bytes + rope_freqs_compressed_.size_bytes;
         size_t total_kv_alloc = raw_kv_alloc + comp_kv_alloc + idx_kv_alloc + ssm_alloc;
         size_t total_kv_active = raw_kv_active + comp_kv_active + idx_kv_active + ssm_active;
@@ -7476,6 +7706,13 @@ public:
             kv_dtype = "BF16 QSA + FP32 GDN";
             indexer_top_k = 2048;
             max_attended_per_step = 2051;
+        } else if (cfg_.is_qwen4()) {
+            const int n_qsa = qwen4_family_state_ ? (int)std::count_if(qwen4_family_state_->qcfg.layer_is_qsa.begin(), qwen4_family_state_->qcfg.layer_is_qsa.end(), [](int v){ return v != 0; }) : 10;
+            const int n_gdn = cfg_.num_hidden_layers - n_qsa;
+            kv_arch = "Hybrid " + std::to_string(n_gdn) + "x GDN Linear + " + std::to_string(n_qsa) + "x QSA Sparse Indexer";
+            kv_dtype = "BF16 QSA + FP32 GDN + M-RoPE";
+            indexer_top_k = qwen4_family_state_ ? qwen4_family_state_->qcfg.indexer_budget : 2048;
+            max_attended_per_step = indexer_top_k + 3;
         }
 
         double hit_pct = (prompt_token_count_ > 0)
