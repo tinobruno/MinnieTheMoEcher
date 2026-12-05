@@ -27,10 +27,10 @@ import urllib.error
 
 MODELS = {
     "qwen4_16g": {
-        "name": "Qwen4 35B-A3B Vision + NextN MTP (IQ2_XXS — 16GB All-VRAM Native Pack)",
+        "name": "Qwen4 35B-A3B Vision + NextN MTP (imatrix IQ3_XXS/IQ2_XS — 16GB All-VRAM Native Pack)",
         "repo": "TinoBruno/moecher-qwen4-35b-a3b-16g",
         "official_hf_repo": "Qwen/Qwen4-35B-A3B",
-        "quant_mode": "16g_iq2",
+        "quant_mode": "16g_fast",
         "dir": "qwen4_35b_a3b_16g",
         "files": [
             "moecher_manifest.json",
@@ -38,6 +38,8 @@ MODELS = {
             "generation_config.json",
             "tokenizer.json",
             "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
             "expert_freq.bin",
             "vision.bin",
             "resident.bin",
@@ -57,6 +59,8 @@ MODELS = {
             "generation_config.json",
             "tokenizer.json",
             "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
             "expert_freq.bin",
             "vision.bin",
             "resident.bin",

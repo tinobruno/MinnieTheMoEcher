@@ -1561,6 +1561,342 @@ inline std::string read_file(const std::string& path, int start_line = 1, int en
     }
 }
 
+inline bool is_skipped_search_dir_name(const std::string& dname) {
+    return dname == ".git" || dname == "node_modules" || dname == "target" ||
+           dname == "build" || dname == "__pycache__" || dname == ".venv" ||
+           dname == "venv" || dname == "dist" || dname == ".next" || dname == ".cache";
+}
+
+inline bool has_binary_extension_for_search(const fs::path& p) {
+    std::string ext = p.extension().string();
+    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    static const std::unordered_set<std::string> kBinExts = {
+        ".bin", ".exe", ".dll", ".so", ".dylib", ".lib", ".a", ".obj", ".o", ".pdb",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".pdf",
+        ".zip", ".gz", ".tar", ".7z", ".rar", ".xz", ".zst",
+        ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".wav", ".ogg", ".webm",
+        ".gguf", ".safetensors", ".pt", ".pth", ".onnx", ".pyc", ".class", ".jar"
+    };
+    return kBinExts.count(ext) > 0;
+}
+
+inline std::string format_human_bytes(uintmax_t bytes) {
+    char buf[64];
+    if (bytes < 1024) {
+        std::snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)bytes);
+    } else if (bytes < 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", (double)bytes / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f MB", (double)bytes / (1024.0 * 1024.0));
+    }
+    return std::string(buf);
+}
+
+inline std::string list_directory(const std::string& raw_path = ".", bool recursive = false, int max_entries = 200, const std::string& override_workspace_root = "") {
+    std::string eff_path = raw_path.empty() ? "." : raw_path;
+    if (!moecher::audit::get_active_audit_session_id().empty() && moecher::audit::is_blind_excluded_audit_path(eff_path)) {
+        return "[Error: Path is excluded from blind target repository audit scope: " + eff_path + "]";
+    }
+    fs::path safe_p;
+    std::string err_msg;
+    if (!validate_workspace_path(eff_path, /*is_write=*/false, safe_p, err_msg, override_workspace_root)) {
+        return err_msg;
+    }
+
+    try {
+        std::error_code ec;
+        if (!fs::exists(safe_p, ec)) {
+            return "[Error: Directory does not exist: " + eff_path + "]";
+        }
+        if (fs::is_regular_file(safe_p, ec)) {
+            uintmax_t fsz = fs::file_size(safe_p, ec);
+            return "[Note: '" + eff_path + "' is a file (" + format_human_bytes(ec ? 0 : fsz) + "), not a directory. Call read_file to view its contents.]";
+        }
+        if (!fs::is_directory(safe_p, ec)) {
+            return "[Error: Path is not a directory: " + eff_path + "]";
+        }
+
+        const int clamped_max = std::clamp(max_entries, 10, 500);
+        std::vector<std::string> dirs;
+        std::vector<std::string> files;
+        size_t total_seen = 0;
+
+        if (recursive) {
+            fs::recursive_directory_iterator it(safe_p, fs::directory_options::skip_permission_denied, ec), end_it;
+            for (; it != end_it; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (it.depth() > 8) { it.disable_recursion_pending(); continue; }
+                std::string dname = it->path().filename().string();
+                if (!moecher::audit::get_active_audit_session_id().empty() &&
+                    moecher::audit::is_blind_excluded_audit_path(it->path().generic_string())) {
+                    if (it->is_directory(ec)) it.disable_recursion_pending();
+                    continue;
+                }
+                std::error_code rel_ec;
+                fs::path rel = fs::relative(it->path(), safe_p, rel_ec);
+                std::string disp = (!rel_ec && !rel.empty()) ? rel.generic_string() : dname;
+                if (it->is_directory(ec)) {
+                    if (is_skipped_search_dir_name(dname)) {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    total_seen++;
+                    if ((int)(dirs.size() + files.size()) < clamped_max * 2) {
+                        dirs.push_back(disp + "/");
+                    }
+                } else if (it->is_regular_file(ec)) {
+                    total_seen++;
+                    if ((int)(dirs.size() + files.size()) < clamped_max * 2) {
+                        std::error_code sz_ec;
+                        uintmax_t sz = fs::file_size(it->path(), sz_ec);
+                        files.push_back(disp + " (" + format_human_bytes(sz_ec ? 0 : sz) + ")");
+                    }
+                }
+                if (total_seen >= 5000) break;
+            }
+        } else {
+            fs::directory_iterator it(safe_p, fs::directory_options::skip_permission_denied, ec), end_it;
+            for (; it != end_it; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                std::string dname = it->path().filename().string();
+                if (!moecher::audit::get_active_audit_session_id().empty() &&
+                    moecher::audit::is_blind_excluded_audit_path(it->path().generic_string())) {
+                    continue;
+                }
+                total_seen++;
+                if (it->is_directory(ec)) {
+                    dirs.push_back(dname + "/");
+                } else if (it->is_regular_file(ec)) {
+                    std::error_code sz_ec;
+                    uintmax_t sz = fs::file_size(it->path(), sz_ec);
+                    files.push_back(dname + " (" + format_human_bytes(sz_ec ? 0 : sz) + ")");
+                }
+            }
+        }
+
+        std::sort(dirs.begin(), dirs.end());
+        std::sort(files.begin(), files.end());
+
+        std::ostringstream oss;
+        oss << "Directory: " << eff_path << (recursive ? " (recursive)" : "") << "\n";
+        if (dirs.empty() && files.empty()) {
+            oss << "(empty directory)";
+            return oss.str();
+        }
+        int emitted = 0;
+        for (const auto& d : dirs) {
+            if (emitted >= clamped_max) break;
+            oss << "  [dir]  " << d << "\n";
+            emitted++;
+        }
+        for (const auto& f : files) {
+            if (emitted >= clamped_max) break;
+            oss << "  [file] " << f << "\n";
+            emitted++;
+        }
+        if (total_seen > (size_t)emitted) {
+            oss << "[Showing " << emitted << " of " << total_seen << " entries — pass a more specific subdirectory path for deeper inspection]\n";
+        }
+        return oss.str();
+    } catch (const std::exception& e) {
+        return std::string("[Error listing directory: ") + e.what() + "]";
+    }
+}
+
+inline std::string search_files(
+    const std::string& pattern,
+    const std::string& raw_path = ".",
+    bool is_regex = true,
+    bool case_sensitive = true,
+    int context_lines = 0,
+    int max_results = 80,
+    const std::string& override_workspace_root = "")
+{
+    if (pattern.empty()) return "[Error: Empty search pattern]";
+    std::string eff_path = raw_path.empty() ? "." : raw_path;
+    if (!moecher::audit::get_active_audit_session_id().empty() && moecher::audit::is_blind_excluded_audit_path(eff_path)) {
+        return "[Error: Path is excluded from blind target repository audit scope: " + eff_path + "]";
+    }
+    fs::path safe_p;
+    std::string err_msg;
+    if (!validate_workspace_path(eff_path, /*is_write=*/false, safe_p, err_msg, override_workspace_root)) {
+        return err_msg;
+    }
+
+    try {
+        std::error_code ec;
+        if (!fs::exists(safe_p, ec)) {
+            return "[Error: Path does not exist: " + eff_path + "]";
+        }
+
+        // Normalize GNU grep BRE `\|` alternation into standard ECMAScript `|` when regex mode is active
+        std::string norm_pat = pattern;
+        if (is_regex) {
+            std::string tmp;
+            tmp.reserve(norm_pat.size());
+            for (size_t i = 0; i < norm_pat.size(); ++i) {
+                if (norm_pat[i] == '\\' && i + 1 < norm_pat.size() && norm_pat[i + 1] == '|') {
+                    tmp.push_back('|');
+                    i++;
+                } else {
+                    tmp.push_back(norm_pat[i]);
+                }
+            }
+            norm_pat.swap(tmp);
+        }
+
+        bool use_compiled_regex = false;
+        std::regex compiled_re;
+        if (is_regex) {
+            try {
+                auto flags = std::regex_constants::ECMAScript;
+                if (!case_sensitive) flags |= std::regex_constants::icase;
+                compiled_re = std::regex(norm_pat, flags);
+                use_compiled_regex = true;
+            } catch (...) {
+                // Gracefully fall back to literal substring match if model passed unescaped regex metacharacters
+                use_compiled_regex = false;
+            }
+        }
+
+        std::string lower_pat = pattern;
+        if (!case_sensitive && !use_compiled_regex) {
+            for (char& c : lower_pat) c = (char)std::tolower((unsigned char)c);
+        }
+
+        auto line_matches = [&](const std::string& line) -> bool {
+            if (use_compiled_regex) {
+                return std::regex_search(line, compiled_re);
+            }
+            if (case_sensitive) {
+                return line.find(pattern) != std::string::npos;
+            }
+            std::string low = line;
+            for (char& c : low) c = (char)std::tolower((unsigned char)c);
+            return low.find(lower_pat) != std::string::npos;
+        };
+
+        std::string ws_root_str = get_workspace_directory();
+        fs::path ws_root = ws_root_str.empty() ? (fs::current_path() / "workspace") : fs::path(ws_root_str);
+
+        std::vector<fs::path> target_files;
+        const bool single_file_mode = fs::is_regular_file(safe_p, ec);
+        if (single_file_mode) {
+            target_files.push_back(safe_p);
+        } else if (fs::is_directory(safe_p, ec)) {
+            fs::recursive_directory_iterator it(safe_p, fs::directory_options::skip_permission_denied, ec), end_it;
+            for (; it != end_it; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (it.depth() > 10) { it.disable_recursion_pending(); continue; }
+                std::string dname = it->path().filename().string();
+                if (it->is_directory(ec)) {
+                    if (is_skipped_search_dir_name(dname)) it.disable_recursion_pending();
+                    continue;
+                }
+                if (!it->is_regular_file(ec)) continue;
+                if (has_binary_extension_for_search(it->path())) continue;
+                if (!moecher::audit::get_active_audit_session_id().empty() &&
+                    moecher::audit::is_blind_excluded_audit_path(it->path().generic_string())) {
+                    continue;
+                }
+                std::error_code sz_ec;
+                uintmax_t sz = fs::file_size(it->path(), sz_ec);
+                if (sz_ec || sz == 0 || sz > 8ULL * 1024ULL * 1024ULL) continue;
+                target_files.push_back(it->path());
+                if (target_files.size() >= 4000) break;
+            }
+            std::sort(target_files.begin(), target_files.end());
+        } else {
+            return "[Error: Path is neither a regular file nor a directory: " + eff_path + "]";
+        }
+
+        const int clamped_max = std::clamp(max_results, 5, 200);
+        const int clamped_ctx = std::clamp(context_lines, 0, 5);
+        int total_matches = 0;
+        int files_with_matches = 0;
+        bool hit_cap = false;
+        std::ostringstream oss;
+
+        for (const auto& fp : target_files) {
+            if (hit_cap) break;
+            std::ifstream in(fp, std::ios::binary);
+            if (!in.is_open()) continue;
+
+            // Quick binary-file sniff on first 512 bytes
+            char sniff[512];
+            in.read(sniff, sizeof(sniff));
+            std::streamsize sniff_n = in.gcount();
+            bool has_nul = false;
+            for (std::streamsize k = 0; k < sniff_n; ++k) {
+                if (sniff[k] == '\0') { has_nul = true; break; }
+            }
+            if (has_nul) continue;
+            in.clear();
+            in.seekg(0, std::ios::beg);
+
+            std::vector<std::string> lines;
+            std::string ln;
+            while (std::getline(in, ln)) {
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                lines.push_back(std::move(ln));
+            }
+            if (lines.empty()) continue;
+
+            std::error_code rel_ec;
+            fs::path rel = fs::relative(fp, ws_root, rel_ec);
+            std::string disp = (!rel_ec && !rel.empty() && rel.generic_string().rfind("..", 0) != 0)
+                                   ? rel.generic_string()
+                                   : fp.generic_string();
+
+            bool matched_this_file = false;
+            int last_printed_line = -1;
+            for (int i = 0; i < (int)lines.size(); ++i) {
+                if (!line_matches(lines[i])) continue;
+                total_matches++;
+                if (!matched_this_file) {
+                    matched_this_file = true;
+                    files_with_matches++;
+                }
+                if (total_matches > clamped_max) {
+                    hit_cap = true;
+                    break;
+                }
+                int from_l = std::max(0, i - clamped_ctx);
+                int to_l = std::min((int)lines.size() - 1, i + clamped_ctx);
+                if (clamped_ctx > 0 && last_printed_line >= 0 && from_l > last_printed_line + 1) {
+                    oss << "--\n";
+                }
+                for (int c = std::max(from_l, last_printed_line + 1); c <= to_l; ++c) {
+                    std::string snippet = lines[c];
+                    if (snippet.size() > 240) snippet = snippet.substr(0, 240) + "...";
+                    const char sep = (c == i) ? ':' : '-';
+                    if (single_file_mode) {
+                        oss << (c + 1) << sep << " " << snippet << "\n";
+                    } else {
+                        oss << disp << sep << (c + 1) << sep << " " << snippet << "\n";
+                    }
+                    last_printed_line = c;
+                }
+            }
+        }
+
+        if (total_matches == 0) {
+            return "[No matches found for pattern '" + pattern + "' in " + eff_path + "]";
+        }
+
+        std::ostringstream header;
+        header << "Found " << (hit_cap ? (std::to_string(clamped_max) + "+") : std::to_string(total_matches))
+               << " match(es) across " << files_with_matches << " file(s) in " << eff_path << ":\n"
+               << oss.str();
+        if (hit_cap) {
+            header << "[Showing first " << clamped_max << " matches — refine pattern or specify a file path for more]\n";
+        }
+        return header.str();
+    } catch (const std::exception& e) {
+        return std::string("[Error searching files: ") + e.what() + "]";
+    }
+}
+
 inline std::string write_file(const std::string& path, const std::string& content, bool overwrite = true, const std::string& override_workspace_root = "") {
     if (path.empty()) return "[Error: Empty file path]";
     fs::path safe_p;
@@ -4385,22 +4721,18 @@ inline std::string http_request_native(
 
 inline bool is_media_search_query(const std::string& query) {
     if (query.empty()) return false;
-    std::string q = query;
-    std::transform(q.begin(), q.end(), q.begin(), [](unsigned char c) { return std::tolower(c); });
-    static const std::vector<std::string> kw = {
-        "youtube", "youtu.be", "video", "videos", "song", "songs", "music", "play", "listen",
-        "track", "tracks", "album", "clip", "clips", "audio", "soundtrack", "ost", "theme",
-        "canto", "canzone", "canzoni", "musica", "suona", "ascolta", "videoclip", "trailer",
-        "teaser", "movie", "podcast", "live", "concert", "concerto", "remix", "cover", "lyrics",
-        "testo", "band", "singer", "artist", "cantante", "cantautore", "orchestra", "symphony",
-        "instrumental", "acoustic", "stream", "show", "performance", "discography", "chords",
-        "tab", "vlog", "gameplay", "tutorial", "walkthrough", "scene", "highlight", "highlights",
-        "documentary", "short", "shorts", "official video", "music video", "ep", "lp", "single"
-    };
-    for (const auto& k : kw) {
-        if (q.find(k) != std::string::npos) return true;
+    // Strict word-boundary matching on unambiguous media keywords (matching web/script.js)
+    // so substrings like "bigcountryhomepage.com" ("ep"), "table" ("tab"), or "ObjectInputStream" ("stream")
+    // NEVER hijack web_search into YouTube video playback!
+    try {
+        static const std::regex kMediaRe(
+            R"(\b(?:youtube|youtu\.be|videos?|songs?|music|soundtrack|canto|canzone|canzoni|musica|suona|ascolta|videoclip|trailer|teaser|podcast|concert|concerto|remix|lyrics|cantante|cantautore|orchestra|symphony|discography|chords|vlog|gameplay|music\s+video|official\s+video|play\s+song|play\s+music|play\s+video)\b)",
+            std::regex_constants::ECMAScript | std::regex_constants::icase
+        );
+        return std::regex_search(query, kMediaRe);
+    } catch (...) {
+        return false;
     }
-    return false;
 }
 
 inline RetrievedDocument search_youtube_direct(const std::string& clean_q, int max_results = 3) {
@@ -5505,13 +5837,16 @@ inline std::string canonicalize_and_validate_tool_name(std::string fn_name) {
     else if (fn_name == "search" || fn_name == "google_search") fn_name = "web_search";
     else if (fn_name == "bash" || fn_name == "sh" || fn_name == "shell" || fn_name == "cmd" || fn_name == "exec" || fn_name == "run_command") fn_name = "execute_command";
     else if (fn_name == "read" || fn_name == "view_file" || fn_name == "cat") fn_name = "read_file";
+    else if (fn_name == "ls" || fn_name == "dir" || fn_name == "list_files" || fn_name == "list_dir") fn_name = "list_directory";
+    else if (fn_name == "grep" || fn_name == "grep_search" || fn_name == "ripgrep" || fn_name == "rg" || fn_name == "find_in_files" || fn_name == "search_code") fn_name = "search_files";
     else if (fn_name == "write" || fn_name == "create_file") fn_name = "write_file";
     else if (fn_name == "edit" || fn_name == "modify_file") fn_name = "edit_file";
     else if (fn_name == "set_expression" || fn_name == "avatar_expression" || fn_name == "express_emotion" || fn_name == "minnie_emotion") fn_name = "minnie_express";
 
     bool is_valid_tool_name =
         (fn_name == "web_search" || fn_name == "youtube_search" || fn_name == "fetch_url" ||
-         fn_name == "read_file" || fn_name == "write_file" || fn_name == "edit_file" ||
+         fn_name == "read_file" || fn_name == "list_directory" || fn_name == "search_files" ||
+         fn_name == "write_file" || fn_name == "edit_file" ||
          fn_name == "execute_command" || fn_name == "record_finding" || fn_name == "record_ruled_out" ||
          fn_name == "create_3d_model" || fn_name == "model_3d" || fn_name == "minnie_express" ||
          fn_name.rfind("mcp__", 0) == 0 || fn_name.rfind("tinobruno-", 0) == 0);

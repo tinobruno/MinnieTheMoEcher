@@ -25,7 +25,7 @@ namespace moecher::agentic {
     extern const std::string g_server_instance_id;
 
     nlohmann::json resolve_canonical_tools(const nlohmann::json& tools_input);
-    std::string build_dynamic_tools_prompt(const nlohmann::json& resolved_tools, bool is_qwen = false);
+    std::string build_dynamic_tools_prompt(const nlohmann::json& resolved_tools, bool is_qwen = false, bool emit_schema_block = true);
     std::string update_system_prompt_with_tools(const std::string& original_content, const std::string& tools_system_prompt, bool has_tools);
     bool user_prompt_requests_filesystem_write(const std::string& prompt);
     bool is_security_audit_intent(const std::string& prompt);

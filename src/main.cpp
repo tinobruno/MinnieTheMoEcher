@@ -605,8 +605,8 @@ int main(int argc, char** argv) {
                 const char* size_label;
             };
             static const DownloadablePkg kPackages[] = {
-                {"qwen4_16g",          "Qwen4 35B-A3B Vision+MTP (IQ2_XXS — 16GB All-VRAM)",   "~17.2 GB"},
-                {"qwen4_q4",           "Qwen4 35B-A3B Vision+MTP (Q4_K — 16GB Hybrid / 24GB)", "~25.5 GB"},
+                {"qwen4_16g",          "Qwen4 35B-A3B Vision+MTP (IQ3_XXS/IQ2_XS — 16GB All-VRAM)", "~24.8 GB"},
+                {"qwen4_q4",           "Qwen4 35B-A3B Vision+MTP (Q4_K — 16GB Hybrid / 24GB)",      "~32.1 GB"},
                 {"qwen_13g",           "Qwen 3.8 27B Vision (13GB/16GB GPU & Apple Silicon)", "~13.8 GB"},
                 {"qwen_flash_next",    "Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M 16GB/24GB Hybrid)", "~55.2 GB"},
                 {"nemotron",           "NVIDIA Nemotron 3.5 Lightning (30B-A3B NVFP4 + Vision)", "~21.6 GB"},

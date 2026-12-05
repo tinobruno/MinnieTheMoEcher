@@ -749,7 +749,7 @@ bool load_qwen4_family(
         size_t phys_free = query_true_free_vram_bytes(dev);
         size_t _, cuda_tot = 0;
         CUDA_CHECK(cudaMemGetInfo(&_, &cuda_tot));
-        const size_t all_vram_margin = 128ULL * 1024 * 1024;
+        const size_t all_vram_margin = 32ULL * 1024 * 1024;
         const size_t safety_reserve  = (max_vram_gb <= 0.0f && total_expert_bytes_dev[dev] + all_vram_margin <= phys_free)
             ? all_vram_margin
             : (512ULL * 1024 * 1024);

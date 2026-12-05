@@ -64,6 +64,12 @@ inline std::string trim_outer_ws(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+inline std::string trim_leading_ws(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\n' || s[b] == '\r')) b++;
+    return s.substr(b);
+}
+
 inline std::string dump_python_json(const nlohmann::json& j, int schema_depth = 0) {
     if (j.is_null()) return "null";
     if (j.is_boolean()) return j.get<bool>() ? "true" : "false";
@@ -429,8 +435,9 @@ inline MultimodalPrompt format_chat_prompt_qwen4_family(
                     raw_content = raw_content.substr(0, ts) + raw_content.substr(te + 8);
                 }
             }
+            const bool is_assistant_prefix = (i + 1 == msgs.size() && m.value("prefix", false));
             reasoning_str = trim_outer_ws(reasoning_str);
-            std::string clean_content = trim_outer_ws(raw_content);
+            std::string clean_content = is_assistant_prefix ? trim_leading_ws(raw_content) : trim_outer_ws(raw_content);
 
             segs.push_back({"<think>", true});
             if (!reasoning_str.empty()) {
@@ -446,7 +453,9 @@ inline MultimodalPrompt format_chat_prompt_qwen4_family(
                     if (tc.is_object()) append_qwen4_tool_call_segments(segs, tc);
                 }
             }
-            segs.push_back({"<|im_end|>\n", true});
+            if (!is_assistant_prefix) {
+                segs.push_back({"<|im_end|>\n", true});
+            }
         }
     }
 

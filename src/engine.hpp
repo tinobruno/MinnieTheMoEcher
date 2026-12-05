@@ -4141,7 +4141,8 @@ public:
         if (presence_penalty >= 0.0f) {
             current_presence_penalty_ = presence_penalty;
         } else if (cfg_.is_qwen4()) {
-            current_presence_penalty_ = enable_thinking ? 0.0f : 1.5f;
+            // Qwen4-35B-A3B official generation_config.json uses presence_penalty = 0.0 (1.5 causes severe synonym degeneration at low temp)
+            current_presence_penalty_ = 0.0f;
         } else {
             current_presence_penalty_ = (cfg_.default_presence_penalty >= 0.0f) ? cfg_.default_presence_penalty : 0.0f;
         }
@@ -4425,24 +4426,14 @@ public:
                 break;
             }
 
-            // Hard context limit check: ensure position NEVER reaches or exceeds cfg_.max_seq_len
+            // Hard context limit check: ensure position NEVER reaches or exceeds cfg_.max_seq_len.
+            // IMPORTANT: Do NOT inject closing "\n```\n" fences here! Leaving open code blocks untouched
+            // allows Seamless Context-Limit Auto-Continuation ("prefix": true) to resume mid-line/mid-code!
             if (position + 1 >= cfg_.max_seq_len) {
                 LOG_WARN("[Engine] Physical context limit reached: position %d >= max_seq_len %d (content: %d/%d, think: %d/%d). Stopping generation.",
                          position + 1, cfg_.max_seq_len,
                          content_tokens_generated, max_tokens,
                          thinking_tokens_generated, max_thinking_tokens);
-                if (!in_think_block && !generated_text.empty()) {
-                    size_t code_blocks = 0;
-                    size_t pos = 0;
-                    while ((pos = generated_text.find("```", pos)) != std::string::npos) {
-                        code_blocks++;
-                        pos += 3;
-                    }
-                    if (code_blocks % 2 != 0) {
-                        if (on_token) on_token("\n```\n", false);
-                        generated_text += "\n```\n";
-                    }
-                }
                 finish_reason = "length";
                 break;
             }
@@ -5051,7 +5042,7 @@ public:
                             CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                             argmax_cache_valid_ = false;
                             next_token = sample_token(temperature, history, content_tokens_generated, in_think_block,
-                                                      top_k, top_p, min_p, content_start_history_idx);
+                                                      top_k, top_p, min_p, content_start_history_idx, /*apply_penalties=*/false);
                         }
 
                         position += M;
@@ -5101,7 +5092,7 @@ public:
                             CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                             argmax_cache_valid_ = false;
                             next_token = sample_token(temperature, history, content_tokens_generated, in_think_block,
-                                                      top_k, top_p, min_p, content_start_history_idx);
+                                                      top_k, top_p, min_p, content_start_history_idx, /*apply_penalties=*/false);
                         }
 
                         position += (accepted + 1);
@@ -7081,8 +7072,9 @@ public:
     float current_presence_penalty_ = 0.0f;  // Set per-request by generate() (applied post-</think> per Rule #5)
 
     int sample_token(float temperature, const std::vector<int>& history, int step = 0, bool is_reasoning = true,
-                     int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0) {
-        return sample_from_logits_ptr(buf_logits_.f32(), temperature, history, step, is_reasoning, top_k, top_p, min_p, content_start_idx);
+                     int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0,
+                     bool apply_penalties = true) {
+        return sample_from_logits_ptr(buf_logits_.f32(), temperature, history, step, is_reasoning, top_k, top_p, min_p, content_start_idx, apply_penalties);
     }
 
     void apply_repetition_penalty_to_batch(float* logits_batch, int M, const std::vector<int>& history, bool is_reasoning = true, int content_start_idx = 0) {
@@ -7128,14 +7120,17 @@ public:
     }
 
     int sample_from_logits_ptr(float* logits_ptr, float temperature, const std::vector<int>& history, int step = 0, bool is_reasoning = true,
-                               int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0) {
+                               int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0,
+                               bool apply_penalties = true) {
         int vocab = cfg_.vocab_size;
         static int32_t* h_sample_pin = nullptr;
         if (!h_sample_pin) {
             CUDA_CHECK(cudaMallocHost(&h_sample_pin, sizeof(int32_t)));
         }
 
-        apply_repetition_penalty_to_batch(logits_ptr, 1, history, is_reasoning, content_start_idx);
+        if (apply_penalties) {
+            apply_repetition_penalty_to_batch(logits_ptr, 1, history, is_reasoning, content_start_idx);
+        }
         float eff_penalty = current_rep_penalty_;
         if (eff_penalty > 1.0f) {
             argmax_cache_valid_ = false;

@@ -9902,6 +9902,382 @@ pre > code,
     border-radius: var(--radius-xs);
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+   10. Console Error Click-to-Line, 1-Click Fix & Code Editor Find/Replace
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.preview-error-quickbar.hidden,
+.console-fix-btn.hidden,
+.editor-find-bar.hidden,
+.editor-replace-row.hidden {
+    display: none !important;
+}
+
+.preview-error-quickbar {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 2px;
+    flex-shrink: 0;
+}
+
+.preview-err-jump-pill,
+.preview-err-fix-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+}
+
+.preview-err-jump-pill {
+    background: rgba(242, 139, 130, 0.14);
+    border: 1px solid rgba(242, 139, 130, 0.36);
+    color: #f28b82;
+}
+
+.preview-err-jump-pill:hover {
+    background: rgba(242, 139, 130, 0.24);
+    border-color: rgba(242, 139, 130, 0.6);
+}
+
+.preview-err-fix-pill {
+    background: var(--accent-soft);
+    border: 1px solid rgba(91, 155, 248, 0.36);
+    color: var(--accent);
+    font-family: var(--font-primary);
+}
+
+.preview-err-fix-pill:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+}
+
+.preview-err-jump-pill .material-symbols-outlined,
+.preview-err-fix-pill .material-symbols-outlined {
+    font-size: 13px !important;
+}
+
+/* Console Toolbar & Row Actions */
+.console-toolbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.console-fix-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 25px;
+    padding: 0 9px;
+    border-radius: var(--radius-xs);
+    background: rgba(242, 139, 130, 0.14);
+    border: 1px solid rgba(242, 139, 130, 0.38);
+    color: #f28b82;
+    font-family: var(--font-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+.console-fix-btn .material-symbols-outlined {
+    font-size: 14px;
+}
+
+.console-fix-btn:hover {
+    background: #ef4444;
+    border-color: #ef4444;
+    color: #ffffff;
+}
+
+.console-entry.clickable-loc {
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+}
+
+.console-entry.clickable-loc:hover {
+    background-color: rgba(255, 255, 255, 0.05);
+}
+
+.console-entry.error.clickable-loc:hover {
+    background-color: rgba(242, 139, 130, 0.15);
+}
+
+.console-inline-loc {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    font-weight: 600;
+}
+
+.console-entry-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    padding-left: 6px;
+    flex-shrink: 0;
+    align-self: flex-start;
+}
+
+.console-jump-btn,
+.console-row-fix-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 21px;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.12s ease;
+    white-space: nowrap;
+}
+
+.console-jump-btn {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+}
+
+.console-jump-btn:hover {
+    background: var(--accent-soft);
+    border-color: rgba(91, 155, 248, 0.45);
+    color: var(--accent);
+}
+
+.console-row-fix-btn {
+    background: var(--accent-soft);
+    border: 1px solid rgba(91, 155, 248, 0.35);
+    color: var(--accent);
+    font-family: var(--font-primary);
+}
+
+.console-row-fix-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+}
+
+.console-jump-btn .material-symbols-outlined,
+.console-row-fix-btn .material-symbols-outlined {
+    font-size: 12.5px;
+}
+
+/* Code Editor Find & Replace Bar */
+.editor-btn.active {
+    background: var(--accent-soft) !important;
+    border-color: rgba(91, 155, 248, 0.42) !important;
+    color: var(--accent) !important;
+}
+
+.editor-find-bar {
+    background-color: var(--bg-panel);
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 6px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex-shrink: 0;
+    z-index: 9;
+}
+
+.editor-find-row,
+.editor-replace-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.find-row-spacer {
+    width: 24px;
+    flex-shrink: 0;
+}
+
+.find-input-wrap {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 110px;
+    max-width: 280px;
+    height: 26px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xs);
+    padding: 0 3px 0 8px;
+    gap: 2px;
+    transition: border-color 0.14s ease;
+}
+
+.find-input-wrap:focus-within {
+    border-color: var(--accent);
+}
+
+.find-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+}
+
+.find-input::placeholder {
+    color: var(--text-muted);
+}
+
+.find-opt-btn {
+    height: 20px;
+    min-width: 22px;
+    padding: 0 4px;
+    border-radius: 3px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.12s ease;
+}
+
+.find-opt-btn:hover {
+    color: var(--text-primary);
+    background: var(--surface-hover);
+}
+
+.find-opt-btn.active {
+    background: var(--accent-soft);
+    border-color: rgba(91, 155, 248, 0.42);
+    color: var(--accent);
+}
+
+.find-count-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    min-width: 66px;
+    padding: 0 4px;
+    white-space: nowrap;
+}
+
+.find-count-label.has-error {
+    color: #f28b82;
+}
+
+.find-icon-btn {
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.find-icon-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+}
+
+.find-icon-btn .material-symbols-outlined {
+    font-size: 16px;
+}
+
+.find-action-btn {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-primary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.12s ease;
+}
+
+.find-action-btn:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+}
+
+/* Zero-layout-shift search highlights inside #editor-highlight-code */
+.editor-highlight-layer mark.editor-search-hit {
+    margin: 0;
+    padding: 0;
+    border: none;
+    font: inherit;
+    color: inherit;
+    background: rgba(250, 204, 21, 0.24);
+    border-radius: 2px;
+    box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.42);
+}
+
+.editor-highlight-layer mark.editor-search-hit.current {
+    background: rgba(249, 115, 22, 0.48);
+    box-shadow: 0 0 0 1.5px #fb923c;
+}
+
+[data-theme="light"] .preview-err-jump-pill,
+[data-theme="light"] .console-fix-btn {
+    background: rgba(220, 38, 38, 0.08);
+    border-color: rgba(220, 38, 38, 0.3);
+    color: #dc2626;
+}
+
+[data-theme="light"] .console-fix-btn:hover {
+    background: #dc2626;
+    border-color: #dc2626;
+    color: #ffffff;
+}
+
+[data-theme="light"] .console-entry.clickable-loc:hover {
+    background-color: rgba(0, 0, 0, 0.035);
+}
+
+[data-theme="light"] .console-entry.error.clickable-loc:hover {
+    background-color: rgba(220, 38, 38, 0.11);
+}
+
+[data-theme="light"] .console-jump-btn {
+    background: rgba(0, 0, 0, 0.04);
+}
+
+[data-theme="light"] .editor-highlight-layer mark.editor-search-hit {
+    background: rgba(234, 179, 8, 0.28);
+    box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.45);
+}
+
+[data-theme="light"] .editor-highlight-layer mark.editor-search-hit.current {
+    background: rgba(249, 115, 22, 0.38);
+    box-shadow: 0 0 0 1.5px #ea580c;
+}
+
+
 
 
 

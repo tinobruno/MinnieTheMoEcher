@@ -850,7 +850,7 @@ json resolve_canonical_tools(const json& tools_input) {
             {"type", "function"},
             {"function", {
                 {"name", "read_file"},
-                {"description", "Read file contents from local filesystem."},
+                {"description", "Read file contents from local filesystem (native C++ reader; supports start_line and end_line)."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -859,6 +859,41 @@ json resolve_canonical_tools(const json& tools_input) {
                         {"end_line", {{"type", "integer"}}}
                     }},
                     {"required", json::array({"path"})}
+                }}
+            }}
+        }},
+        {"list_directory", {
+            {"type", "function"},
+            {"function", {
+                {"name", "list_directory"},
+                {"description", "List files and subdirectories in a workspace directory natively in C++ (fast replacement for ls/dir/find)."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}, {"description", "Directory path relative to workspace (default '.')"}}},
+                        {"recursive", {{"type", "boolean"}, {"description", "List subdirectories recursively (default false)"}}},
+                        {"max_entries", {{"type", "integer"}, {"description", "Maximum entries to return (default 200)"}}}
+                    }},
+                    {"required", json::array()}
+                }}
+            }}
+        }},
+        {"search_files", {
+            {"type", "function"},
+            {"function", {
+                {"name", "search_files"},
+                {"description", "Search for a text or regex pattern across workspace files or a specific file natively in C++ (fast replacement for grep/ripgrep). Returns matching file:line snippets."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"pattern", {{"type", "string"}, {"description", "Substring or ECMAScript regex pattern to search for"}}},
+                        {"path", {{"type", "string"}, {"description", "File or directory path relative to workspace (default '.')"}}},
+                        {"is_regex", {{"type", "boolean"}, {"description", "Interpret pattern as regex (default true; falls back to literal match if invalid)"}}},
+                        {"case_sensitive", {{"type", "boolean"}, {"description", "Case-sensitive search (default true)"}}},
+                        {"context_lines", {{"type", "integer"}, {"description", "Surrounding context lines 0..5 (default 0)"}}},
+                        {"max_results", {{"type", "integer"}, {"description", "Maximum matches to return (default 80)"}}}
+                    }},
+                    {"required", json::array({"pattern"})}
                 }}
             }}
         }},
@@ -912,12 +947,12 @@ json resolve_canonical_tools(const json& tools_input) {
             {"type", "function"},
             {"function", {
                 {"name", "create_3d_model"},
-                {"description", "Create and display an interactive 3D model in the 3D Studio using Three.js representation code."},
+                {"description", "Create an interactive 3D mesh/object in Three.js ONLY when the user explicitly asks for a 3D model, 3D scene, or Three.js mesh. NEVER use create_3d_model for 2D Canvas, WebGL/GLSL shaders, or HTML web pages/apps, and NEVER pass placeholder strings."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
                         {"name", {{"type", "string"}, {"description", "Name of the 3D object or model"}}},
-                        {"code", {{"type", "string"}, {"description", "Three.js JavaScript representation code defining function createModel(scene, THREE, inputImage, helpers) { ... }"}}}
+                        {"code", {{"type", "string"}, {"description", "Complete runnable Three.js JavaScript code defining function createModel(scene, THREE, inputImage, helpers) { ... } (never 'placeholder')"}}}
                     }},
                     {"required", json::array({"name", "code"})}
                 }}
@@ -953,7 +988,7 @@ json resolve_canonical_tools(const json& tools_input) {
         std::string s = tools_input.get<std::string>();
         if (s == "default" || s == "all") {
             json arr = json::array();
-            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "minnie_express", "read_file", "write_file", "edit_file", "execute_command"};
+            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "execute_command"};
             for (const auto& name : default_order) {
                 if (name == "execute_command" && (!g_server_exec
 #ifndef ENABLE_UNSAFE_HOST_EXEC
@@ -993,7 +1028,7 @@ json resolve_canonical_tools(const json& tools_input) {
     return json::array();
 }
 
-std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen) {
+std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen, bool emit_schema_block) {
     if (!resolved_tools.is_array() || resolved_tools.empty()) {
         return "";
     }
@@ -1007,7 +1042,9 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen)
     }
 
     std::string prompt = "";
-    if (is_qwen) {
+    if (!emit_schema_block) {
+        prompt += "\n\n";
+    } else if (is_qwen) {
         prompt +=
             "\n\n# Tools\n\n"
             "You may call one or more functions to assist with the user query.\n"
@@ -1058,13 +1095,18 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen)
             "## Output Format Instructions:\n"
             "- Only call tools that are listed in the <tools> schema above. Never invoke write_file or edit_file.\n"
             "- When asked to create, write, or generate code, models, HTML, or scripts, output the full code directly in your response inside markdown code blocks (e.g. ```html, ```javascript, ```python).\n\n";
+    } else {
+        prompt +=
+            "## Agentic Engineering Workflow:\n"
+            "- Prefer native in-engine C++ tools (`list_directory`, `search_files`, `read_file`, `write_file`, `edit_file`) over spawning shell commands (`ls`, `grep`, `sed`, `cat`, `python`, `node`).\n"
+            "- When asked to build or modify a web page or HTML/WebGL application (e.g. `fluid-simulation.html`), write the complete file with `write_file` (or patch specific lines with `edit_file`). Writing or editing an `.html` file automatically renders it in the Live Browser & WebGL2 Preview and returns real V8 JS & GPU GLSL shader diagnostics directly in the tool result — if it reports 0 errors, summarize immediately without running shell syntax-check scripts! If it reports an error, fix that exact line with `edit_file`.\n\n";
     }
 
     bool has_fs_or_exec = false;
     bool has_fetch_or_search = false;
     for (const auto& item : resolved_tools) {
         std::string n = item.value("function", json::object()).value("name", "");
-        if (n == "read_file" || n == "write_file" || n == "edit_file" || n == "execute_command") {
+        if (n == "read_file" || n == "list_directory" || n == "search_files" || n == "write_file" || n == "edit_file" || n == "execute_command") {
             has_fs_or_exec = true;
         }
         if (n == "fetch_url" || n == "web_search" || n == "google_search") {
@@ -1102,8 +1144,9 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen)
 
     if (has_3d) {
         prompt +=
-            "## High-Fidelity Analytic 3D Modeling Instructions:\n"
-            "- When asked to create, model, or reconstruct in 3D (or reconstruct an object from an image), output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }` inside a ```javascript code block (or via `create_3d_model`), adding all meshes to `scene` (never output a full HTML file). Any user-attached image is already directly visible in your vision input and passed as `inputImage` at runtime — NEVER call `fetch_url` on placeholder URLs.\n"
+            "## High-Fidelity Analytic 3D Modeling Instructions (ONLY for 3D / Three.js Requests):\n"
+            "- ONLY use `create_3d_model` (or `function createModel(scene, THREE, inputImage, helpers)`) when the user explicitly asks to model, build, or reconstruct a **3D object/mesh/scene** for 3D Studio. NEVER use `create_3d_model` for 2D Canvas, WebGL/GLSL shaders, or `.html` web pages/simulations, and NEVER pass stub text.\n"
+            "- When reconstructing a 3D object, output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }`, adding all meshes to `scene`. Any user-attached image is already directly visible in your vision input and passed as `inputImage` at runtime — NEVER call `fetch_url` on dummy URLs.\n"
             "- 1. SEMANTIC PART DECOMPOSITION: Never model an object as a single monolithic mesh. Deconstruct the object into its distinct structural and anatomical parts (e.g. for an apple/banana: body, stem, tip/leaf; for a teapot: vessel body, lid, knob, handle, spout; for vehicles/furniture: body, wheels, windows, panels). Model EVERY part as a separate named `THREE.Mesh` — EITHER call `const mesh = helpers.createPart(name, geometry, material, scene)` (which creates and adds the Mesh) OR construct `new THREE.Mesh(geometry, material)` + `scene.add(mesh)`, NEVER both on the same part! Note that all geometry helpers (`createCappedSweep`, `createCappedTube`, `createWatertightLathe`, `createHollowVessel`) return a `THREE.BufferGeometry` directly (`const geo = helpers.createCappedSweep(...)`). Do NOT add flat backdrop/wall planes behind reconstructed objects unless explicitly requested.\n"
             "- 2. PART-SPECIFIC TEXTURES & ROBUST COLOR SAMPLING:\n"
             "  * NEVER blindly stretch the entire input photo across a whole mesh.\n"
@@ -1734,6 +1777,37 @@ void register_agentic_routes(httplib::Server& svr) {
                 output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
             } else {
                 output = moecher::tooling::read_file(path, start_line, end_line, req_max_bytes, "*");
+            }
+        } else if (tool_name == "list_directory") {
+            std::string path = args.value("path", ".");
+            if (path.empty()) path = ".";
+            bool recursive = args.value("recursive", false);
+            int max_entries = args.value("max_entries", 200);
+            if (!is_path_authorized(path)) {
+                resp_data["authorization_required"] = {
+                    {"tool", "list_directory"},
+                    {"path", path}
+                };
+                output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
+            } else {
+                output = moecher::tooling::list_directory(path, recursive, max_entries, "*");
+            }
+        } else if (tool_name == "search_files") {
+            std::string pattern = args.value("pattern", args.value("query", ""));
+            std::string path = args.value("path", ".");
+            if (path.empty()) path = ".";
+            bool is_regex = args.value("is_regex", true);
+            bool case_sensitive = args.value("case_sensitive", true);
+            int context_lines = args.value("context_lines", 0);
+            int max_results = args.value("max_results", 80);
+            if (!is_path_authorized(path)) {
+                resp_data["authorization_required"] = {
+                    {"tool", "search_files"},
+                    {"path", path}
+                };
+                output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
+            } else {
+                output = moecher::tooling::search_files(pattern, path, is_regex, case_sensitive, context_lines, max_results, "*");
             }
         } else if (tool_name == "write_file") {
             std::string path = args.value("path", "");
