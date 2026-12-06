@@ -66,18 +66,19 @@ static constexpr int DEEPSEEK_V41_MOE_INTERMEDIATE = 2304;
 //  Model Config (from manifest)
 // ════════════════════════════════════════════════════════════════════════════════
 
-enum class ModelArch { DEEPSEEK_V4, DEEPSEEK_V41, QWEN, QWEN2, QWEN4_EXP, NEMOTRON_35 };
+enum class ModelArch { DEEPSEEK_V4, DEEPSEEK_V41, QWEN, QWEN2, QWEN4_EXP, QWEN4, NEMOTRON_35 };
 
 struct ModelConfig {
     ModelArch architecture = ModelArch::DEEPSEEK_V4;
     bool is_qwen() const { return architecture == ModelArch::QWEN || architecture == ModelArch::QWEN2; }
     bool is_qwen4_exp() const { return architecture == ModelArch::QWEN4_EXP; }
+    bool is_qwen4() const { return architecture == ModelArch::QWEN4; }
     bool is_nemotron() const { return architecture == ModelArch::NEMOTRON_35; }
     bool is_nemotron_bolt() const { return is_nemotron() && (moe_latent_size > 0 || num_hidden_layers > 60); }
     bool is_deepseek() const { return architecture == ModelArch::DEEPSEEK_V4 || architecture == ModelArch::DEEPSEEK_V41; }
     bool is_deepseek_v4() const { return architecture == ModelArch::DEEPSEEK_V4; }
     bool is_deepseek_v41() const { return architecture == ModelArch::DEEPSEEK_V41; }
-    bool has_recurrent_state() const { return is_deepseek() || is_nemotron() || architecture == ModelArch::QWEN || is_qwen4_exp(); }
+    bool has_recurrent_state() const { return is_deepseek() || is_nemotron() || architecture == ModelArch::QWEN || is_qwen4_exp() || is_qwen4(); }
     std::string model_name = "";
     std::string model_id = "";
     int vocab_size = 129280;
@@ -186,6 +187,7 @@ struct ModelConfig {
     float default_min_p = -1.0f;
     int default_top_k = -1;
     float default_repetition_penalty = -1.0f;
+    float default_presence_penalty = -1.0f;
     std::string default_reasoning_effort = "";
     int default_thinking_budget = -1;
 
@@ -216,6 +218,10 @@ struct ModelConfig {
             } else if (arch_str == "qwen4exp" || arch_str == "qwen4_exp" || arch_str == "Qwen4ExpForCausalLM" ||
                        model_id.find("flash-next") != std::string::npos || model_id.find("flash_next") != std::string::npos) {
                 architecture = ModelArch::QWEN4_EXP;
+            } else if (arch_str == "qwen4" || arch_str == "qwen4_moe" || arch_str == "qwen4_moe_text" ||
+                       arch_str == "qwen4_family" || arch_str == "Qwen4MoeForConditionalGeneration" ||
+                       arch_str == "Qwen4MoeForCausalLM" || arch_str == "Qwen4ForConditionalGeneration") {
+                architecture = ModelArch::QWEN4;
             } else if (model_id.find("qwen3") != std::string::npos || model_name.find("Qwen 3") != std::string::npos ||
                        arch_str == "qwen3" || j.value("vocab_size", 0) == 248320 || j.value("num_hidden_layers", 0) == 64) {
                 architecture = ModelArch::QWEN;
@@ -240,7 +246,13 @@ struct ModelConfig {
         get(o_groups, "o_groups");
         get(moe_intermediate_size, "moe_intermediate_size");
         get(moe_shared_expert_intermediate_size, "moe_shared_expert_intermediate_size");
+        if (!j.contains("moe_shared_expert_intermediate_size")) {
+            get(moe_shared_expert_intermediate_size, "shared_expert_intermediate_size");
+        }
         get(n_routed_experts, "n_routed_experts");
+        if (!j.contains("n_routed_experts")) {
+            get(n_routed_experts, "num_experts");
+        }
         get(num_experts_per_tok, "num_experts_per_tok");
         get(n_shared_experts, "n_shared_experts");
         get(n_hash_layers, "n_hash_layers");
@@ -288,8 +300,16 @@ struct ModelConfig {
                 }
             }
             num_hidden_layers = (int)layer_types.size();
-        } else if (j.contains("layer_types") && j["layer_types"].is_array()) {
-            layer_types = j["layer_types"].get<std::vector<int>>();
+        } else if (j.contains("layer_types") && j["layer_types"].is_array() && !j["layer_types"].empty()) {
+            if (j["layer_types"][0].is_number_integer()) {
+                layer_types = j["layer_types"].get<std::vector<int>>();
+            } else if (j["layer_types"][0].is_string()) {
+                layer_types.clear();
+                for (const auto& item : j["layer_types"]) {
+                    std::string lt = item.get<std::string>();
+                    layer_types.push_back((lt == "linear_attention" || lt == "mamba" || lt == "ssm") ? 1 : 0);
+                }
+            }
         }
         if (j.contains("block_configs") && j["block_configs"].is_array()) {
             layer_n_routed_experts.assign(num_hidden_layers, n_routed_experts);
@@ -341,6 +361,7 @@ struct ModelConfig {
         get(default_min_p, "default_min_p");
         get(default_top_k, "default_top_k");
         get(default_repetition_penalty, "default_repetition_penalty");
+        get(default_presence_penalty, "default_presence_penalty");
         get(default_reasoning_effort, "default_reasoning_effort");
         get(default_thinking_budget, "default_thinking_budget");
         if (is_deepseek_v41()) {

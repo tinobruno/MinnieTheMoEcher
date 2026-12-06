@@ -163,11 +163,18 @@ static int g_l2_bytes = 64 * 1024 * 1024;
 static int g_warp_size = 32;
 static int g_comgr_lang_hip = 3; // Comgr 3.x = 3, Comgr 2.x = 4
 
-// 64-slot x 64 KB (4 MB) pinned host staging ring matching CUDA's <=64 KB inline H2D staging guarantee
+// 256-slot x 64 KB (16 MB) event-fenced pinned host staging ring matching CUDA's <=64 KB inline H2D staging guarantee
 static constexpr size_t kH2DStageSlotBytes = 65536;
-static constexpr uint32_t kH2DStageSlots = 64;
+static constexpr uint32_t kH2DStageGroupSlots = 32;
+static constexpr uint32_t kH2DStageGroups = 8;
+static constexpr uint32_t kH2DStageSlots = kH2DStageGroupSlots * kH2DStageGroups; // 256
 static uint8_t* g_h2d_stage_ring = nullptr;
-static std::atomic<uint32_t> g_h2d_stage_idx{0};
+static std::mutex g_h2d_ring_mtx;
+static uint32_t g_h2d_stage_idx = 0;
+static void* g_h2d_group_events[kH2DStageGroups][4] = {};
+static int g_h2d_group_n_events[kH2DStageGroups] = {};
+static cudaStream_t g_h2d_group_cur_stream[kH2DStageGroups] = {};
+static bool g_h2d_group_has_stream[kH2DStageGroups] = {};
 
 static cudaError_t map_hip_err(int hip_err) {
     if (hip_err == 0) return cudaSuccess;
@@ -175,7 +182,7 @@ static cudaError_t map_hip_err(int hip_err) {
     if (hip_err == 600) return cudaErrorNotReady;
     if (hip_err == 704) return cudaErrorPeerAccessAlreadyEnabled;
     if (hip_err == 801 || hip_err == 900) return cudaErrorNotSupported;
-    return cudaErrorInvalidValue;
+    return static_cast<cudaError_t>(hip_err);
 }
 
 static std::string demangle_symbol(const std::string& mangled) {
@@ -445,6 +452,13 @@ static void init_runtime_impl() {
         void* ring_ptr = nullptr;
         if (g_hip.hipHostMalloc(&ring_ptr, kH2DStageSlotBytes * kH2DStageSlots, 0) == 0 && ring_ptr) {
             g_h2d_stage_ring = static_cast<uint8_t*>(ring_ptr);
+            if (g_hip.hipEventCreateWithFlags) {
+                for (uint32_t g = 0; g < kH2DStageGroups; ++g) {
+                    for (int k = 0; k < 4; ++k) {
+                        g_hip.hipEventCreateWithFlags(&g_h2d_group_events[g][k], 0x02u /*hipEventDisableTiming*/);
+                    }
+                }
+            }
         }
     }
 
@@ -987,6 +1001,25 @@ void launch_raw_kernel(void* hip_func, const LaunchConfig& cfg, void** kernel_pa
         const char* err_s = g_hip.hipGetErrorString ? g_hip.hipGetErrorString(rc) : "unknown";
         std::fprintf(stderr, "[ERROR] [AMD Backend] hipModuleLaunchKernel failed (rc=%d: %s) grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu\n",
                      rc, err_s, cfg.grid.x, cfg.grid.y, cfg.grid.z, cfg.block.x, cfg.block.y, cfg.block.z, smem);
+    } else {
+        static const bool s_sync_each = (std::getenv("MOECHER_AMD_SYNC_LAUNCH") != nullptr);
+        if (s_sync_each && g_hip.hipDeviceSynchronize) {
+            int s_rc = g_hip.hipDeviceSynchronize();
+            if (s_rc != 0) {
+                std::string kname = "unknown";
+                for (int mid = 0; mid < MOD_COUNT; ++mid) {
+                    auto& m = get_modules()[mid];
+                    std::lock_guard<std::mutex> lk(m.mtx);
+                    auto it = m.ptr_to_name.find(hip_func);
+                    if (it != m.ptr_to_name.end()) { kname = it->second; break; }
+                }
+                const char* err_s = g_hip.hipGetErrorString ? g_hip.hipGetErrorString(s_rc) : "unknown";
+                std::fprintf(stderr, "[ERROR] [AMD Backend] Kernel '%s' faulted on sync (rc=%d: %s) grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu\n",
+                             kname.c_str(), s_rc, err_s, cfg.grid.x, cfg.grid.y, cfg.grid.z, cfg.block.x, cfg.block.y, cfg.block.z, smem);
+                std::fflush(stderr);
+                std::abort();
+            }
+        }
     }
 }
 
@@ -1077,10 +1110,48 @@ cudaError_t moecher_amd_memcpy_async(void* dst, const void* src, size_t count, c
         bool is_cap = (g_hip.hipStreamIsCapturing && g_hip.hipStreamIsCapturing(stream, &capturing) == 0 && capturing != 0);
         if (!is_cap) {
             if (count <= kH2DStageSlotBytes && g_h2d_stage_ring) {
-                uint32_t slot = g_h2d_stage_idx.fetch_add(1, std::memory_order_relaxed) & (kH2DStageSlots - 1u);
+                std::lock_guard<std::mutex> rlk(g_h2d_ring_mtx);
+                const uint32_t idx = g_h2d_stage_idx++;
+                const uint32_t slot = idx & (kH2DStageSlots - 1u);
+                const uint32_t g = slot / kH2DStageGroupSlots;
+                const uint32_t in_g = slot & (kH2DStageGroupSlots - 1u);
+
+                auto record_group_stream = [&](uint32_t grp) {
+                    if (!g_h2d_group_has_stream[grp]) return;
+                    int ev_i = g_h2d_group_n_events[grp];
+                    if (ev_i < 4 && g_h2d_group_events[grp][ev_i] && g_hip.hipEventRecord) {
+                        g_hip.hipEventRecord(g_h2d_group_events[grp][ev_i], g_h2d_group_cur_stream[grp]);
+                        g_h2d_group_n_events[grp] = ev_i + 1;
+                    } else if (g_hip.hipStreamSynchronize) {
+                        g_hip.hipStreamSynchronize(g_h2d_group_cur_stream[grp]);
+                    }
+                    g_h2d_group_has_stream[grp] = false;
+                };
+
+                if (in_g == 0) {
+                    if (idx > 0) {
+                        record_group_stream((g + kH2DStageGroups - 1u) & (kH2DStageGroups - 1u));
+                    }
+                    for (int k = 0; k < g_h2d_group_n_events[g]; ++k) {
+                        void* ev = g_h2d_group_events[g][k];
+                        if (ev && (!g_hip.hipEventQuery || g_hip.hipEventQuery(ev) != 0)) {
+                            if (g_hip.hipEventSynchronize) g_hip.hipEventSynchronize(ev);
+                        }
+                    }
+                    g_h2d_group_n_events[g] = 0;
+                    g_h2d_group_has_stream[g] = false;
+                } else if (g_h2d_group_has_stream[g] && g_h2d_group_cur_stream[g] != stream) {
+                    record_group_stream(g);
+                }
+
                 uint8_t* stage_ptr = g_h2d_stage_ring + static_cast<size_t>(slot) * kH2DStageSlotBytes;
                 std::memcpy(stage_ptr, src, count);
-                return map_hip_err(g_hip.hipMemcpyAsync(dst, stage_ptr, count, static_cast<int>(kind), stream));
+                int rc = g_hip.hipMemcpyAsync(dst, stage_ptr, count, static_cast<int>(kind), stream);
+                if (rc == 0) {
+                    g_h2d_group_cur_stream[g] = stream;
+                    g_h2d_group_has_stream[g] = true;
+                }
+                return map_hip_err(rc);
             }
             if (count >= (8ULL * 1024ULL * 1024ULL) && g_hip.hipStreamSynchronize) {
                 int rc = g_hip.hipMemcpyAsync(dst, src, count, static_cast<int>(kind), stream);

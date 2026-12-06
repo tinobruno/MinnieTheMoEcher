@@ -171,6 +171,19 @@ if(USE_AMD)
         COMMENT "Generating AMD host/device module wrapper for Qwen4 GGUF kernels"
     )
 
+    add_custom_command(
+        OUTPUT "${AMD_GEN_DIR}/amd_qwen4_family_gen.cpp"
+        COMMAND "${Python3_EXECUTABLE}" "${AMD_GEN_SCRIPT}"
+                --suite qwen4_family
+                --src-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                --out-cpp "${AMD_GEN_DIR}/amd_qwen4_family_gen.cpp"
+        DEPENDS "${AMD_GEN_SCRIPT}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/qwen4_family_kernels.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/qwen4_family_kernels.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ggml-common.h"
+        COMMENT "Generating AMD host/device module wrapper for Qwen4 Family GGUF kernels"
+    )
+
     set(AMD_COMMON_INCLUDES
         "${CMAKE_CURRENT_SOURCE_DIR}/src/amd/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda"
@@ -205,6 +218,12 @@ if(USE_AMD)
     )
     target_include_directories(moecher_amd_qwen4 PUBLIC ${AMD_COMMON_INCLUDES})
     target_link_libraries(moecher_amd_qwen4 PUBLIC moecher_amd_blas moecher_amd_runtime)
+
+    add_library(moecher_amd_qwen4_family STATIC
+        "${AMD_GEN_DIR}/amd_qwen4_family_gen.cpp"
+    )
+    target_include_directories(moecher_amd_qwen4_family PUBLIC ${AMD_COMMON_INCLUDES})
+    target_link_libraries(moecher_amd_qwen4_family PUBLIC moecher_amd_blas moecher_amd_runtime)
 endif()
 
 # ── Main executable ────────────────────────────────────────────────────────────
@@ -250,6 +269,7 @@ else()
         src/cuda/activations.cu
         src/cuda/vision_kernels.cu
         src/cuda/qwen4_kernels.cu
+        src/cuda/qwen4_family_kernels.cu
     )
     if(WIN32)
         list(APPEND MOECHER_SOURCES src/moecher.rc)
@@ -279,6 +299,7 @@ elseif(USE_AMD)
     target_link_libraries(moecher PRIVATE
         moecher_amd_activations
         moecher_amd_qwen4
+        moecher_amd_qwen4_family
         moecher_amd_vision
         moecher_amd_blas
         moecher_amd_runtime

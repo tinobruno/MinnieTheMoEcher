@@ -335,7 +335,13 @@ def prepare_hip_device_source(src: str, suite: str) -> str:
             'const int old = __atomic_fetch_add(&g_qwen4_router_sync, 1, __ATOMIC_ACQ_REL);\n                s_is_last = (old == 63);\n                if (old == 63) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); __atomic_store_n(&g_qwen4_router_sync, 0, __ATOMIC_RELEASE); }',
             src
         )
-    # 3. Activations: clamp MLA dynamic shared memory to fit RDNA 64KB LDS (14336 * 4 = 57,344 B + static LDS < 65,536 B)
+    # 3. Qwen4 Family: promote inner anonymous namespace to named namespace for STB_GLOBAL visibility in .hsaco,
+    #    and enable hardware RDNA/CDNA dp4a (`__builtin_amdgcn_sudot4`) in `qf4_dp4a`.
+    if suite == 'qwen4_family':
+        src = re.sub(r'^\s*namespace\s*\{\s*$', 'namespace moecher_qf4_dev {', src, flags=re.MULTILINE)
+        src = re.sub(r'^\s*\}\s*//\s*anonymous namespace\s*$', '} using namespace moecher_qf4_dev;', src, flags=re.MULTILINE)
+        src = src.replace('#if __CUDA_ARCH__ >= 610', '#if 1')
+    # 4. Activations: clamp MLA dynamic shared memory to fit RDNA 64KB LDS (14336 * 4 = 57,344 B + static LDS < 65,536 B)
     if suite == 'activations':
         src = src.replace('if (max_cache_len > 20610) max_cache_len = 20610;',
                           'if (max_cache_len > 14336) max_cache_len = 14336;')
@@ -358,7 +364,7 @@ def to_cpp_byte_initializer(name: str, text: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--suite', required=True, choices=['vision', 'activations', 'qwen4'])
+    ap.add_argument('--suite', required=True, choices=['vision', 'activations', 'qwen4', 'qwen4_family'])
     ap.add_argument('--src-root', required=True)
     ap.add_argument('--out-cpp', required=True)
     args = ap.parse_args()
@@ -398,6 +404,17 @@ def main():
             raw_main = f.read()
         extra_vfiles = [
             ('qwen4_kernels.cuh', open(os.path.join(cuda_dir, 'qwen4_kernels.cuh'), 'r', encoding='utf-8').read()),
+            ('ggml-common.h', open(os.path.join(cuda_dir, 'ggml-common.h'), 'r', encoding='utf-8').read()),
+        ]
+        host_src = raw_main
+    elif args.suite == 'qwen4_family':
+        mod_enum = 'MOD_QWEN4_FAMILY'
+        mod_tag = 'amd_qwen4_family'
+        main_cu_name = 'qwen4_family_kernels.cu'
+        with open(os.path.join(cuda_dir, 'qwen4_family_kernels.cu'), 'r', encoding='utf-8') as f:
+            raw_main = f.read()
+        extra_vfiles = [
+            ('qwen4_family_kernels.cuh', open(os.path.join(cuda_dir, 'qwen4_family_kernels.cuh'), 'r', encoding='utf-8').read()),
             ('ggml-common.h', open(os.path.join(cuda_dir, 'ggml-common.h'), 'r', encoding='utf-8').read()),
         ]
         host_src = raw_main

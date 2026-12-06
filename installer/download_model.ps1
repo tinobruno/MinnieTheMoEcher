@@ -4,7 +4,7 @@
 
 param (
     [Parameter(Mandatory=$true)]
-    [ValidateSet("qwen", "qwen_13g", "qwen_flash_next", "deepseek", "deepseek_q4", "deepseek_v41", "deepseek_v41_mixed", "nemotron", "nemotron_bolt", "nemotron_bolt_24gb", "both")]
+    [ValidateSet("qwen4_16g", "qwen4_q4", "qwen", "qwen_13g", "qwen_flash_next", "deepseek", "deepseek_q4", "deepseek_v41", "deepseek_v41_mixed", "nemotron", "nemotron_bolt", "nemotron_bolt_24gb", "both")]
     [string]$Model,
 
     [string]$DestDir = "",
@@ -30,6 +30,42 @@ if (-not $DestDir -or $DestDir.Trim() -eq "") {
 $DestDir = [System.IO.Path]::GetFullPath($DestDir)
 
 $ModelConfigs = @{
+    "qwen4_16g" = @{
+        "Repo"  = "$Username/moecher-qwen4-35b-a3b-16g"
+        "Dir"   = (Join-Path $DestDir "qwen4_35b_a3b_16g")
+        "Files" = @(
+            "moecher_manifest.json",
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
+            "expert_freq.bin",
+            "vision.bin",
+            "resident.bin",
+            "experts.bin",
+            "ple_ngram.bin"
+        )
+    }
+    "qwen4_q4" = @{
+        "Repo"  = "$Username/moecher-qwen4-35b-a3b-q4k"
+        "Dir"   = (Join-Path $DestDir "qwen4_35b_a3b_q4k")
+        "Files" = @(
+            "moecher_manifest.json",
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
+            "expert_freq.bin",
+            "vision.bin",
+            "resident.bin",
+            "experts.bin",
+            "ple_ngram.bin"
+        )
+    }
     "nemotron_bolt_24gb" = @{
         "Repo"  = "$Username/moecher-nemotron-3.5-bolt-24gb"
         "Dir"   = (Join-Path $DestDir "nemotron_3.5_bolt_24gb")

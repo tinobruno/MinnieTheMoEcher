@@ -12,11 +12,12 @@
 namespace moecher_amd {
 
 enum ModuleId : int {
-    MOD_BLAS        = 0,
-    MOD_VISION      = 1,
-    MOD_ACTIVATIONS = 2,
-    MOD_QWEN4       = 3,
-    MOD_COUNT       = 4
+    MOD_BLAS         = 0,
+    MOD_VISION       = 1,
+    MOD_ACTIVATIONS  = 2,
+    MOD_QWEN4        = 3,
+    MOD_QWEN4_FAMILY = 4,
+    MOD_COUNT        = 5
 };
 
 struct VirtualFile {

@@ -10,6 +10,7 @@ class BPETokenizer {
 public:
     bool load(const std::string& path);
     std::vector<int> encode(const std::string& text) const;
+    std::vector<int> encode_ordinary(const std::string& text) const;
     std::string decode(const std::vector<int>& ids) const;
     std::string decode_token_str(int id) const;
     int get_token_id(const std::string& token) const;

@@ -26,6 +26,48 @@ import urllib.request
 import urllib.error
 
 MODELS = {
+    "qwen4_16g": {
+        "name": "Qwen4 35B-A3B Vision + NextN MTP (imatrix IQ3_XXS/IQ2_XS — 16GB All-VRAM Native Pack)",
+        "repo": "TinoBruno/moecher-qwen4-35b-a3b-16g",
+        "official_hf_repo": "Qwen/Qwen4-35B-A3B",
+        "quant_mode": "16g_fast",
+        "dir": "qwen4_35b_a3b_16g",
+        "files": [
+            "moecher_manifest.json",
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
+            "expert_freq.bin",
+            "vision.bin",
+            "resident.bin",
+            "experts.bin",
+            "ple_ngram.bin",
+        ],
+    },
+    "qwen4_q4": {
+        "name": "Qwen4 35B-A3B Vision + NextN MTP (Q4_K — 16GB Hybrid / 24GB VRAM Native Pack)",
+        "repo": "TinoBruno/moecher-qwen4-35b-a3b-q4k",
+        "official_hf_repo": "Qwen/Qwen4-35B-A3B",
+        "quant_mode": "16g_q4k",
+        "dir": "qwen4_35b_a3b_q4k",
+        "files": [
+            "moecher_manifest.json",
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
+            "expert_freq.bin",
+            "vision.bin",
+            "resident.bin",
+            "experts.bin",
+            "ple_ngram.bin",
+        ],
+    },
     "qwen_flash_next": {
         "name": "Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M — 16GB/24GB GPU Hybrid)",
         "repo": "TinoBruno/moecher-qwen-3.8-flash-next",
@@ -280,11 +322,23 @@ def main():
         action="store_true",
         help="Skip downloading multimodal vision delegate if configured"
     )
+    parser.add_argument(
+        "--from-official",
+        action="store_true",
+        help="For Qwen4 presets: download official Alibaba safetensors and quantize locally via scripts/quantize_qwen4.py"
+    )
     args = parser.parse_args()
 
     cfg = MODELS[args.model]
     base_models_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
     dest_dir = args.dest_dir or os.path.join(base_models_dir, cfg["dir"])
+
+    if "official_hf_repo" in cfg and args.from_official:
+        import subprocess
+        qscript = os.path.join(os.path.dirname(__file__), "quantize_qwen4.py")
+        cmd = [sys.executable, qscript, "--hf-repo", cfg["official_hf_repo"], "--output-dir", dest_dir, "--mode", cfg["quant_mode"]]
+        print(f"[INFO] Building native Minnie pack directly from official {cfg['official_hf_repo']} ({cfg['quant_mode']})...")
+        sys.exit(subprocess.call(cmd))
 
     print("=================================================================")
     print(f"  Model:            {cfg['name']}")

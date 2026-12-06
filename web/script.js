@@ -396,6 +396,17 @@ if (thinkingEnabled) {
             reasoningEffort.value = (restored !== 'none') ? restored : 'high';
             localStorage.setItem('moecher_reasoning_effort', reasoningEffort.value);
         }
+        const isQw4 = !!(typeof currentModelId === 'string' && currentModelId.toLowerCase().includes('qwen4'));
+        if (isQw4 && tempSlider) {
+            const curT = parseFloat(tempSlider.value);
+            if (!checked && Math.abs(curT - 1.0) < 0.02) {
+                tempSlider.value = '0.70';
+                if (tempVal) tempVal.textContent = '0.70';
+            } else if (checked && Math.abs(curT - 0.7) < 0.02) {
+                tempSlider.value = '1.00';
+                if (tempVal) tempVal.textContent = '1.00';
+            }
+        }
     });
 }
 
@@ -414,7 +425,7 @@ if (reasoningEffort) {
                 localStorage.setItem('moecher_thinking_enabled', 'true');
             }
             if (thinkingBudget) {
-                const presetMap = { low: '1024', medium: '4096', high: '8192' };
+                const presetMap = { low: '1024', medium: '4096', high: '8192', xhigh: '12288', max: '16384' };
                 if (presetMap[val]) {
                     thinkingBudget.value = presetMap[val];
                     localStorage.setItem('moecher_thinking_budget', presetMap[val]);
@@ -1446,9 +1457,31 @@ const consoleErrorBadge = document.getElementById('console-error-badge');
 const badgeErrCount = document.getElementById('badge-err-count');
 const badgeWarnCount = document.getElementById('badge-warn-count');
 const badgeLogCount = document.getElementById('badge-log-count');
+const btnConsoleFixError = document.getElementById('btn-console-fix-error');
+const consoleFixBtnLabel = document.getElementById('console-fix-btn-label');
+const previewErrorQuickbar = document.getElementById('preview-error-quickbar');
+const previewErrJumpLabel = document.getElementById('preview-err-jump-label');
 const viewportFrame = document.getElementById('viewport-frame');
 const previewCanvas = document.getElementById('preview-canvas');
 const previewMaximizeBtn = document.getElementById('preview-maximize-btn');
+
+// Code Editor Search & Replace Elements + State
+const btnEditorFind = document.getElementById('btn-editor-find');
+const editorFindBar = document.getElementById('editor-find-bar');
+const editorReplaceRow = document.getElementById('editor-replace-row');
+const iconFindToggleReplace = document.getElementById('icon-find-toggle-replace');
+const editorFindInput = document.getElementById('editor-find-input');
+const editorReplaceInput = document.getElementById('editor-replace-input');
+const editorFindCount = document.getElementById('editor-find-count');
+const btnFindCase = document.getElementById('btn-find-case');
+const btnFindRegex = document.getElementById('btn-find-regex');
+
+let editorSearchOpen = false;
+let editorReplaceOpen = false;
+let editorFindCaseSensitive = false;
+let editorFindUseRegex = false;
+let editorSearchMatches = [];
+let editorSearchActiveIdx = -1;
 
 // Dedicated Settings Panel Elements
 const settingsPanel = document.getElementById('settings-panel');
@@ -1754,6 +1787,7 @@ function loadHtmlIntoPreview(htmlCode, autoSwitchTab = true) {
 
     if (previewCodeEditor) {
         previewCodeEditor.value = currentHtmlCode;
+        if (editorSearchOpen) computeEditorSearchMatches(false);
         updateEditorLineNumbers();
     }
 
@@ -2037,70 +2071,25 @@ function sanitizePreviewPayload(rawInput) {
 function renderPreviewIframe(htmlCode) {
     if (!previewIframe) return;
 
-    // Inject console interception & error listening bridge
-    const consoleBridge = `
-<script>
-(function() {
-    function serializeMsg(arg) {
-        if (arg === null) return 'null';
-        if (arg === undefined) return 'undefined';
-        if (typeof arg === 'object') {
-            try { return JSON.stringify(arg, null, 2); } catch (e) { return Object.prototype.toString.call(arg); }
-        }
-        return String(arg);
+    // Single-line (zero-newline) console, DOM resource, runtime & full WebGL1/WebGL2 diagnostic bridge
+    // so about:srcdoc line numbers match preview-code-editor 1-to-1 with zero line-offset drift!
+    const consoleBridge = '<script>(function(){function s(a){if(a===null)return"null";if(a===undefined)return"undefined";if(a instanceof Error)return(a.stack||a.message||String(a));if(typeof a==="object"){try{return JSON.stringify(a,null,2);}catch(e){return Object.prototype.toString.call(a);}}return String(a);}var _seenGl=Object.create(null),_glCount=0;function _locFromStack(st){if(!st)return null;var ls=String(st).split(/\\r?\\n/);for(var i=1;i<ls.length;i++){if(ls[i].indexOf("_mGl")!==-1)continue;var m=ls[i].match(/(?:about:srcdoc|<anonymous>):(\\d+):(\\d+)/i);if(m){var ln=parseInt(m[1],10),cl=parseInt(m[2],10);if(ln>0)return{lineno:ln,colno:cl,str:" (line "+ln+":"+cl+")"};}}return null;}function p(t,args,meta){try{var m=Array.prototype.slice.call(args).map(s).join(" ");var payload={type:"moecher-console-log",level:t,message:m,timestamp:new Date().toLocaleTimeString()};if(meta){if(meta.lineno)payload.lineno=meta.lineno;if(meta.colno)payload.colno=meta.colno;if(meta.stack)payload.stack=meta.stack;}window.parent.postMessage(payload,"*");}catch(e){}}function _emitGl(lvl,key,msg,st){if(_glCount>=35)return;if(_seenGl[key]){_seenGl[key]++;if(_seenGl[key]===2)p(lvl,[msg+" (repeated)"]);return;}_seenGl[key]=1;_glCount++;var lc=_locFromStack(st);p(lvl,[msg+(lc?lc.str:"")],lc?{lineno:lc.lineno,colno:lc.colno,stack:st||""}:{stack:st||""});}var _l=console.log,_w=console.warn,_e=console.error,_i=console.info,_d=console.debug,_as=console.assert;console.log=function(){_l.apply(console,arguments);p("log",arguments);};console.debug=function(){if(_d)_d.apply(console,arguments);p("log",arguments);};console.warn=function(){_w.apply(console,arguments);p("warn",arguments);};console.error=function(){_e.apply(console,arguments);var st="";for(var k=0;k<arguments.length;k++){if(arguments[k]&&arguments[k].stack){st=String(arguments[k].stack);break;}}if(!st){try{throw new Error();}catch(x){st=x.stack||"";}}var lc=_locFromStack(st);p("error",arguments,lc?{lineno:lc.lineno,colno:lc.colno,stack:st}:(st?{stack:st}:null));};console.info=function(){_i.apply(console,arguments);p("info",arguments);};console.assert=function(cond){if(_as)_as.apply(console,arguments);if(!cond){var rest=Array.prototype.slice.call(arguments,1);p("error",["Assertion failed:"].concat(rest.length?rest:["console.assert"]));}};var _glBudget=2800;["pointerdown","click","keydown","change"].forEach(function(ev){window.addEventListener(ev,function(){if(_glBudget<600)_glBudget=600;},true);});var _GL_ERR={1280:"INVALID_ENUM",1281:"INVALID_VALUE",1282:"INVALID_OPERATION",1285:"OUT_OF_MEMORY",1286:"INVALID_FRAMEBUFFER_OPERATION",37442:"CONTEXT_LOST_WEBGL"};var _FBO_ERR={36054:"FRAMEBUFFER_INCOMPLETE_ATTACHMENT",36055:"FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT",36057:"FRAMEBUFFER_INCOMPLETE_DIMENSIONS",36061:"FRAMEBUFFER_UNSUPPORTED",36182:"FRAMEBUFFER_INCOMPLETE_MULTISAMPLE"};function _mGlInstrument(gl){if(!gl||gl.__mWrapped)return gl;gl.__mWrapped=true;gl.__mPendErr=0;try{if(gl.canvas&&gl.canvas.addEventListener){gl.canvas.addEventListener("webglcontextlost",function(){p("error",["WebGL Error: GPU context lost (webglcontextlost)"]);});}}catch(_){}var _origGetErr=gl.getError;if(_origGetErr){gl.getError=function _mGlGetErr(){if(gl.__mPendErr){var pe=gl.__mPendErr;gl.__mPendErr=0;return pe;}return _origGetErr.call(gl);};}var _origSS=gl.shaderSource,_origCS=gl.compileShader,_origLP=gl.linkProgram,_origUP=gl.useProgram,_origGE=gl.getExtension,_origCFS=gl.checkFramebufferStatus;if(_origSS){gl.shaderSource=function _mGlSS(sh,src){try{if(sh)sh.__mSrc=String(src||"");}catch(_){}return _origSS.apply(gl,arguments);};}if(_origCS){gl.compileShader=function _mGlCS(sh){var r=_origCS.apply(gl,arguments);try{if(sh&&!gl.getShaderParameter(sh,gl.COMPILE_STATUS)&&!sh.__mLogged){sh.__mLogged=true;var log=String(gl.getShaderInfoLog(sh)||"Shader compile failed").trim();var sl="";var m=log.match(/ERROR:\\s*\\d+:(\\d+):/i);if(m&&sh.__mSrc){var lns=sh.__mSrc.split(/\\r?\\n/);var li=parseInt(m[1],10)-1;if(li>=0&&li<lns.length)sl=" | GLSL: "+lns[li].trim();}_emitGl("error","cs:"+log,"WebGL Shader Compile Error: "+log+sl,(new Error()).stack);}}catch(_){}return r;};}if(_origLP){gl.linkProgram=function _mGlLP(pr){var r=_origLP.apply(gl,arguments);try{if(pr&&!gl.getProgramParameter(pr,gl.LINK_STATUS)&&!pr.__mLogged){pr.__mLogged=true;var log=String(gl.getProgramInfoLog(pr)||"Program link failed").trim();_emitGl("error","lp:"+log,"WebGL Program Link Error: "+log,(new Error()).stack);}}catch(_){}return r;};}if(_origUP){gl.useProgram=function _mGlUP(pr){if(pr){try{if(!gl.getProgramParameter(pr,gl.LINK_STATUS)){_emitGl("error","up:unlinked","WebGL INVALID_OPERATION: useProgram() called with unlinked/invalid WebGLProgram",(new Error()).stack);}}catch(_){}}var r=_origUP.apply(gl,arguments);if(_origGetErr&&_glBudget>0){_glBudget--;var e=_origGetErr.call(gl);if(e&&e!==0){if(!gl.__mPendErr)gl.__mPendErr=e;var st=(new Error()).stack;var lc=_locFromStack(st);_emitGl("error","useProgram:"+e+":"+(lc?lc.lineno:0),"WebGL "+(_GL_ERR[e]||("0x"+e.toString(16)))+": useProgram() failed",st);}}return r;};}if(_origGE){gl.getExtension=function _mGlGE(nm){var r=_origGE.apply(gl,arguments);if(!r&&nm)_emitGl("warn","ext:"+nm,"WebGL Warning: Extension \'"+nm+"\' is not supported",(new Error()).stack);return r;};}if(_origCFS){gl.checkFramebufferStatus=function _mGlCFS(t){var r=_origCFS.apply(gl,arguments);if(r&&r!==36053){var fn=_FBO_ERR[r]||("0x"+r.toString(16));_emitGl("error","fbo:"+r,"WebGL Framebuffer Incomplete: "+fn+" (0x"+r.toString(16)+")",(new Error()).stack);}return r;};}var _ops=["texImage2D","texSubImage2D","texStorage2D","texParameteri","texParameterf","framebufferTexture2D","renderbufferStorage","bindTexture","bindFramebuffer","bindBuffer","bufferData","bufferSubData","vertexAttribPointer","drawArrays","drawElements","drawArraysInstanced","drawElementsInstanced","clear","readPixels","blitFramebuffer","drawBuffers","viewport","uniform1f","uniform2f","uniform3f","uniform4f","uniform1i","uniform2i","uniform3i","uniform4i","uniform1fv","uniform2fv","uniform3fv","uniform4fv","uniformMatrix2fv","uniformMatrix3fv","uniformMatrix4fv"];_ops.forEach(function(fn){var orig=gl[fn];if(typeof orig!=="function")return;gl[fn]=function _mGlOp(){var rv;try{rv=orig.apply(gl,arguments);}catch(ex){_emitGl("error","exc:"+fn+":"+ex.message,"WebGL Exception in "+fn+"(): "+ex.message,ex.stack||(new Error()).stack);throw ex;}if(_origGetErr&&_glBudget>0){_glBudget--;var err=_origGetErr.call(gl);if(err&&err!==0){if(!gl.__mPendErr)gl.__mPendErr=err;var st=(new Error()).stack;var lc=_locFromStack(st);var ename=_GL_ERR[err]||("0x"+err.toString(16));var extra="";if(err===1286&&_origCFS){try{var fs=_origCFS.call(gl,gl.FRAMEBUFFER);if(fs&&fs!==36053)extra=" ["+(_FBO_ERR[fs]||("0x"+fs.toString(16)))+"]";}catch(_){}}_emitGl("error",fn+":"+err+":"+(lc?lc.lineno:0),"WebGL "+ename+" in gl."+fn+"()"+extra,st);}}return rv;};});return gl;}try{if(window.HTMLCanvasElement&&HTMLCanvasElement.prototype.getContext){var _origGC=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function _mGlGC(kind){var ctx=_origGC.apply(this,arguments);if(ctx&&typeof kind==="string"&&/webgl|experimental-webgl/i.test(kind)){_mGlInstrument(ctx);}return ctx;};}}catch(_){}window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&(e.target.tagName==="IMG"||e.target.tagName==="SCRIPT"||e.target.tagName==="LINK")){var u=e.target.src||e.target.href||"<resource>";p("error",["Resource Load / CORS Error: Failed to load <"+e.target.tagName.toLowerCase()+"> "+u]);return;}var loc=e.lineno?(" (line "+e.lineno+(e.colno?":"+e.colno:"")+")"):"";p("error",[(e.message||"Runtime Error")+loc],{lineno:e.lineno||0,colno:e.colno||0,stack:(e.error&&e.error.stack)?String(e.error.stack):""});},true);window.addEventListener("unhandledrejection",function(e){var r=e.reason;p("error",["Unhandled Promise Rejection: "+(r?(r.stack||r):"Unknown")],{stack:(r&&r.stack)?String(r.stack):""});});})();<\/script>';
+
+    const importMap = '<script type="importmap">{"imports":{"three":"https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/","three/examples/jsm/":"https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/"}}<\/script>';
+
+    let finalHtml = (typeof htmlCode === 'string') ? htmlCode : '';
+    if (!/^\s*(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<style[\s>]|<script[\s>]|<canvas[\s>]|<div[\s>]|<svg[\s>])/i.test(finalHtml)) {
+        finalHtml = sanitizePreviewPayload(finalHtml);
+    } else {
+        finalHtml = finalHtml.replace(/"\s*\}\s*\}?\s*$/, '');
     }
-
-    function sendToParent(type, args) {
-        try {
-            const formatted = args.map(serializeMsg).join(' ');
-            window.parent.postMessage({
-                type: 'moecher-console-log',
-                level: type,
-                message: formatted,
-                timestamp: new Date().toLocaleTimeString()
-            }, '*');
-        } catch(e) {}
-    }
-
-    const _log = console.log;
-    const _warn = console.warn;
-    const _error = console.error;
-    const _info = console.info;
-
-    console.log = function(...args) { _log.apply(console, args); sendToParent('log', args); };
-    console.warn = function(...args) { _warn.apply(console, args); sendToParent('warn', args); };
-    console.error = function(...args) { _error.apply(console, args); sendToParent('error', args); };
-    console.info = function(...args) { _info.apply(console, args); sendToParent('info', args); };
-
-    window.addEventListener('error', function(e) {
-        sendToParent('error', [e.message + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : '')]);
-    });
-
-    window.addEventListener('unhandledrejection', function(e) {
-        sendToParent('error', ['Unhandled Promise Rejection: ' + (e.reason ? (e.reason.stack || e.reason) : 'Unknown')]);
-    });
-})();
-</script>
-`;
-
-    const importMap = `
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/",
-    "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/"
-  }
-}
-</script>
-`;
-
-    let finalHtml = sanitizePreviewPayload(htmlCode);
     const injectContent = consoleBridge + (!finalHtml.includes('type="importmap"') && !finalHtml.includes("type='importmap'") ? importMap : '');
     if (/<head[\s>]/i.test(finalHtml)) {
         finalHtml = finalHtml.replace(/<head([^>]*)>/i, '<head$1>' + injectContent);
     } else if (/<html[\s>]/i.test(finalHtml)) {
         finalHtml = finalHtml.replace(/<html([^>]*)>/i, '<html$1><head>' + injectContent + '</head>');
+    } else if (/<!doctype\s+html[^>]*>/i.test(finalHtml)) {
+        finalHtml = finalHtml.replace(/(<!doctype\s+html[^>]*>)/i, '$1' + injectContent);
     } else {
         finalHtml = injectContent + finalHtml;
     }
@@ -2133,11 +2122,66 @@ function downloadPreviewHtml() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'moecher_preview.html';
+    const badgeName = (editorFileBadge && !editorFileBadge.classList.contains('hidden') && /\.html?$/i.test(editorFileBadge.textContent.trim()))
+        ? editorFileBadge.textContent.split('·')[0].trim().split(/[\\/]/).pop()
+        : 'moecher_preview.html';
+    a.download = badgeName || 'moecher_preview.html';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+}
+
+function triggerOpenPreviewFile() {
+    const inp = document.getElementById('preview-open-file-input');
+    if (inp) {
+        inp.value = '';
+        inp.click();
+    }
+}
+
+async function loadLocalFileIntoPreview(file) {
+    if (!file) return;
+    const text = await file.text();
+    const fname = file.name || 'document.html';
+    loadHtmlIntoPreview(text, true);
+
+    const pTitleEl = previewPanel ? previewPanel.querySelector('.preview-title') : null;
+    if (pTitleEl) pTitleEl.textContent = fname;
+
+    // Check if this filename exists directly in the active backend workspace so Agentic edit_file can target it
+    let existsInWorkspace = false;
+    try {
+        const chk = await fetch(`${getApiBase()}/api/workspace/open-file`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                path: fname,
+                session_id: currentSessionId || '',
+                authorized_paths: (agenticSettings && Array.isArray(agenticSettings.authorizedPaths)) ? agenticSettings.authorizedPaths : []
+            })
+        });
+        const chkData = await chk.json();
+        existsInWorkspace = !!(chk.ok && chkData && chkData.ok);
+    } catch (_) {}
+
+    if (editorFileBadge) {
+        if (existsInWorkspace) {
+            editorFileBadge.textContent = fname;
+            editorFileBadge.title = `Workspace file: ${fname}`;
+            editorFileBadge.classList.remove('hidden');
+        } else {
+            editorFileBadge.textContent = '';
+            editorFileBadge.classList.add('hidden');
+        }
+    }
+}
+
+function handlePreviewFileSelect(event) {
+    const file = event && event.target && event.target.files ? event.target.files[0] : null;
+    if (file) {
+        loadLocalFileIntoPreview(file);
+    }
 }
 
 // Code Editor Setup
@@ -2145,8 +2189,11 @@ function setupCodeEditor() {
     if (!previewCodeEditor) return;
 
     previewCodeEditor.addEventListener('input', () => {
-        if (editorHighlightRange) {
+        if (editorHighlightRange && !editorSearchOpen) {
             editorHighlightRange = null;
+        }
+        if (editorSearchOpen) {
+            computeEditorSearchMatches(false);
         }
         updateEditorLineNumbers();
         if (docStatusBadge) {
@@ -2173,11 +2220,444 @@ function setupCodeEditor() {
             const end = previewCodeEditor.selectionEnd;
             previewCodeEditor.value = previewCodeEditor.value.substring(0, start) + '  ' + previewCodeEditor.value.substring(end);
             previewCodeEditor.selectionStart = previewCodeEditor.selectionEnd = start + 2;
+            if (editorSearchOpen) computeEditorSearchMatches(false);
             updateEditorLineNumbers();
         }
     });
 
+    setupEditorSearchEvents();
     updateEditorLineNumbers();
+}
+
+function setupEditorSearchEvents() {
+    if (editorFindInput) {
+        editorFindInput.addEventListener('input', () => {
+            computeEditorSearchMatches(true);
+        });
+        editorFindInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                editorFindStep(e.shiftKey ? -1 : 1);
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                closeEditorSearchBar();
+            }
+        });
+    }
+    if (editorReplaceInput) {
+        editorReplaceInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (e.ctrlKey || e.metaKey) {
+                    editorReplaceAll();
+                } else {
+                    editorReplaceOne();
+                }
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                closeEditorSearchBar();
+            }
+        });
+    }
+
+    document.addEventListener('keydown', (e) => {
+        if (!isPreviewOpen) return;
+        const codePane = document.getElementById('tab-code');
+        const isCodeActive = !!(codePane && codePane.classList.contains('active'));
+        if (!isCodeActive) return;
+
+        const keyLower = (e.key || '').toLowerCase();
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === 'f') {
+            e.preventDefault();
+            openEditorSearchBar(false);
+        } else if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === 'h') {
+            e.preventDefault();
+            openEditorSearchBar(true);
+        } else if (e.key === 'F3' && editorSearchOpen) {
+            e.preventDefault();
+            editorFindStep(e.shiftKey ? -1 : 1);
+        } else if (e.key === 'Escape' && editorSearchOpen && document.activeElement === previewCodeEditor) {
+            e.preventDefault();
+            closeEditorSearchBar();
+        }
+    });
+}
+
+function openEditorSearchBar(withReplace = false) {
+    if (!editorFindBar) return;
+    const wasAlreadyOpen = editorSearchOpen;
+    editorSearchOpen = true;
+    editorFindBar.classList.remove('hidden');
+    if (btnEditorFind) btnEditorFind.classList.add('active');
+
+    if (withReplace) {
+        editorReplaceOpen = true;
+    }
+    syncEditorReplaceRowVisibility();
+
+    // Seed search input from single-line editor selection when available
+    if (previewCodeEditor && editorFindInput) {
+        const selStart = previewCodeEditor.selectionStart || 0;
+        const selEnd = previewCodeEditor.selectionEnd || 0;
+        if (selEnd > selStart && (selEnd - selStart) <= 160) {
+            const selected = previewCodeEditor.value.substring(selStart, selEnd);
+            if (selected && !selected.includes('\n')) {
+                editorFindInput.value = selected;
+            }
+        }
+    }
+
+    computeEditorSearchMatches(true);
+
+    if (withReplace && wasAlreadyOpen && editorFindInput && editorFindInput.value && editorReplaceInput) {
+        editorReplaceInput.focus();
+        editorReplaceInput.select();
+    } else if (editorFindInput) {
+        editorFindInput.focus();
+        editorFindInput.select();
+    }
+}
+
+function toggleEditorSearchBar(withReplace = false) {
+    if (editorSearchOpen && (!withReplace || editorReplaceOpen)) {
+        closeEditorSearchBar();
+    } else {
+        openEditorSearchBar(withReplace);
+    }
+}
+
+function closeEditorSearchBar() {
+    editorSearchOpen = false;
+    editorSearchMatches = [];
+    editorSearchActiveIdx = -1;
+    editorHighlightRange = null;
+    if (editorFindBar) editorFindBar.classList.add('hidden');
+    if (btnEditorFind) btnEditorFind.classList.remove('active');
+    updateEditorLineNumbers();
+    if (previewCodeEditor) {
+        previewCodeEditor.focus();
+    }
+}
+
+function toggleEditorReplaceRow() {
+    editorReplaceOpen = !editorReplaceOpen;
+    syncEditorReplaceRowVisibility();
+    if (editorReplaceOpen && editorReplaceInput) {
+        editorReplaceInput.focus();
+    }
+}
+
+function syncEditorReplaceRowVisibility() {
+    if (editorReplaceRow) {
+        editorReplaceRow.classList.toggle('hidden', !editorReplaceOpen);
+    }
+    if (iconFindToggleReplace) {
+        iconFindToggleReplace.textContent = editorReplaceOpen ? 'expand_more' : 'chevron_right';
+    }
+}
+
+function toggleEditorFindCase() {
+    editorFindCaseSensitive = !editorFindCaseSensitive;
+    if (btnFindCase) btnFindCase.classList.toggle('active', editorFindCaseSensitive);
+    computeEditorSearchMatches(true);
+    if (editorFindInput) editorFindInput.focus();
+}
+
+function toggleEditorFindRegex() {
+    editorFindUseRegex = !editorFindUseRegex;
+    if (btnFindRegex) btnFindRegex.classList.toggle('active', editorFindUseRegex);
+    computeEditorSearchMatches(true);
+    if (editorFindInput) editorFindInput.focus();
+}
+
+function buildEditorSearchRegExp(query, globalFlag = true) {
+    const flags = (globalFlag ? 'g' : '') + (editorFindCaseSensitive ? '' : 'i');
+    if (editorFindUseRegex) {
+        return new RegExp(query, flags);
+    }
+    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(escaped, flags);
+}
+
+function computeEditorSearchMatches(jumpToNearest = false) {
+    editorSearchMatches = [];
+    if (!previewCodeEditor || !editorFindInput) {
+        editorSearchActiveIdx = -1;
+        return;
+    }
+    const query = editorFindInput.value || '';
+    const val = previewCodeEditor.value || '';
+    if (!query) {
+        editorSearchActiveIdx = -1;
+        editorHighlightRange = null;
+        if (editorFindCount) {
+            editorFindCount.textContent = 'No results';
+            editorFindCount.classList.remove('has-error');
+        }
+        updateEditorLineNumbers();
+        return;
+    }
+
+    let re;
+    try {
+        re = buildEditorSearchRegExp(query, true);
+    } catch (err) {
+        editorSearchActiveIdx = -1;
+        editorHighlightRange = null;
+        if (editorFindCount) {
+            editorFindCount.textContent = 'Invalid regex';
+            editorFindCount.classList.add('has-error');
+        }
+        updateEditorLineNumbers();
+        return;
+    }
+
+    if (editorFindCount) editorFindCount.classList.remove('has-error');
+
+    // Precompute line start offsets for fast O(log L) line+col lookup
+    const lineStarts = [0];
+    for (let i = 0; i < val.length; i++) {
+        if (val.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    }
+    function offsetToLineCol(pos) {
+        let lo = 0, hi = lineStarts.length - 1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (lineStarts[mid] <= pos) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        const lineIdx = Math.max(0, hi);
+        return { line: lineIdx + 1, col: pos - lineStarts[lineIdx] + 1 };
+    }
+
+    let m;
+    const MAX_MATCHES = 5000;
+    while ((m = re.exec(val)) !== null) {
+        if (m[0].length === 0) {
+            re.lastIndex++;
+            continue;
+        }
+        const lc = offsetToLineCol(m.index);
+        editorSearchMatches.push({
+            start: m.index,
+            end: m.index + m[0].length,
+            line: lc.line,
+            col: lc.col
+        });
+        if (editorSearchMatches.length >= MAX_MATCHES) break;
+    }
+
+    if (editorSearchMatches.length === 0) {
+        editorSearchActiveIdx = -1;
+        editorHighlightRange = null;
+        if (editorFindCount) editorFindCount.textContent = 'No results';
+        updateEditorLineNumbers();
+        return;
+    }
+
+    if (jumpToNearest || editorSearchActiveIdx < 0 || editorSearchActiveIdx >= editorSearchMatches.length) {
+        const anchor = previewCodeEditor.selectionStart || 0;
+        let idx = editorSearchMatches.findIndex(item => item.start >= anchor);
+        if (idx === -1) idx = 0;
+        editorSearchActiveIdx = idx;
+        focusEditorSearchMatch(true);
+    } else {
+        if (editorFindCount) {
+            editorFindCount.textContent = `${editorSearchActiveIdx + 1} of ${editorSearchMatches.length}`;
+        }
+        updateEditorLineNumbers();
+    }
+}
+
+function focusEditorSearchMatch(keepInputFocus = true) {
+    if (!previewCodeEditor || editorSearchActiveIdx < 0 || editorSearchActiveIdx >= editorSearchMatches.length) return;
+    const match = editorSearchMatches[editorSearchActiveIdx];
+    editorHighlightRange = { startLine: match.line, endLine: match.line };
+    if (editorFindCount) {
+        editorFindCount.textContent = `${editorSearchActiveIdx + 1} of ${editorSearchMatches.length}`;
+    }
+    updateEditorLineNumbers();
+
+    const activeEl = document.activeElement;
+    try {
+        previewCodeEditor.setSelectionRange(match.start, match.end);
+    } catch (_) {}
+
+    const cs = window.getComputedStyle(previewCodeEditor);
+    const lh = parseFloat(cs.lineHeight) || 20.4;
+    const padTop = parseFloat(cs.paddingTop) || 12;
+    const viewportH = previewCodeEditor.clientHeight || 420;
+    const targetTop = Math.max(0, padTop + (match.line - 1) * lh - Math.max(40, viewportH * 0.32));
+    const approxCharW = 7.6;
+    const viewportW = previewCodeEditor.clientWidth || 480;
+    const matchPixelX = (match.col - 1) * approxCharW;
+    const targetLeft = matchPixelX > (viewportW - 80) ? Math.max(0, matchPixelX - viewportW * 0.4) : 0;
+
+    previewCodeEditor.scrollTop = targetTop;
+    previewCodeEditor.scrollLeft = targetLeft;
+    if (editorLineNumbers) editorLineNumbers.scrollTop = targetTop;
+    if (editorHighlightLayer) {
+        editorHighlightLayer.scrollTop = targetTop;
+        editorHighlightLayer.scrollLeft = targetLeft;
+    }
+
+    if (keepInputFocus && activeEl && (activeEl === editorFindInput || activeEl === editorReplaceInput)) {
+        activeEl.focus();
+    }
+}
+
+function editorFindStep(delta) {
+    if (editorSearchMatches.length === 0) {
+        computeEditorSearchMatches(true);
+        return;
+    }
+    const len = editorSearchMatches.length;
+    editorSearchActiveIdx = ((editorSearchActiveIdx < 0 ? 0 : editorSearchActiveIdx) + delta + len) % len;
+    focusEditorSearchMatch(true);
+}
+
+function editorReplaceOne() {
+    if (!previewCodeEditor || !editorFindInput) return;
+    if (editorSearchMatches.length === 0) {
+        computeEditorSearchMatches(true);
+        if (editorSearchMatches.length === 0) return;
+    }
+    if (editorSearchActiveIdx < 0 || editorSearchActiveIdx >= editorSearchMatches.length) {
+        editorSearchActiveIdx = 0;
+    }
+    const match = editorSearchMatches[editorSearchActiveIdx];
+    const val = previewCodeEditor.value || '';
+    const replaceText = editorReplaceInput ? editorReplaceInput.value : '';
+    let replacement = replaceText;
+    if (editorFindUseRegex) {
+        try {
+            const singleRe = buildEditorSearchRegExp(editorFindInput.value, false);
+            replacement = val.substring(match.start, match.end).replace(singleRe, replaceText);
+        } catch (_) {}
+    }
+
+    const nextVal = val.substring(0, match.start) + replacement + val.substring(match.end);
+    previewCodeEditor.value = nextVal;
+    currentHtmlCode = nextVal;
+    if (docStatusBadge) {
+        docStatusBadge.textContent = 'Modified';
+        docStatusBadge.classList.add('modified');
+    }
+    const nextCursor = match.start + replacement.length;
+    try {
+        previewCodeEditor.setSelectionRange(nextCursor, nextCursor);
+    } catch (_) {}
+    computeEditorSearchMatches(true);
+}
+
+function editorReplaceAll() {
+    if (!previewCodeEditor || !editorFindInput) return;
+    computeEditorSearchMatches(false);
+    if (editorSearchMatches.length === 0) return;
+
+    const val = previewCodeEditor.value || '';
+    const replaceText = editorReplaceInput ? editorReplaceInput.value : '';
+    const count = editorSearchMatches.length;
+    let singleRe = null;
+    if (editorFindUseRegex) {
+        try {
+            singleRe = buildEditorSearchRegExp(editorFindInput.value, false);
+        } catch (_) {
+            return;
+        }
+    }
+
+    let out = '';
+    let lastIdx = 0;
+    for (let i = 0; i < editorSearchMatches.length; i++) {
+        const m = editorSearchMatches[i];
+        out += val.substring(lastIdx, m.start);
+        if (singleRe) {
+            out += val.substring(m.start, m.end).replace(singleRe, replaceText);
+        } else {
+            out += replaceText;
+        }
+        lastIdx = m.end;
+    }
+    out += val.substring(lastIdx);
+
+    previewCodeEditor.value = out;
+    currentHtmlCode = out;
+    if (docStatusBadge) {
+        docStatusBadge.textContent = 'Modified';
+        docStatusBadge.classList.add('modified');
+    }
+    editorSearchMatches = [];
+    editorSearchActiveIdx = -1;
+    editorHighlightRange = null;
+    updateEditorLineNumbers();
+    if (editorFindCount) {
+        editorFindCount.textContent = `Replaced ${count}`;
+    }
+}
+
+function applyEditorSearchHighlightsToDom() {
+    if (!editorSearchOpen || !editorHighlightCode || editorSearchMatches.length === 0) return;
+
+    // Render up to 400 match highlights centered around the active match for sub-2ms DOM updates
+    const total = editorSearchMatches.length;
+    const center = editorSearchActiveIdx >= 0 ? editorSearchActiveIdx : 0;
+    const winStart = Math.max(0, Math.min(center - 200, total - 400));
+    const winEnd = Math.min(total, winStart + 400);
+
+    const walker = document.createTreeWalker(editorHighlightCode, NodeFilter.SHOW_TEXT, null);
+    const textNodes = [];
+    let n;
+    let offset = 0;
+    while ((n = walker.nextNode())) {
+        const len = n.nodeValue.length;
+        if (len > 0) {
+            textNodes.push({ node: n, start: offset, end: offset + len });
+            offset += len;
+        }
+    }
+
+    let mIdx = winStart;
+    for (let t = 0; t < textNodes.length && mIdx < winEnd; t++) {
+        const tn = textNodes[t];
+        while (mIdx < winEnd && editorSearchMatches[mIdx].end <= tn.start) {
+            mIdx++;
+        }
+        if (mIdx >= winEnd || editorSearchMatches[mIdx].start >= tn.end) continue;
+
+        const frag = document.createDocumentFragment();
+        const text = tn.node.nodeValue;
+        let localCursor = 0;
+        let scanIdx = mIdx;
+
+        while (scanIdx < winEnd && editorSearchMatches[scanIdx].start < tn.end) {
+            const match = editorSearchMatches[scanIdx];
+            const segStart = Math.max(0, match.start - tn.start);
+            const segEnd = Math.min(text.length, match.end - tn.start);
+            if (segStart > localCursor) {
+                frag.appendChild(document.createTextNode(text.substring(localCursor, segStart)));
+            }
+            if (segEnd > segStart) {
+                const mark = document.createElement('mark');
+                mark.className = 'editor-search-hit' + (scanIdx === editorSearchActiveIdx ? ' current' : '');
+                mark.textContent = text.substring(segStart, segEnd);
+                frag.appendChild(mark);
+            }
+            localCursor = segEnd;
+            if (match.end <= tn.end) {
+                scanIdx++;
+                mIdx = scanIdx;
+            } else {
+                break;
+            }
+        }
+        if (localCursor < text.length) {
+            frag.appendChild(document.createTextNode(text.substring(localCursor)));
+        }
+        if (tn.node.parentNode) {
+            tn.node.parentNode.replaceChild(frag, tn.node);
+        }
+    }
 }
 
 function syncEditorHighlightBand(lineCount) {
@@ -2200,7 +2680,7 @@ function syncEditorHighlightBand(lineCount) {
     editorActiveLineBand.classList.remove('hidden');
 }
 
-function scrollEditorToLineRange(startLine, endLine) {
+function scrollEditorToLineRange(startLine, endLine, colOneBased = 1) {
     if (!previewCodeEditor || !startLine || startLine < 1) return;
     const val = previewCodeEditor.value || '';
     const lines = val.split('\n');
@@ -2208,13 +2688,16 @@ function scrollEditorToLineRange(startLine, endLine) {
     const sL = Math.max(1, Math.min(startLine, total));
     const eL = Math.max(sL, Math.min(endLine || sL, total));
 
-    // Place textarea caret at beginning of startLine without obscuring syntax colors
+    // Place textarea caret at requested (line, col) without obscuring syntax colors
     let charOffset = 0;
     for (let i = 0; i < sL - 1 && i < lines.length; i++) {
         charOffset += lines[i].length + 1;
     }
+    const targetLineLen = (lines[sL - 1] || '').length;
+    const colOffset = Math.max(0, Math.min((colOneBased || 1) - 1, targetLineLen));
+    const finalCaret = charOffset + colOffset;
     try {
-        previewCodeEditor.setSelectionRange(charOffset, charOffset);
+        previewCodeEditor.setSelectionRange(finalCaret, finalCaret);
     } catch (_) {}
 
     const cs = window.getComputedStyle(previewCodeEditor);
@@ -2233,6 +2716,29 @@ function scrollEditorToLineRange(startLine, endLine) {
         editorHighlightLayer.scrollLeft = 0;
     }
     syncEditorHighlightBand(total);
+}
+
+function jumpToEditorLine(line, col = 1) {
+    if (!line || line < 1) return;
+    if (!isPreviewOpen) openPreviewPanel();
+    if (previewCodeEditor && !previewCodeEditor.value && currentHtmlCode) {
+        previewCodeEditor.value = currentHtmlCode;
+    }
+    switchPreviewTab('tab-code');
+    if (!previewCodeEditor) return;
+
+    const total = Math.max(1, (previewCodeEditor.value || '').split('\n').length);
+    const clampedLine = Math.max(1, Math.min(line, total));
+    editorHighlightRange = { startLine: clampedLine, endLine: clampedLine };
+    updateEditorLineNumbers();
+
+    const applyJump = () => {
+        scrollEditorToLineRange(clampedLine, clampedLine, col || 1);
+        previewCodeEditor.focus();
+    };
+    applyJump();
+    requestAnimationFrame(applyJump);
+    setTimeout(applyJump, 65);
 }
 
 function updateEditorLineNumbers() {
@@ -2265,6 +2771,7 @@ function updateEditorLineNumbers() {
         } else {
             const edLang = editorActiveLang || MoecherSyntax.detectLang(val) || 'html';
             editorHighlightCode.innerHTML = MoecherSyntax.highlight(val, edLang) + (val.endsWith('\n') ? ' ' : '');
+            applyEditorSearchHighlightsToDom();
         }
         if (editorHighlightLayer) {
             editorHighlightLayer.scrollTop = previewCodeEditor.scrollTop;
@@ -2321,6 +2828,7 @@ function clearEditorCode() {
         editorFileBadge.classList.add('hidden');
     }
     previewCodeEditor.value = '';
+    if (editorSearchOpen) computeEditorSearchMatches(false);
     updateEditorLineNumbers();
     currentHtmlCode = '';
     renderPreviewIframe('');
@@ -2347,6 +2855,7 @@ function formatEditorCode() {
         pad += indent;
     });
     previewCodeEditor.value = formatted.trim();
+    if (editorSearchOpen) computeEditorSearchMatches(false);
     updateEditorLineNumbers();
 }
 
@@ -2354,7 +2863,11 @@ function formatEditorCode() {
 function setupConsoleListener() {
     window.addEventListener('message', (event) => {
         if (event.data && event.data.type === 'moecher-console-log') {
-            addConsoleLog(event.data.level, event.data.message, event.data.timestamp);
+            addConsoleLog(event.data.level, event.data.message, event.data.timestamp, {
+                lineno: event.data.lineno || 0,
+                colno: event.data.colno || 0,
+                stack: event.data.stack || ''
+            });
         }
     });
 
@@ -2369,8 +2882,79 @@ function setupConsoleListener() {
     });
 }
 
-function addConsoleLog(level, message, timestamp) {
-    consoleLogs.push({ level, message, timestamp });
+function resolveConsoleEntryLocation(entry) {
+    if (!entry) return null;
+    if (entry.lineno && entry.lineno > 0) {
+        return { line: entry.lineno, col: entry.colno || 1 };
+    }
+    const combined = `${entry.message || ''}\n${entry.stack || ''}`;
+    // 1. Direct (line X:Y) or about:srcdoc:X:Y or <anonymous>:X:Y
+    const srcMatch = combined.match(/\(line\s+(\d+)(?::(\d+))?\)/i) ||
+                     combined.match(/(?:about:srcdoc|<anonymous>|blob:[^\s)]+):(\d+)(?::(\d+))?/i) ||
+                     combined.match(/\bline\s+(\d+)(?:,\s*col(?:umn)?\s+(\d+))?\b/i);
+    if (srcMatch) {
+        const ln = parseInt(srcMatch[1], 10);
+        const cl = srcMatch[2] ? parseInt(srcMatch[2], 10) : 1;
+        if (ln > 0) return { line: ln, col: cl };
+    }
+
+    // 2. WebGL GLSL shader compile error: ERROR: 0:17: 'token' : ...
+    const glslMatch = combined.match(/ERROR:\s*\d+:(\d+):\s*(?:'([^']+)')?/i);
+    if (glslMatch) {
+        const shaderLine = parseInt(glslMatch[1], 10);
+        const errToken = (glslMatch[2] || '').trim();
+        const src = (previewCodeEditor && previewCodeEditor.value) ? previewCodeEditor.value : currentHtmlCode;
+        if (shaderLine > 0 && src) {
+            const srcLines = src.split('\n');
+            // Collect header template line counts (e.g. const FS_HEAD = `#version 300 es ...`;)
+            const headerCounts = {};
+            const headerRe = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*`(#version[\s\S]*?)`/g;
+            let hm;
+            while ((hm = headerRe.exec(src)) !== null) {
+                headerCounts[hm[1]] = hm[2].split('\n').length - 1;
+            }
+            // Scan template literals containing GLSL keywords
+            const tplRe = /(?:([A-Za-z_$][\w$]*)\s*\+\s*)?`([\s\S]*?)`/g;
+            let tm;
+            let bestLine = 0;
+            while ((tm = tplRe.exec(src)) !== null) {
+                const body = tm[2];
+                if (!/(?:#version|precision\s+\w+\s+float|void\s+main\s*\(|fragColor|gl_FragColor|gl_Position)/.test(body)) continue;
+                const prefixVar = tm[1] || '';
+                const tplStartLine = src.substring(0, tm.index + (tm[0].indexOf('`'))).split('\n').length;
+                const bodyLineCount = body.split('\n').length;
+                const headerOffset = (prefixVar && headerCounts[prefixVar] !== undefined) ? headerCounts[prefixVar] : 0;
+                const relLine = shaderLine - headerOffset;
+                if (relLine >= 1 && relLine <= bodyLineCount) {
+                    const candidate = tplStartLine + relLine - 1;
+                    const candidateText = srcLines[candidate - 1] || '';
+                    if (!bestLine) bestLine = candidate;
+                    if (errToken) {
+                        if (errToken === 'constructor' && /\b(?:vec[234]|ivec[234]|mat[234])\s*\(/.test(candidateText)) {
+                            return { line: candidate, col: 1 };
+                        }
+                        if (candidateText.includes(errToken)) {
+                            return { line: candidate, col: Math.max(1, candidateText.indexOf(errToken) + 1) };
+                        }
+                    }
+                }
+            }
+            if (bestLine > 0) return { line: bestLine, col: 1 };
+        }
+    }
+    return null;
+}
+
+function addConsoleLog(level, message, timestamp, meta = null) {
+    const entry = {
+        level,
+        message,
+        timestamp,
+        lineno: (meta && meta.lineno) ? meta.lineno : 0,
+        colno: (meta && meta.colno) ? meta.colno : 0,
+        stack: (meta && meta.stack) ? meta.stack : ''
+    };
+    consoleLogs.push(entry);
     updateConsoleBadges();
     renderConsoleLogs();
 }
@@ -2382,7 +2966,8 @@ function clearConsoleLogs() {
 }
 
 function updateConsoleBadges() {
-    const errors = consoleLogs.filter(l => l.level === 'error').length;
+    const errorEntries = consoleLogs.filter(l => l.level === 'error');
+    const errors = errorEntries.length;
     const warns = consoleLogs.filter(l => l.level === 'warn').length;
     const logs = consoleLogs.filter(l => l.level === 'log' || l.level === 'info').length;
 
@@ -2398,6 +2983,123 @@ function updateConsoleBadges() {
             consoleErrorBadge.style.display = 'none';
         }
     }
+
+    if (btnConsoleFixError) {
+        btnConsoleFixError.classList.toggle('hidden', errors === 0);
+        if (consoleFixBtnLabel) {
+            consoleFixBtnLabel.textContent = errors > 1 ? `Fix ${errors} Errors` : 'Fix Error';
+        }
+    }
+
+    if (previewErrorQuickbar) {
+        previewErrorQuickbar.classList.toggle('hidden', errors === 0);
+        if (errors > 0 && previewErrJumpLabel) {
+            const firstLoc = resolveConsoleEntryLocation(errorEntries[0]);
+            const locSuffix = firstLoc ? ` · L${firstLoc.line}` : '';
+            previewErrJumpLabel.textContent = `${errors} ${errors === 1 ? 'Error' : 'Errors'}${locSuffix}`;
+        }
+    }
+}
+
+function jumpToFirstConsoleError() {
+    const errorEntries = consoleLogs.filter(l => l.level === 'error');
+    for (let i = 0; i < errorEntries.length; i++) {
+        const loc = resolveConsoleEntryLocation(errorEntries[i]);
+        if (loc && loc.line > 0) {
+            jumpToEditorLine(loc.line, loc.col || 1);
+            return;
+        }
+    }
+    switchPreviewTab('tab-console');
+}
+
+function fixConsoleErrorWithMinnie(specificEntry = null) {
+    if (isGenerating) {
+        alert('Minnie is currently generating. Wait for the response to complete (or stop it) before sending a fix request.');
+        return;
+    }
+    const rawTargets = specificEntry ? [specificEntry] : consoleLogs.filter(l => l.level === 'error');
+    if (!rawTargets || rawTargets.length === 0) return;
+
+    // Deduplicate identical error messages and cap at 5
+    const seen = new Set();
+    const targets = [];
+    for (const item of rawTargets) {
+        const key = (item.message || '').trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        targets.push(item);
+        if (targets.length >= 5) break;
+    }
+    if (targets.length === 0) return;
+
+    const src = (previewCodeEditor && previewCodeEditor.value) ? previewCodeEditor.value : currentHtmlCode;
+    const srcLines = src ? src.split('\n') : [];
+
+    const errorBlocks = targets.map((err, idx) => {
+        const loc = resolveConsoleEntryLocation(err);
+        let block = `${idx + 1}. \`${(err.message || '').trim()}\``;
+        if (loc && loc.line >= 1 && loc.line <= srcLines.length) {
+            const fromL = Math.max(1, loc.line - 3);
+            const toL = Math.min(srcLines.length, loc.line + 3);
+            const snippet = [];
+            for (let ln = fromL; ln <= toL; ln++) {
+                const marker = ln === loc.line ? '>>' : '  ';
+                snippet.push(`${marker} ${String(ln).padStart(4, ' ')} | ${srcLines[ln - 1]}`);
+            }
+            block += `\n   Source context around line ${loc.line}:\n\`\`\`\n${snippet.join('\n')}\n\`\`\``;
+        }
+        return block;
+    });
+
+    const activeToolNames = (typeof getActiveToolsPayload === 'function') ? getActiveToolsPayload() : [];
+    const isAgenticEdit = (typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') &&
+                          !window.serverToolsDisabled &&
+                          (activeToolNames.includes('edit_file') || activeToolNames.includes('write_file'));
+    let fileLabel = (editorFileBadge && !editorFileBadge.classList.contains('hidden') && editorFileBadge.textContent.trim())
+        ? editorFileBadge.textContent.split('·')[0].trim()
+        : '';
+    if (!fileLabel && isAgenticEdit && Array.isArray(chatHistory)) {
+        for (let hi = chatHistory.length - 1; hi >= 0 && !fileLabel; hi--) {
+            const tcs = chatHistory[hi] && chatHistory[hi].tool_calls;
+            if (!Array.isArray(tcs)) continue;
+            for (let ti = tcs.length - 1; ti >= 0; ti--) {
+                const fn = tcs[ti].function || tcs[ti];
+                if (!fn || !['write_file', 'edit_file', 'read_file'].includes(fn.name)) continue;
+                try {
+                    const a = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : (fn.arguments || {});
+                    if (a && typeof a.path === 'string' && /\.html?$/i.test(a.path.trim())) {
+                        fileLabel = a.path.trim();
+                        break;
+                    }
+                } catch (_) {}
+            }
+        }
+    }
+    const hasWorkspaceFile = !!(isAgenticEdit && fileLabel);
+
+    const needsFullSourceContext = !hasWorkspaceFile && (!Array.isArray(chatHistory) || chatHistory.length === 0) && src && src.trim().length > 0;
+    const fullSourceAppendix = needsFullSourceContext ? `\n\nCurrent HTML source:\n\`\`\`html\n${src}\n\`\`\`` : '';
+
+    const instruction = hasWorkspaceFile
+        ? `Fix the following console/runtime error(s) in \`${fileLabel}\` using \`edit_file\` (or \`write_file\` if cleaning up duplicate functions) without breaking any existing functionality:\n\n${errorBlocks.join('\n\n')}`
+        : `Fix the following browser console error(s) in the HTML preview at the exact line(s) shown below. Keep all existing features, shaders, physics, and UI controls intact, and return the complete corrected HTML document:\n\n${errorBlocks.join('\n\n')}${fullSourceAppendix}`;
+
+    if (chatInput) {
+        chatInput.value = instruction;
+        chatInput.dispatchEvent(new Event('input', { bubbles: true }));
+        sendMessage();
+    }
+}
+
+function formatConsoleMessageHtml(rawMessage, resolvedLoc) {
+    const safe = escapeHtml(rawMessage || '');
+    if (!resolvedLoc || !resolvedLoc.line) return safe;
+    // Highlight location references inside the message text as clickable inline chips
+    return safe.replace(
+        /(\(line\s+\d+(?::\d+)?\)|(?:about:srcdoc|&lt;anonymous&gt;|blob:[^\s)]+):\d+(?::\d+)?|ERROR:\s*\d+:\d+:)/gi,
+        '<span class="console-inline-loc" title="Click to open in Code Editor">$1</span>'
+    );
 }
 
 function renderConsoleLogs() {
@@ -2418,9 +3120,65 @@ function renderConsoleLogs() {
 
     consoleOutput.innerHTML = '';
     filtered.forEach(entry => {
+        const loc = resolveConsoleEntryLocation(entry);
         const row = document.createElement('div');
-        row.className = `console-entry ${entry.level}`;
-        row.innerHTML = `<span class="console-time">${entry.timestamp || ''}</span><span class="console-msg">${escapeHtml(entry.message)}</span>`;
+        row.className = `console-entry ${entry.level}` + (loc ? ' clickable-loc' : '');
+        if (loc) {
+            row.title = `Click to open Line ${loc.line}${loc.col > 1 ? ':' + loc.col : ''} in Code Editor`;
+        }
+
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'console-time';
+        timeSpan.textContent = entry.timestamp || '';
+
+        const msgSpan = document.createElement('span');
+        msgSpan.className = 'console-msg';
+        msgSpan.innerHTML = formatConsoleMessageHtml(entry.message, loc);
+
+        row.appendChild(timeSpan);
+        row.appendChild(msgSpan);
+
+        if (loc || entry.level === 'error') {
+            const actionsWrap = document.createElement('span');
+            actionsWrap.className = 'console-entry-actions';
+
+            if (loc) {
+                const jumpBtn = document.createElement('button');
+                jumpBtn.type = 'button';
+                jumpBtn.className = 'console-jump-btn';
+                jumpBtn.title = `Open Line ${loc.line} in Code Editor`;
+                jumpBtn.innerHTML = `<span class="material-symbols-outlined">code</span><span>L${loc.line}</span>`;
+                jumpBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    jumpToEditorLine(loc.line, loc.col || 1);
+                });
+                actionsWrap.appendChild(jumpBtn);
+            }
+
+            if (entry.level === 'error') {
+                const fixBtn = document.createElement('button');
+                fixBtn.type = 'button';
+                fixBtn.className = 'console-row-fix-btn';
+                fixBtn.title = 'Ask Minnie to fix this error';
+                fixBtn.innerHTML = `<span class="material-symbols-outlined">build</span><span>Fix</span>`;
+                fixBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    fixConsoleErrorWithMinnie(entry);
+                });
+                actionsWrap.appendChild(fixBtn);
+            }
+
+            row.appendChild(actionsWrap);
+        }
+
+        if (loc) {
+            row.addEventListener('click', () => {
+                const sel = window.getSelection ? window.getSelection() : null;
+                if (sel && !sel.isCollapsed && String(sel.toString()).trim().length > 0) return;
+                jumpToEditorLine(loc.line, loc.col || 1);
+            });
+        }
+
         consoleOutput.appendChild(row);
     });
 
@@ -4513,7 +5271,7 @@ function saveSearchProviderSettingsUI() {
 }
 
 const webToolNames = ['web_search', 'youtube_search', 'fetch_url', 'google_search', 'create_3d_model', 'minnie_express'];
-const localToolNames = ['read_file', 'write_file', 'edit_file', 'execute_command'];
+const localToolNames = ['read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'execute_command'];
 
 function syncMasterCheckboxes() {
     const masterWebToggle = document.getElementById('tool-master-web');
@@ -4807,6 +5565,8 @@ function initAgenticSettingsUI() {
 
     const toolCheckboxes = {
         read_file: document.getElementById('tool-enable-read'),
+        list_directory: document.getElementById('tool-enable-list-dir'),
+        search_files: document.getElementById('tool-enable-search-files'),
         write_file: document.getElementById('tool-enable-write'),
         edit_file: document.getElementById('tool-enable-edit'),
         execute_command: document.getElementById('tool-enable-command'),
@@ -5043,7 +5803,7 @@ async function removeAuthorizedPath(idx) {
 function getActiveToolsPayload() {
     if (window.serverToolsDisabled) return [];
     const isWebRetrieval = webRetrievalEnabled ? webRetrievalEnabled.checked : true;
-    const knownTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'write_file', 'edit_file', 'execute_command'];
+    const knownTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'execute_command'];
 
     const activeList = knownTools.filter(name => {
         if ((name === 'web_search' || name === 'youtube_search' || name === 'google_search' || name === 'fetch_url') && !isWebRetrieval) {
@@ -5191,11 +5951,15 @@ async function fetchBackendSystemPrompt() {
         if (data && data.model_id) {
             try { localStorage.setItem('moecher_active_model_id', String(data.model_id)); } catch(e) {}
         }
+        const savedModelChanged = !!(data && data.model_id && savedModelId && savedModelId !== data.model_id);
         const savedTemp = localStorage.getItem('moecher_temperature');
-        if (data && data.temperature !== undefined && tempSlider && (!savedTemp || isNewServerInstance)) {
+        if (data && data.temperature !== undefined && tempSlider && (!savedTemp || savedModelChanged)) {
             tempSlider.value = data.temperature;
             if (tempVal) tempVal.textContent = parseFloat(data.temperature).toFixed(1);
             try { localStorage.setItem('moecher_temperature', String(data.temperature)); } catch(e) {}
+        } else if (savedTemp !== null && tempSlider) {
+            tempSlider.value = savedTemp;
+            if (tempVal) tempVal.textContent = parseFloat(savedTemp).toFixed(1);
         }
         const savedRep = localStorage.getItem('moecher_repetition_penalty');
         if (data && data.repetition_penalty !== undefined && repPenaltySlider && (!savedRep || isNewServerInstance)) {
@@ -5938,6 +6702,9 @@ function buildOptimizedMessagesPayload() {
             role: msg.role,
             content: safeContent
         };
+        if (msg.prefix) {
+            cleanedMsg.prefix = true;
+        }
         if (msg.tool_call_id) {
             cleanedMsg.tool_call_id = msg.tool_call_id;
         }
@@ -5957,10 +6724,11 @@ function buildOptimizedMessagesPayload() {
         }
 
         // If explicitly requested, preserve past reasoning; otherwise omit full past reasoning traces
-        // while keeping any compact `reasoning_note` conclusion so C++ sliding-window compaction retains findings!
-        if (agenticSettings.omitPastReasoning === false && msg.reasoning_content) {
+        // (NEVER attach finished reasoning_content to an active `prefix: true` continuation message,
+        // otherwise an 8K <think> block consumes 50% of the 16K KV window during code/HTML continuation!)
+        if (!msg.prefix && agenticSettings.omitPastReasoning === false && msg.reasoning_content) {
             cleanedMsg.reasoning_content = msg.reasoning_content;
-        } else if (msg.reasoning_note) {
+        } else if (!msg.prefix && msg.reasoning_note) {
             cleanedMsg.reasoning_note = msg.reasoning_note;
         }
 
@@ -6019,6 +6787,8 @@ function extractToolCallsFromContent(text) {
         else if (name === 'fetch' || name === 'fetch_page' || name === 'browse' || name === 'curl' || name === 'get_url') name = 'fetch_url';
         else if (name === 'bash' || name === 'sh' || name === 'shell' || name === 'cmd' || name === 'exec' || name === 'run_command') name = 'execute_command';
         else if (name === 'read' || name === 'view_file' || name === 'cat') name = 'read_file';
+        else if (name === 'ls' || name === 'dir' || name === 'list_files' || name === 'list_dir') name = 'list_directory';
+        else if (name === 'grep' || name === 'grep_search' || name === 'ripgrep' || name === 'rg' || name === 'find_in_files' || name === 'search_code') name = 'search_files';
         else if (name === 'write' || name === 'create_file') name = 'write_file';
         else if (name === 'edit' || name === 'modify_file') name = 'edit_file';
         // Only accept calls for tools that are currently active or valid MCP servers
@@ -6225,7 +6995,7 @@ function isParsedObjectToolCall(parsed) {
             parsed.expression !== undefined || parsed.emotion !== undefined);
 }
 
-function stripToolCallsFromText(text) {
+function stripToolCallsFromText(text, preserveOuterWhitespace = false) {
     if (!text) return '';
     let out = text;
 
@@ -6332,7 +7102,7 @@ function stripToolCallsFromText(text) {
     out = out.replace(/```(?:json)?\s*```/g, '');
     out = out.replace(/<\|im_start\|>(?:\s*(?:user|assistant|system))?\s*$/gi, '');
     out = out.replace(/<\|im_end\|>\s*$/gi, '');
-    return out.trim();
+    return preserveOuterWhitespace ? out : out.trim();
 }
 
 function isRawToolCallString(text) {
@@ -6781,6 +7551,59 @@ function executeBrowserFetch(url, mode = 'text', pattern = '', maxChars = 4000) 
     });
 }
 
+async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
+    if (previewIframe) {
+        await new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                previewIframe.removeEventListener('load', onLoaded);
+                setTimeout(resolve, 220);
+            };
+            const onLoaded = () => finish();
+            previewIframe.addEventListener('load', onLoaded, { once: true });
+            setTimeout(finish, 480);
+        });
+    } else {
+        await new Promise(r => setTimeout(r, 240));
+    }
+
+    const errs = Array.isArray(consoleLogs) ? consoleLogs.filter(e => e && e.level === 'error') : [];
+    if (errs.length === 0) {
+        return `\n[Live Browser & WebGL2 Runtime Check: PASSED — Rendered cleanly in Live Preview with 0 JS syntax/runtime errors and 0 WebGL shader/link errors. No shell/python syntax-check scripts needed.]`;
+    }
+
+    const seen = new Set();
+    const uniqueErrs = [];
+    for (const item of errs) {
+        const msg = String(item.message || '').trim();
+        if (!msg || seen.has(msg)) continue;
+        seen.add(msg);
+        uniqueErrs.push(item);
+        if (uniqueErrs.length >= 5) break;
+    }
+
+    const srcLines = (htmlSource || '').split('\n');
+    const formatted = uniqueErrs.map((err, idx) => {
+        const loc = resolveConsoleEntryLocation(err);
+        let entry = `${idx + 1}. ${(err.message || '').trim()}${loc && loc.line ? ` (${filePath} line ${loc.line})` : ''}`;
+        if (loc && loc.line >= 1 && loc.line <= srcLines.length) {
+            const fromL = Math.max(1, loc.line - 2);
+            const toL = Math.min(srcLines.length, loc.line + 2);
+            const ctx = [];
+            for (let ln = fromL; ln <= toL; ln++) {
+                const mk = (ln === loc.line) ? '>>' : '  ';
+                ctx.push(`   ${mk} ${String(ln).padStart(4, ' ')} | ${srcLines[ln - 1]}`);
+            }
+            entry += `\n${ctx.join('\n')}`;
+        }
+        return entry;
+    });
+
+    return `\n[Live Browser & WebGL2 Runtime Check — ${uniqueErrs.length} Error(s) Detected in ${filePath}]:\n${formatted.join('\n')}\nFix the error(s) above directly using \`edit_file\` (no shell commands needed).`;
+}
+
 async function executeClientToolCall(tc, turnRetrievedDocs = null) {
     const activeTools = getActiveToolsPayload();
     const isAuditLedgerTool = tc && (tc.name === 'record_finding' || tc.name === 'record_ruled_out');
@@ -6957,7 +7780,12 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
 
             .trim();
         const modelName = args.name || '3D Model';
-        if (modelCode) {
+        const isRealThreeJs = modelCode &&
+            modelCode.length >= 60 &&
+            !/^placeholder$/i.test(modelCode) &&
+            !/^\s*<!doctype\s+html/i.test(modelCode) &&
+            /(?:THREE\.|createModel|scene\.add|BufferGeometry|Mesh)/.test(modelCode);
+        if (isRealThreeJs) {
             window.lastUserPromptWas3D = true;
             loadHtmlIntoPreview(modelCode, true);
             if (typeof ThreeStudio !== 'undefined') {
@@ -6965,7 +7793,7 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
             }
             return `Successfully generated and loaded 3D model "${modelName}" into 3D Studio.`;
         }
-        return `Error: No 3D model code provided.`;
+        return `Error: create_3d_model rejected because 'code' is missing, a placeholder, or not valid Three.js geometry code. Do NOT call create_3d_model for HTML pages or 2D WebGL apps — write the complete HTML file to the workspace using write_file (which automatically opens in Live Preview) or output a \`\`\`html code block.`;
     } else if (tc.name === 'minnie_express' || tc.name === 'set_expression' || tc.name === 'avatar_expression' || tc.name === 'express_emotion' || tc.name === 'minnie_emotion') {
         let args = {};
         try {
@@ -7016,20 +7844,80 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                 addRetrievedDocument(data.retrieved_document);
                 if (turnRetrievedDocs) turnRetrievedDocs.push(data.retrieved_document);
             }
-            if (tc.name === 'write_file' && !data.authorization_required && !(typeof data.output === 'string' && data.output.startsWith('Error'))) {
+            let previewRuntimeNote = '';
+            if (tc.name === 'write_file' && !data.authorization_required && !(typeof data.output === 'string' && data.output.startsWith('[Error'))) {
                 try {
                     const wArgs = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : (tc.arguments || {});
                     const wPath = String(wArgs.path || '').trim();
                     const wContent = String(wArgs.content || '');
                     if (/\.html?$/i.test(wPath) && /<(?:!doctype|html|body|canvas|script)/i.test(wContent)) {
                         loadHtmlIntoPreview(wContent, true);
+                        if (editorFileBadge) {
+                            editorFileBadge.textContent = wPath;
+                            editorFileBadge.title = wPath;
+                            editorFileBadge.classList.remove('hidden');
+                        }
+                        previewRuntimeNote = await collectLivePreviewRuntimeFeedback(wPath, wContent);
+                    }
+                } catch (_) {}
+            } else if (tc.name === 'edit_file' && !data.authorization_required && !(typeof data.output === 'string' && data.output.startsWith('[Error'))) {
+                try {
+                    const eArgs = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                    const ePath = String(eArgs.path || '').trim();
+                    if (/\.html?$/i.test(ePath)) {
+                        const openRes = await fetch(`${getApiBase()}/api/workspace/open-file`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                path: ePath,
+                                session_id: currentSessionId || '',
+                                authorized_paths: (agenticSettings && Array.isArray(agenticSettings.authorizedPaths)) ? agenticSettings.authorizedPaths : []
+                            })
+                        });
+                        const openData = await openRes.json();
+                        if (openRes.ok && openData && openData.ok && openData.content) {
+                            loadHtmlIntoPreview(openData.content, true);
+                            if (editorFileBadge) {
+                                editorFileBadge.textContent = ePath;
+                                editorFileBadge.title = openData.abs_path || ePath;
+                                editorFileBadge.classList.remove('hidden');
+                            }
+                            previewRuntimeNote = await collectLivePreviewRuntimeFeedback(ePath, openData.content);
+                        }
+                    }
+                } catch (_) {}
+            } else if (tc.name === 'execute_command' && !data.authorization_required) {
+                try {
+                    const cArgs = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                    const cmdStr = String(cArgs.command || '');
+                    const htmlRefMatch = cmdStr.match(/([A-Za-z0-9_./\\-]+\.html?)\b/i);
+                    const candidateHtml = htmlRefMatch ? htmlRefMatch[1].replace(/^['"]|['"]$/g, '') : ((editorFileBadge && /\.html?$/i.test(editorFileBadge.textContent.trim())) ? editorFileBadge.textContent.split('·')[0].trim() : '');
+                    if (candidateHtml && !/^https?:/i.test(candidateHtml)) {
+                        const openRes = await fetch(`${getApiBase()}/api/workspace/open-file`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                path: candidateHtml,
+                                session_id: currentSessionId || '',
+                                authorized_paths: (agenticSettings && Array.isArray(agenticSettings.authorizedPaths)) ? agenticSettings.authorizedPaths : []
+                            })
+                        });
+                        const openData = await openRes.json();
+                        if (openRes.ok && openData && openData.ok && openData.content && openData.content !== currentHtmlCode && /<(?:!doctype|html|body|canvas|script)/i.test(openData.content)) {
+                            loadHtmlIntoPreview(openData.content, true);
+                            if (editorFileBadge) {
+                                editorFileBadge.textContent = candidateHtml;
+                                editorFileBadge.title = openData.abs_path || candidateHtml;
+                                editorFileBadge.classList.remove('hidden');
+                            }
+                        }
                     }
                 } catch (_) {}
             }
             if (typeof data.output === 'string' && data.output.length > 0) {
-                return data.output;
+                return data.output + previewRuntimeNote;
             }
-            return '[Tool executed successfully with no output]';
+            return '[Tool executed successfully with no output]' + previewRuntimeNote;
         } catch (err) {
             return `[Failed to execute ${tc.name}: ${err.message}]`;
         }
@@ -7108,9 +7996,12 @@ async function sendMessage(options = {}) {
     }
     sendBtn.disabled = true;
     setGeneratingState(true);
-    // Detect if user prompt is asking for 3D model creation
-    const is3dPrompt = /(?:\b3d\b|three\.?js|\bmodel\b|\bmesh\b|\bobj\b|\bgltf\b)/i.test(text) ||
-                       (!resumeDoc && activeImageAttachment && /(?:model|3d|mesh|render|create)/i.test(text));
+    // Detect if user prompt is genuinely asking for 3D Studio / Three.js mesh creation (never trigger on 2D HTML/WebGL prompts)
+    const isExplicitHtmlOr2d = /(?:\.html\b|<!doctype\s+html|\b2d\b|navier[-–]stokes|```html)/i.test(text);
+    const is3dPrompt = !isExplicitHtmlOr2d && (
+        /(?:\b3d\b|three\.?js|\bgltf\b|\bglb\b|3d\s+(?:model|mesh|scene|object))/i.test(text) ||
+        (!resumeDoc && activeImageAttachment && /(?:3d|mesh|reconstruct)/i.test(text))
+    );
     window.lastUserPromptWas3D = is3dPrompt;
     if (is3dPrompt && !resumeDoc) {
         if (!isPreviewOpen) openPreviewPanel();
@@ -7134,6 +8025,27 @@ async function sendMessage(options = {}) {
     if (resumeDoc) {
         if (Array.isArray(resumeDoc.chat_history) && chatHistory.length === 0) {
             chatHistory = resumeDoc.chat_history.slice();
+        }
+        // Guard against firing a duplicate post-EOS assistant request when the last assistant message had already finished!
+        if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
+            const tailAsst = chatHistory[chatHistory.length - 1];
+            const hasPendingTools = Array.isArray(tailAsst.tool_calls) && tailAsst.tool_calls.length > 0;
+            if (!hasPendingTools) {
+                const prevText = String(tailAsst.content || '');
+                const fenceCount = (prevText.match(/```/g) || []).length;
+                const looksComplete = prevText.trim().length > 0 && (fenceCount % 2 === 0);
+                if (looksComplete) {
+                    sendBtn.disabled = false;
+                    setGeneratingState(false);
+                    const turnHtmlDone = getTurnHtmlCode(null, prevText);
+                    if (turnHtmlDone) {
+                        loadHtmlIntoPreview(turnHtmlDone, is3DContent(turnHtmlDone));
+                    }
+                    saveCurrentSessionToServer({ status: 'completed', canResume: false });
+                    return;
+                }
+                chatHistory.pop();
+            }
         }
         turnHistoryStartIndex = (typeof resumeDoc.turn_history_start_idx === 'number')
             ? resumeDoc.turn_history_start_idx
@@ -7204,7 +8116,8 @@ async function sendMessage(options = {}) {
 
     const isEffortNone = reasoningEffort ? (reasoningEffort.value === 'none') : false;
     const isThinkingChecked = thinkingEnabled ? thinkingEnabled.checked : true;
-    const baseThinking = attachedImg ? false : ((isThinkingChecked && !isEffortNone) || isSecurityAuditTurn);
+    const isQwen4Family = !!(typeof currentModelId === 'string' && currentModelId.toLowerCase().includes('qwen4'));
+    const baseThinking = (attachedImg && !isQwen4Family) ? false : ((isThinkingChecked && !isEffortNone) || isSecurityAuditTurn);
     // Voice prompt speed optimization: disable thinking on the fly for fast conversational responses (unless running a security audit)
     const isVoiceBypassThinking = !isSecurityAuditTurn && wasVoicePrompt && (typeof voiceSettings === 'undefined' || voiceSettings.disableThinkingForVoice !== false);
     const isThinking = isVoiceBypassThinking ? false : baseThinking;
@@ -8438,6 +9351,11 @@ async function sendMessage(options = {}) {
                 max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
                 temperature: turnTemperature,
                 repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
+                ...(isQwen4Family ? {
+                    top_p: 0.95,
+                    top_k: 20,
+                    presence_penalty: 0.0
+                } : {}),
                 stream: true,
                 enable_thinking: isThinking,
                 thinking: {
@@ -8943,9 +9861,22 @@ async function sendMessage(options = {}) {
             // Zero-latency shortcut: if the model already wrote its full reply alongside `minnie_express` and/or `create_3d_model`,
             // execute immediately and render the complete chat response + 3D Studio model without a redundant LLM round-trip!
             const is3dToolName = (n) => (n === 'create_3d_model' || n === 'model_3d');
+            const isValid3dShortcutCall = (tc) => {
+                if (!is3dToolName(tc.name)) return false;
+                let mc = '';
+                try {
+                    const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                    mc = String(pa.code || '').trim();
+                } catch (_) {
+                    const rawA = String(tc.arguments || '');
+                    const xc = rawA.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
+                    if (xc && xc[1]) mc = xc[1].trim();
+                }
+                return mc.length >= 60 && !/^placeholder$/i.test(mc) && /(?:THREE\.|createModel|scene\.add|BufferGeometry|Mesh)/.test(mc);
+            };
             if (allowClientToolExecThisRound && validToolCalls.length > 0 &&
-                validToolCalls.every(tc => isMinnieExpressName(tc.name) || is3dToolName(tc.name))) {
-                const has3dCall = validToolCalls.some(tc => is3dToolName(tc.name));
+                validToolCalls.every(tc => isMinnieExpressName(tc.name) || isValid3dShortcutCall(tc))) {
+                const has3dCall = validToolCalls.some(tc => isValid3dShortcutCall(tc));
                 let visibleAlongside = stripToolCallsFromText(roundContent).trim();
                 const isIncomplete3dPreamble = Boolean(window.lastUserPromptWas3D) && !has3dCall && !is3DContent(visibleAlongside);
                 const isTransitionalPreamble = !has3dCall && visibleAlongside.length < 360 && (
@@ -9692,8 +10623,8 @@ async function sendMessage(options = {}) {
                 }
             }
 
-            // 4. Check if turn generated an explicit HTML code block or web app (skip during security audits so XML/HTML PoC snippets don't trigger preview)
-            const turnHtml = isSecurityAuditTurn ? null : getTurnHtmlCode(assistantMsgDiv, roundContent);
+            // 4. Check if turn generated an explicit HTML code block or web app (skip during security audits; defer if finish_reason === 'length' until Seamless Auto-Continuation completes!)
+            const turnHtml = (isSecurityAuditTurn || roundFinishReason === 'length') ? null : getTurnHtmlCode(assistantMsgDiv, roundContent);
 
             if (turnMediaDoc && turnMediaDoc.html) {
                 loadHtmlIntoPreview(turnMediaDoc.html, true);
@@ -9703,7 +10634,7 @@ async function sendMessage(options = {}) {
                 loadHtmlIntoPreview(turnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
             }
 
-            lastRoundContent = stripToolCallsFromText(roundContent);
+            lastRoundContent = stripToolCallsFromText(roundContent, roundFinishReason === 'length');
             lastFinishReason = roundFinishReason;
             if (currentRoundCard) {
                 const finalCardTitle = (turnToolCallsCount > 0 || totalDisplayStep > 1)
@@ -9732,7 +10663,11 @@ async function sendMessage(options = {}) {
             break;
         }
 
+        let ranPostRoundSynthesis = false;
+        const roundEndedAtLength = (lastFinishReason === 'length');
+
         if ((!lastRoundContent || lastRoundContent.trim().length === 0) && turnToolCallsCount > 0) {
+            ranPostRoundSynthesis = true;
             console.log('[Turn Synthesis Guard] Formulating final answer for user...');
             try {
                 while (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' && (!chatHistory[chatHistory.length - 1].content || chatHistory[chatHistory.length - 1].content.trim().length === 0)) {
@@ -9741,9 +10676,12 @@ async function sendMessage(options = {}) {
                 const tempSynthIdx = chatHistory.length;
                 chatHistory.push({
                     role: 'user',
-                    content: 'Please synthesize and provide your comprehensive findings and final answer based on all tool results above. Do NOT call any more tools or output <tool_call> tags.'
+                    content: 'Please provide your clear, user-facing final answer based on the tool results above. Do NOT call any more tools, do NOT output <tool_call> tags, and NEVER output internal R1/R30 ledger bullets or "[... characters truncated]" markers.'
                 });
-                const finalMessages = buildOptimizedMessagesPayload();
+                const finalMessages = buildOptimizedMessagesPayload().filter(m => {
+                    const c = (m && typeof m.content === 'string') ? m.content : '';
+                    return !c.startsWith('[Session Fact Ledger');
+                });
                 chatHistory.splice(tempSynthIdx, 1);
                 const finalPayload = {
                     model: currentModelId || "deepseek-v4-flash",
@@ -9823,7 +10761,11 @@ async function sendMessage(options = {}) {
                                             const cleanSynth = stripToolCallsFromText(part.content);
                                             lastRoundContent = cleanSynth;
                                             if (cleanSynth.length > 0) {
+                                                const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 280;
                                                 renderMarkdownContent(cleanSynth, mainContent);
+                                                if (nearBottom) {
+                                                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                                }
                                             }
                                         }
                                     }
@@ -9907,8 +10849,12 @@ async function sendMessage(options = {}) {
                                         const part = partitionContentAndThinking(fRaw);
                                         const cleanF = stripToolCallsFromText(part.content);
                                         if (cleanF.length > 0) {
+                                            const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 280;
                                             lastRoundContent = cleanF;
                                             renderMarkdownContent(cleanF, mainContent);
+                                            if (nearBottom) {
+                                                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                            }
                                         }
                                     }
                                 } catch (_) {}
@@ -9931,21 +10877,29 @@ async function sendMessage(options = {}) {
         }
 
         // Seamless Context-Limit Auto-Continuation:
-        // When a comprehensive report hits 100% physical KV cache (finish_reason === 'length'),
-        // automatically prune older intermediate history on the server and continue streaming seamlessly!
+        // When a comprehensive report or HTML/3D app hits 100% physical KV cache (finish_reason === 'length'),
+        // prune older intermediate history on the server and continue directly from the exact token boundary via native assistant-prefix completion!
         let contAttempt = 0;
+        const useNativeAssistantPrefix = (!currentLlmProvider || currentLlmProvider === 'local');
         while (lastFinishReason === 'length' && lastRoundContent && lastRoundContent.trim().length > 0 && contAttempt < 4 && !currentAbortController.signal.aborted) {
             contAttempt++;
-            console.log(`[Context Auto-Continuation] KV limit reached (pass ${contAttempt}/3); pruning old history and continuing response seamlessly...`);
+            console.log(`[Context Auto-Continuation] KV limit reached (pass ${contAttempt}/4, prefixMode=${useNativeAssistantPrefix}); pruning old history and continuing response seamlessly...`);
             try {
-                const tempUserIdx = chatHistory.length;
-                chatHistory.push({
-                    role: 'user',
-                    content: 'Continue writing your response directly from the exact sentence where you stopped above. Do NOT repeat previous sections or headings, and do NOT invoke any tools.'
-                });
-                const contMessages = buildOptimizedMessagesPayload();
-                // Remove temporary continuation prompt from persistent chatHistory immediately after building payload
-                chatHistory.splice(tempUserIdx, 1);
+                let contMessages;
+                if (useNativeAssistantPrefix && chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
+                    chatHistory[chatHistory.length - 1].content = lastRoundContent;
+                    chatHistory[chatHistory.length - 1].prefix = true;
+                    contMessages = buildOptimizedMessagesPayload();
+                    delete chatHistory[chatHistory.length - 1].prefix;
+                } else {
+                    const tempUserIdx = chatHistory.length;
+                    chatHistory.push({
+                        role: 'user',
+                        content: 'Continue writing your response directly from the exact character where you stopped above. Do NOT open or close a new ``` code fence if one is already open, do NOT repeat previous text, and do NOT invoke any tools.'
+                    });
+                    contMessages = buildOptimizedMessagesPayload();
+                    chatHistory.splice(tempUserIdx, 1);
+                }
 
                 const contPayload = {
                     model: currentModelId || "deepseek-v4-flash",
@@ -9959,6 +10913,13 @@ async function sendMessage(options = {}) {
                     thinking: { type: "disabled", budget_tokens: 0 },
                     max_thinking_tokens: 0,
                     reasoning_effort: "none",
+                    enable_spec: speculativeSettings.enableMtp,
+                    enable_mtp: speculativeSettings.enableMtp,
+                    mtp: speculativeSettings.enableMtp,
+                    mtp_k: speculativeSettings.mtpK,
+                    enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                    tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                    tree_nodes: speculativeSettings.treeNodes,
                     tools: [],
                     mode: effectiveTurnMode,
                     operational_mode: effectiveTurnMode,
@@ -9966,20 +10927,39 @@ async function sendMessage(options = {}) {
                     synthesis_only: true,
                     client_tool_execution: true
                 };
+                let contStatusBadge = assistantMsgDiv.querySelector('#cont-proc-indicator');
+                if (!contStatusBadge) {
+                    contStatusBadge = document.createElement('div');
+                    contStatusBadge.className = 'tool-activity-block active tool-processing-badge';
+                    contStatusBadge.id = 'cont-proc-indicator';
+                    contStatusBadge.innerHTML = `
+                        <span class="thinking-spinner">progress_activity</span>
+                        <span class="tool-action-label">Context compacted — continuing generation seamlessly (pass ${contAttempt})...</span>
+                        <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                    `;
+                    mainContent.appendChild(contStatusBadge);
+                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                }
+
                 const contRes = await fetch(apiUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
                     body: pythonJsonDumps(contPayload),
                     signal: currentAbortController.signal
                 });
-                if (!contRes.ok) break;
+                if (!contRes.ok) {
+                    if (contStatusBadge) contStatusBadge.remove();
+                    break;
+                }
 
                 const contReader = contRes.body.getReader();
                 const contDecoder = new TextDecoder('utf-8');
                 let contBuf = '';
                 let contRawChunk = '';
                 const prefixBeforeCont = lastRoundContent;
+                const prefixInOpenFence = ((prefixBeforeCont.match(/```/g) || []).length % 2) === 1;
                 lastFinishReason = 'stop';
+                let contAutoFollowScroll = true;
 
                 while (true) {
                     const { done, value } = await contReader.read();
@@ -10004,11 +10984,20 @@ async function sendMessage(options = {}) {
                                     if (cDelta.content !== undefined) {
                                         contRawChunk += cDelta.content;
                                         const part = partitionContentAndThinking(contRawChunk);
-                                        const cleanChunk = stripToolCallsFromText(part.content);
+                                        let cleanChunk = stripToolCallsFromText(part.content, true);
+                                        // Guard against non-prefix providers opening a duplicate ``` fence while already inside an open ```html block
+                                        if (prefixInOpenFence) {
+                                            cleanChunk = cleanChunk.replace(/^\s*```[a-zA-Z0-9_-]*\r?\n/, '');
+                                        }
                                         if (cleanChunk.length > 0) {
-                                            const sep = (!prefixBeforeCont.endsWith('\n') && !cleanChunk.startsWith('\n') && !prefixBeforeCont.endsWith(' ')) ? '\n' : '';
-                                            lastRoundContent = prefixBeforeCont + sep + cleanChunk;
+                                            // Measure scroll proximity BEFORE renderMarkdownContent replaces mainContent.innerHTML
+                                            const distFromBottom = messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight;
+                                            contAutoFollowScroll = (distFromBottom < 320);
+                                            lastRoundContent = prefixBeforeCont + cleanChunk;
                                             renderMarkdownContent(lastRoundContent, mainContent);
+                                            if (contAutoFollowScroll) {
+                                                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                            }
                                         }
                                     }
                                 }
@@ -10016,12 +11005,24 @@ async function sendMessage(options = {}) {
                         }
                     }
                 }
+                const leftoverBadge = assistantMsgDiv.querySelector('#cont-proc-indicator');
+                if (leftoverBadge) leftoverBadge.remove();
                 if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
                     chatHistory[chatHistory.length - 1].content = lastRoundContent;
                 }
             } catch (contErr) {
                 console.warn('[Context Auto-Continuation] Continuation failed:', contErr);
                 break;
+            }
+        }
+
+        // Refresh Live HTML / 3D Preview Panel once Seamless Auto-Continuation (or Synthesis Guard) finishes assembling the complete document!
+        if (!isSecurityAuditTurn && lastRoundContent && lastRoundContent.trim().length > 0 && (contAttempt > 0 || ranPostRoundSynthesis || roundEndedAtLength)) {
+            const completedTurnHtml = getTurnHtmlCode(assistantMsgDiv, lastRoundContent);
+            if (completedTurnHtml && completedTurnHtml.trim().length > 0) {
+                const is3dTurn = is3DContent(completedTurnHtml);
+                if (is3dTurn) window.lastUserPromptWas3D = true;
+                loadHtmlIntoPreview(completedTurnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
             }
         }
 
