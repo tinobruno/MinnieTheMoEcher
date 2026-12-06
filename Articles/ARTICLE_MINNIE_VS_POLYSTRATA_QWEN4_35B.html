@@ -3,7 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Beating PolyStrata by 60%: Official Qwen4-35B-A3B at 80.1 tok/s on a 16 GB Consumer GPU — Tino Bruno</title>
+    <title>MinnieTheMoEcher v2.09: Official Qwen4-35B-A3B at 80.1 tok/s (+60% vs. PolyStrata) &amp; the Zero-Dependency C++ Agentic Studio — Tino Bruno</title>
+    <meta property="og:title" content="MinnieTheMoEcher v2.09 × Qwen4-35B-A3B: 80.1 tok/s (+60% vs. PolyStrata) &amp; Pure C++ Agentic Studio">
+    <meta property="og:description" content="100% first-party imatrix Qwen4-35B-A3B at 80.12 tok/s decode &amp; 1,085.5 tok/s prefill on an RTX 5060 Ti 16GB GPU, plus Studio WebGL2 debugger, pure-C++ agentic loop &amp; security hardening.">
+    <meta property="og:image" content="https://raw.githubusercontent.com/tinobruno/MinnieTheMoEcher/models/qwen4/graphics/qwen4_minnie_linkedin_cover.jpg">
+    <meta name="twitter:card" content="summary_large_image">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400;1,6..72,500&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -32,7 +36,7 @@
             --font-body: 'Newsreader', Georgia, serif;
             --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
             --font-mono: 'JetBrains Mono', monospace;
-            --content-width: 940px;
+            --content-width: 960px;
         }
 
         [data-theme="light"] {
@@ -62,8 +66,8 @@
             background-color: var(--bg);
             color: var(--text-primary);
             font-family: var(--font-body);
-            font-size: 1.22rem;
-            line-height: 1.78;
+            font-size: 1.2rem;
+            line-height: 1.76;
             -webkit-font-smoothing: antialiased;
             text-rendering: optimizeLegibility;
             transition: background-color 0.3s ease, color 0.3s ease;
@@ -96,7 +100,7 @@
         .nav-brand {
             font-family: var(--font-sans);
             font-weight: 800;
-            font-size: 0.96rem;
+            font-size: 0.95rem;
             display: flex;
             align-items: center;
             gap: 10px;
@@ -234,7 +238,7 @@
 
         .article-title {
             font-family: var(--font-sans);
-            font-size: 2.6rem;
+            font-size: 2.52rem;
             font-weight: 800;
             line-height: 1.18;
             letter-spacing: -0.03em;
@@ -244,9 +248,9 @@
 
         .article-subtitle {
             font-family: var(--font-sans);
-            font-size: 1.22rem;
+            font-size: 1.18rem;
             font-weight: 400;
-            line-height: 1.56;
+            line-height: 1.58;
             color: var(--text-secondary);
             margin-bottom: 32px;
         }
@@ -317,7 +321,7 @@
                 grid-template-columns: repeat(2, 1fr);
             }
             .article-title {
-                font-size: 1.98rem;
+                font-size: 1.94rem;
             }
         }
 
@@ -354,14 +358,14 @@
 
         .kpi-value {
             font-family: var(--font-mono);
-            font-size: 1.62rem;
+            font-size: 1.58rem;
             font-weight: 800;
             color: var(--text-primary);
             margin: 6px 0 4px 0;
         }
 
         .kpi-sub {
-            font-size: 0.75rem;
+            font-size: 0.74rem;
             color: var(--accent-cyan);
             font-family: var(--font-mono);
         }
@@ -371,7 +375,7 @@
         [data-theme="light"] .kpi-card.purple .kpi-sub { color: #7e22ce; }
         .kpi-card.amber .kpi-sub { color: var(--accent-amber); }
 
-        /* Package Feature Cards */
+        /* Package & Platform Feature Cards */
         .pkg-grid {
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -380,39 +384,56 @@
             font-family: var(--font-sans);
         }
 
-        @media (max-width: 820px) {
-            .pkg-grid {
+        .pillar-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 18px;
+            margin: 26px 0 36px 0;
+            font-family: var(--font-sans);
+        }
+
+        @media (max-width: 860px) {
+            .pkg-grid, .pillar-grid {
                 grid-template-columns: 1fr;
             }
         }
 
-        .pkg-card {
+        .pkg-card, .pillar-card {
             background: var(--surface-card);
             border: 1px solid var(--border);
             border-radius: var(--radius-md);
-            padding: 24px;
+            padding: 22px 24px;
             display: flex;
             flex-direction: column;
-            gap: 12px;
+            gap: 10px;
         }
 
-        .pkg-card.fast {
+        .pkg-card.fast, .pillar-card.cyan {
             border-top: 4px solid var(--accent-cyan);
         }
 
-        .pkg-card.q4k {
+        .pkg-card.q4k, .pillar-card.emerald {
             border-top: 4px solid var(--accent-green);
         }
 
+        .pillar-card.purple {
+            border-top: 4px solid var(--accent-purple);
+        }
+
+        .pillar-card.amber {
+            border-top: 4px solid var(--accent-amber);
+        }
+
         .pkg-title {
-            font-size: 1.15rem;
+            font-size: 1.12rem;
             font-weight: 800;
             color: var(--text-primary);
+            line-height: 1.3;
         }
 
         .pkg-repo {
             font-family: var(--font-mono);
-            font-size: 0.8rem;
+            font-size: 0.79rem;
             color: var(--accent-cyan);
             text-decoration: none;
             word-break: break-all;
@@ -423,24 +444,24 @@
         }
 
         .pkg-list {
-            margin: 4px 0 6px 18px;
-            font-size: 0.92rem;
-            line-height: 1.6;
+            margin: 4px 0 4px 18px;
+            font-size: 0.9rem;
+            line-height: 1.58;
             color: var(--text-primary);
         }
 
         .pkg-list li {
-            margin-bottom: 6px;
+            margin-bottom: 7px;
         }
 
         /* Headings & Paragraphs */
         h2 {
             font-family: var(--font-sans);
-            font-size: 1.72rem;
+            font-size: 1.7rem;
             font-weight: 800;
             letter-spacing: -0.02em;
             color: var(--text-primary);
-            margin: 52px 0 18px 0;
+            margin: 54px 0 18px 0;
             line-height: 1.28;
             display: flex;
             align-items: center;
@@ -459,23 +480,23 @@
 
         h3 {
             font-family: var(--font-sans);
-            font-size: 1.3rem;
+            font-size: 1.28rem;
             font-weight: 700;
             color: var(--text-primary);
-            margin: 32px 0 12px 0;
+            margin: 30px 0 12px 0;
         }
 
         p {
-            margin-bottom: 22px;
+            margin-bottom: 20px;
             color: var(--text-primary);
         }
 
         ul, ol {
-            margin: 0 0 24px 24px;
+            margin: 0 0 22px 24px;
         }
 
         li {
-            margin-bottom: 10px;
+            margin-bottom: 9px;
         }
 
         strong {
@@ -485,7 +506,7 @@
 
         code {
             font-family: var(--font-mono);
-            font-size: 0.85em;
+            font-size: 0.84em;
             background: rgba(56, 189, 248, 0.12);
             color: var(--accent-cyan);
             padding: 2px 6px;
@@ -494,7 +515,7 @@
 
         blockquote {
             font-family: var(--font-sans);
-            font-size: 1.06rem;
+            font-size: 1.04rem;
             background: var(--surface-card);
             border-left: 4px solid var(--accent-purple);
             padding: 20px 24px;
@@ -506,7 +527,7 @@
         /* Tables */
         .table-wrapper {
             overflow-x: auto;
-            margin: 26px 0 36px 0;
+            margin: 24px 0 36px 0;
             border-radius: var(--radius-md);
             border: 1px solid var(--border);
             background: var(--surface-card);
@@ -679,20 +700,35 @@
 
         .post-text-area {
             font-family: var(--font-sans);
-            font-size: 0.91rem;
-            line-height: 1.64;
+            font-size: 0.89rem;
+            line-height: 1.62;
             color: var(--text-primary);
             white-space: pre-wrap;
             background: rgba(8, 12, 20, 0.6);
             border: 1px solid var(--border);
             border-radius: var(--radius-sm);
             padding: 18px;
-            max-height: 580px;
+            max-height: 600px;
             overflow-y: auto;
+            outline: none;
+        }
+
+        .post-text-area:focus {
+            border-color: var(--accent-cyan);
         }
 
         [data-theme="light"] .post-text-area {
             background: #ffffff;
+        }
+
+        .char-badge {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            padding: 4px 10px;
+            border-radius: 14px;
+            background: rgba(34, 197, 94, 0.14);
+            color: var(--accent-green);
+            border: 1px solid rgba(34, 197, 94, 0.35);
         }
 
         .linkedin-mockup {
@@ -714,9 +750,9 @@
 
         .linkedin-content {
             padding: 16px;
-            font-size: 0.85rem;
+            font-size: 0.84rem;
             line-height: 1.56;
-            max-height: 490px;
+            max-height: 520px;
             overflow-y: auto;
             white-space: pre-wrap;
         }
@@ -761,7 +797,7 @@
     <nav class="top-nav">
         <a href="https://github.com/tinobruno/MinnieTheMoEcher" class="nav-brand" target="_blank">
             <span class="badge">Minnie v2.09</span>
-            <span>Official Qwen4-35B-A3B (80.1 tok/s) vs. PolyStrata • 16 GB Consumer GPU</span>
+            <span>Official Qwen4-35B-A3B (80.1 tok/s vs. PolyStrata) &amp; C++ Agentic Studio</span>
         </a>
         <div class="nav-actions">
             <a href="https://github.com/tinobruno/MinnieTheMoEcher/blob/models/qwen4/Articles/ARTICLE_MINNIE_VS_POLYSTRATA_QWEN4_35B.md" class="nav-btn" target="_blank">📄 GitHub Markdown</a>
@@ -775,21 +811,21 @@
     <!-- Main Article Container -->
     <article class="article-container" id="fullArticleBody">
 
-        <img src="../graphics/moecher_header_banner.jpg" alt="MinnieTheMoEcher Bare-Metal Agentic AI Runtime" class="hero-banner">
+        <img src="../graphics/qwen4_minnie_linkedin_cover.jpg" alt="MinnieTheMoEcher v2.09 × Qwen4-35B-A3B — 80.1 tok/s on 16GB GPU &amp; Pure C++ Agentic Studio" class="hero-banner">
 
         <div class="article-meta-tags">
             <span class="tag-pill cyan">Official Qwen4-35B-A3B</span>
-            <span class="tag-pill emerald">80.12 tok/s Decode • 1,085.5 tok/s Prefill</span>
-            <span class="tag-pill">RTX 5060 Ti 16GB GDDR7 + 32GB DDR5</span>
-            <span class="tag-pill amber">+60.2% vs. PolyStrata</span>
+            <span class="tag-pill emerald">80.12 tok/s • +60.2% vs. PolyStrata</span>
+            <span class="tag-pill">Pure C++ Agentic Studio + WebGL2</span>
+            <span class="tag-pill amber">Hardened Runtime Security &amp; Audit V2</span>
         </div>
 
         <h1 class="article-title">
-            Beating PolyStrata by 60%: Official Qwen4-35B-A3B at 80.1 tok/s Decode &amp; 1,085 tok/s Prefill on a 16 GB Consumer GPU
+            MinnieTheMoEcher v2.09: Official Qwen4-35B-A3B at 80.1 tok/s (+60% vs. PolyStrata) &amp; the Zero-Dependency C++ Agentic Studio
         </h1>
 
         <p class="article-subtitle">
-            How we built a 100% first-party GPU <code>imatrix</code> quantization pipeline and bare-metal Blackwell <code>sm_120a</code> engine directly from Alibaba's official 105.8 GiB BF16 <code>safetensors</code>—what changed architecturally from <code>Qwen 3.8 Flash-Next</code>, and a deep dive into the two native Hugging Face packages we just published.
+            How we built a 100% first-party GPU <code>imatrix</code> quantization pipeline and bare-metal Blackwell <code>sm_120a</code> engine directly from Alibaba's official 105.8 GiB BF16 <code>safetensors</code>—plus a deep dive into our redesigned Studio Web UI, internal WebGL2 GPU debugger, pure in-process C++ agentic loop, and defense-in-depth runtime security.
         </p>
 
         <div class="author-box">
@@ -800,7 +836,7 @@
                     <div class="author-title">AI Architect &amp; High-Performance Compute Engineer • Author of MinnieTheMoEcher</div>
                 </div>
             </div>
-            <div class="reading-time">8 MIN READ • ARCHITECTURE, CUDA SASS &amp; HUGGING FACE RELEASE</div>
+            <div class="reading-time">11 MIN READ • QWEN4 CUDA SASS, STUDIO UI, C++ AGENCY &amp; SECURITY</div>
         </div>
 
         <!-- Hero KPI Summary Cards -->
@@ -821,29 +857,28 @@
                 <div class="kpi-sub">+17.7% vs PolyStrata • 92.0% MTP</div>
             </div>
             <div class="kpi-card amber">
-                <div class="kpi-label">vs. Qwen 3.8 Flash-Next</div>
-                <div class="kpi-value">3.86× Speed</div>
-                <div class="kpi-sub">39.7× Faster Prefill (1,085 vs 27)</div>
+                <div class="kpi-label">Pure C++ Agentic Loop</div>
+                <div class="kpi-value">0 CLI Deps</div>
+                <div class="kpi-sub">~250ms V8 + WebGL2 Self-Heal</div>
             </div>
         </div>
 
         <p>
-            <strong>Executive Summary:</strong> With the arrival of Alibaba's official <strong><a href="https://huggingface.co/Qwen/Qwen4-35B-A3B" target="_blank" style="color: var(--accent-cyan);"><code>Qwen/Qwen4-35B-A3B</code></a></strong> (<code>105.84 GiB</code> BF16 <code>safetensors</code> — uniting Gated DeltaNet, Query-Sparse Attention, 4-stream Gated Residual Hyper-Connections, a <code>21.5 GiB</code> Layer-2 Per-Layer N-Gram Embedding table, 3D Interleaved M-RoPE Vision, and a native 1-layer <strong>NextN Multi-Token Prediction</strong> drafter), we engineered a dedicated <code>qwen4</code> bare-metal module and <strong>100% first-party GPU <code>imatrix</code> quantizer</strong> inside <strong>MinnieTheMoEcher (<code>moecher.exe</code>)</strong>—with zero Unsloth or third-party GGUF dependencies.
+            <strong>Executive Summary:</strong> With the arrival of Alibaba's official <strong><a href="https://huggingface.co/Qwen/Qwen4-35B-A3B" target="_blank" style="color: var(--accent-cyan);"><code>Qwen/Qwen4-35B-A3B</code></a></strong> (<code>105.84 GiB</code> BF16 <code>safetensors</code> — uniting Gated DeltaNet, Query-Sparse Attention, 4-stream Gated Residual Hyper-Connections, a <code>21.5 GiB</code> Layer-2 Per-Layer N-Gram Embedding table, 3D Interleaved M-RoPE Vision, and a native 1-layer <strong>NextN Multi-Token Prediction</strong> drafter), we engineered a dedicated <code>qwen4</code> bare-metal module and <strong>100% first-party GPU <code>imatrix</code> quantizer</strong> inside <strong>MinnieTheMoEcher v2.09 (<code>moecher.exe</code>)</strong>—with zero Unsloth or third-party GGUF dependencies.
         </p>
 
         <p>
-            On a mainstream consumer Windows 11 PC (<strong>NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7 + 32 GB DDR5 RAM</strong>), our two newly published Hugging Face packages outperform every competing local runtime on both decode and prefill:
+            On a mainstream consumer Windows 11 PC (<strong>NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7 + 32 GB DDR5 RAM</strong>), our two newly published Hugging Face packages claim #1 and #2 across every local runtime tested—beating <strong>PolyStrata <code>v0.1.33</code></strong> by <strong>+60.2% in decode</strong> and <strong>+11.1% in prefill</strong> in All-VRAM mode (<code>80.12 tok/s</code> / <code>1,085.49 tok/s</code>), and still beating PolyStrata by <strong>+17.7%</strong> even when running near-lossless 4.5-bit <code>Q4_K</code> weights in 3-Tier Hybrid mode (<code>58.84 tok/s</code>).
         </p>
 
-        <ul>
-            <li><strong><code>moecher-qwen4-35b-a3b-16g</code> (<code>16g_fast</code> — 100% All-VRAM <code>imatrix</code> <code>IQ3_XXS</code>/<code>IQ2_XS</code>):</strong> Reaches <strong><code>80.12 tok/s</code> decode</strong> and <strong><code>1,085.49 tok/s</code> prefill</strong> (<code>90.3%</code> NextN MTP acceptance)—<strong>+60.2% faster decode and +11.1% faster prefill than PolyStrata (<code>50.0 tok/s</code> / <code>976.7 tok/s</code>)</strong>, ~2.9× faster than <code>llama.cpp</code>, and <strong>3.86× faster decode / 39.7× faster prefill</strong> than our prior <code>Qwen 3.8 Flash-Next</code>!</li>
-            <li><strong><code>moecher-qwen4-35b-a3b-q4k</code> (<code>16g_q4k</code> — 4.5-bit <code>Q4_K</code> 16 GB Hybrid / 24 GB+ All-VRAM):</strong> Reaches <strong><code>58.84 tok/s</code> decode</strong> (<code>92.0%</code> NextN MTP acceptance) and <strong><code>745.95 tok/s</code> prefill</strong> on a 16 GB GPU—<strong>beating PolyStrata by +17.7% even while running near-lossless 4.5-bit <code>Q4_K</code> weights</strong>, and automatically running 100% All-VRAM on <code>&gt;= 24 GB</code> GPUs (RTX 3090 / 4090 / 5090).</li>
-        </ul>
+        <p>
+            Just as importantly, token speed is only half the story. Alongside <code>qwen4</code>, <strong>MinnieTheMoEcher v2.09</strong> transforms the single self-contained <code>moecher.exe</code> binary into a complete <strong>Zero-Dependency C++ Agentic &amp; Creative Studio</strong>—introducing a restyled 3-column Dark/Light Web UI with live SSE KV telemetry, an internal <strong>WebGL1/WebGL2 GPU diagnostic console</strong> with <code>1:1</code> line-accurate click-to-editor jumping and <code>Ctrl+F</code>/<code>Ctrl+H</code> Search &amp; Replace, <strong>pure in-process C++17 workspace tools</strong> with automatic <code>~250 ms</code> Chrome V8 + WebGL2 closed-loop self-healing, seamless <code>100%</code>-KV prefix auto-continuation, and six layers of defense-in-depth security hardening.
+        </p>
 
-        <h2>1. The Head-to-Head Windows 11 Benchmark Scorecard</h2>
+        <h2>1. Head-to-Head Inference Scorecard: Minnie vs. PolyStrata (<code>v0.1.33</code>) &amp; Local Runtimes</h2>
 
         <p>
-            Every engine was evaluated on the exact same consumer workstation (<strong>NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7, Blackwell <code>sm_120a</code>, + 32 GB DDR5 RAM on Windows 11</strong>) across long-context prompt ingestion (<code>~1,589</code> tokens) and deterministic multi-step reasoning/code generation (<code>temp = 0.0</code> greedy):
+            Every engine was evaluated on the exact same consumer workstation (<strong>NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7, Blackwell <code>sm_120a</code>, + 32 GB DDR5 RAM on Windows 11</strong>) across long-context prompt ingestion (<code>~1,589</code> tokens) and deterministic multi-step reasoning and code generation (<code>temp = 0.0</code> greedy):
         </p>
 
         <div class="table-wrapper">
@@ -967,14 +1002,14 @@
             </div>
         </div>
 
+        <p>
+            <strong>Why Both Minnie Packages Beat PolyStrata on the Same 16 GB GPU:</strong> PolyStrata <code>v0.1.33</code> already outperforms generic GGUF executors by combining tiered <code>.strata</code> weights with NextN speculative decoding (<code>50.00 tok/s</code>). Minnie pulls ahead in both configurations because <code>ple_ngram.bin</code> (<code>10.73 GiB</code>) consumes <strong><code>0 MiB</code> of GPU VRAM</strong>, freeing the entire 16 GB GDDR7 budget for active compute: in <code>16g_fast</code>, <strong>100% of all <code>10,496</code> experts stay resident in VRAM</strong> with zero host syncs (<code>80.12 tok/s</code>, <strong>+60.2%</strong>); and in <code>16g_q4k</code>, Minnie's 3-Tier Hot L1 VRAM + Dynamic LRU + Pinned RAM + Lock-Free AVX2 engine still hits <strong><code>58.84 tok/s</code> (+17.7%)</strong> at uniform 4.5-bit <code>Q4_K</code> precision.
+        </p>
+
         <h2>2. What Changed From <code>Qwen 3.8 Flash-Next</code> to Official <code>Qwen4-35B-A3B</code>?</h2>
 
         <p>
-            Earlier, we benchmarked <strong><code>Qwen 3.8 Flash-Next</code></strong> (<code>qwen4exp</code>) on this exact same RTX 5060 Ti 16 GB PC at <strong><code>20.74 tok/s</code> decode</strong> and <strong><code>27.31 tok/s</code> prefill</strong>. Today, official <strong><code>Qwen4-35B-A3B</code></strong> (<code>qwen4</code>) reaches <strong><code>80.12 tok/s</code> decode (<code>3.86×</code> faster)</strong> and <strong><code>1,085.49 tok/s</code> prefill (<code>39.7×</code> faster)</strong>—while operating at much higher bit precision (<code>IQ3_XXS</code>/<code>IQ2_XS</code> and <code>Q4_K</code> vs. <code>1.5-bit</code> <code>IQ1_M</code>).
-        </p>
-
-        <p>
-            Here is the complete architectural comparison between experimental <code>Qwen 3.8 Flash-Next</code> and Alibaba's official <code>Qwen4-35B-A3B</code>:
+            Compared to our earlier <strong><code>Qwen 3.8 Flash-Next</code></strong> (<code>qwen4exp</code>) benchmark on this exact PC (<code>20.74 tok/s</code> decode / <code>27.31 tok/s</code> prefill), official <strong><code>Qwen4-35B-A3B</code></strong> (<code>qwen4</code>) delivers a <strong><code>3.86×</code> decode speedup</strong> and a <strong><code>39.7×</code> prefill speedup</strong> while operating at much higher bit precision (<code>IQ3_XXS</code>/<code>IQ2_XS</code> and <code>Q4_K</code> vs. <code>1.5-bit</code> <code>IQ1_M</code>):
         </p>
 
         <div class="table-wrapper">
@@ -1068,7 +1103,7 @@
             </div>
         </div>
 
-        <h2>4. Bare-Metal Engineering Deep Dive: How We Beat PolyStrata by +60.2%</h2>
+        <h2>4. Bare-Metal CUDA &amp; SASS Deep Dive: How We Beat PolyStrata by +60.2%</h2>
 
         <p>
             Surpassing PolyStrata's <code>50.0 tok/s</code> decode and <code>976.7 tok/s</code> prefill on identical Windows 11 hardware required four surgical systems optimizations across CUDA SASS compilation, GPU-autonomous tile scheduling, NextN graph pruning, and the Windows NT memory manager:
@@ -1081,7 +1116,7 @@
 
         <h3>2. Eliminating Hidden CUDA SASS Stack Spills (<code>STACK: 0</code> Verified via <code>cuobjdump</code>)</h3>
         <p>
-            Inspecting compiled Blackwell <code>sm_120a</code> SASS with <code>cuobjdump -res-usage</code> uncovered a subtle bottleneck: because the per-expert token count <code>n_tok</code> inside multi-token MoE tiles was a runtime loop bound, <code>nvcc</code> spilled <code>float acc[c]</code> and the 72-byte <code>Qf4MoETileTask</code> struct into <strong>160–192 bytes of local GDDR7 DRAM stack memory per thread</strong>. Caching the task descriptor once in <code>__shared__ Qf4MoETileTask s_tk</code> and templating on compile-time <code>&lt;int QUANT_TYPE, int MAX_TM&gt;</code> with <code>#pragma unroll</code> reduced local stack usage to <strong><code>0 bytes</code> across every single kernel in <code>qwen4_family_kernels.cu.obj</code></strong>:
+            Inspecting compiled Blackwell <code>sm_120a</code> SASS with <code>cuobjdump -res-usage</code> uncovered a silent bottleneck: because the per-expert token count <code>n_tok</code> inside multi-token MoE tiles was a runtime loop bound, <code>nvcc</code> spilled <code>float acc[c]</code> and the 72-byte <code>Qf4MoETileTask</code> struct into <strong>160–192 bytes of local GDDR7 DRAM stack memory per thread</strong>. Caching the task descriptor once in <code>__shared__ Qf4MoETileTask s_tk</code> and templating on compile-time <code>&lt;int QUANT_TYPE, int MAX_TM&gt;</code> with <code>#pragma unroll</code> reduced local stack usage to <strong><code>0 bytes</code> across every single kernel in <code>qwen4_family_kernels.cu.obj</code></strong>:
         </p>
 
         <div class="arch-diagram">// Verified via `cuobjdump -res-usage qwen4_family_kernels.cu.obj` on Blackwell sm_120a:
@@ -1094,24 +1129,152 @@
             During prompt prefill (<code>M = 512</code> chunks), Minnie dequantizes <code>Q8_0</code> trunk weights into reusable scratch VRAM and dispatches native <strong>Blackwell BF16 Tensor Core <code>cublasGemmEx</code></strong> alongside vectorized <code>128-bit uint4</code> QSA Sparse Indexer kernels—pushing prefill to <strong><code>1,085.49 tok/s</code></strong>. Meanwhile, calling Windows' <code>PrefetchVirtualMemory()</code> API at load time streams <code>ple_ngram.bin</code> (<code>10.73 GiB</code>) into the <strong>OS Standby Page Cache</strong> (<code>0 B</code> of private process commit charge!), eliminating 25,000+ synchronous 4 KB NVMe page faults on first prompt ingestion.
         </p>
 
-        <h3>4. NextN MTP Dead-MoE Pruning (<code>skip_ffn</code>)</h3>
+        <h3>4. NextN MTP Dead-MoE Pruning (<code>skip_ffn</code>) &amp; Speculative Penalty Precision</h3>
         <p>
-            Because <code>blk.40</code>'s output feeds directly into <code>lm_head</code>, its 256-expert MoE FFN is mathematically dead for tokens <code>[0 .. N-2]</code> during prefill and for token <code>0</code> whenever both tokens of an <code>M = 2</code> verification step are accepted! Skipping <code>mtp.layers.0.mlp</code> via <code>skip_ffn = true</code> updates <code>blk.40</code>'s QSA KV cache in <code>&lt; 90 µs</code> and trims NextN drafting latency down to just <strong><code>2.12 ms</code></strong>.
+            Because <code>blk.40</code>'s output feeds directly into <code>lm_head</code>, its 256-expert MoE FFN is mathematically dead for tokens <code>[0 .. N-2]</code> during prefill and for token <code>0</code> whenever both tokens of an <code>M = 2</code> verification step are accepted! Skipping <code>mtp.layers.0.mlp</code> via <code>skip_ffn = true</code> updates <code>blk.40</code>'s QSA KV cache in <code>&lt; 90 µs</code> and trims NextN drafting latency down to just <strong><code>2.12 ms</code></strong>. We also fixed batch speculative penalty double-counting and calibrated <code>qwen4</code>'s non-thinking <code>presence_penalty</code> default to <code>0.0</code>, keeping multi-thousand-token shader and C++ generations laser-coherent.
         </p>
 
         <blockquote>
             "Owning the entire stack—from ingesting Alibaba's official BF16 safetensors with our own GPU imatrix quantizer, down to verifying 0-byte SASS register spills and pre-warming Windows' Standby Page Cache—is the difference between 28 tok/s and 80.12 tok/s on the exact same 16 GB consumer GPU."
         </blockquote>
 
-        <h2>5. Try Both Qwen4-35B-A3B Packages Today</h2>
+        <h2>5. Beyond Raw Speed: The Redesigned Studio Web UI, Live WebGL2 Debugger &amp; 3D Studio</h2>
 
-        <div class="arch-diagram"># Option A — 16g_fast: 80.12 tok/s Decode &amp; 1,085.5 tok/s Prefill (100% All-VRAM on 16 GB GPUs)
+        <p>
+            Most local CLI inference engines stop at streaming text into a terminal—leaving you to stitch together external frontends, code editors, Chrome DevTools (<code>F12</code>), and 3D asset viewers. In <strong>MinnieTheMoEcher v2.09</strong>, the entire creative and engineering Studio UI is compiled straight into <code>moecher.exe</code>:
+        </p>
+
+        <div class="pillar-grid">
+            <div class="pillar-card cyan">
+                <div class="tag-pill cyan" style="align-self: flex-start;">Studio Shell &amp; Telemetry</div>
+                <div class="pkg-title">3-Column Dark/Light UI &amp; Live KV Monitor</div>
+                <ul class="pkg-list">
+                    <li><strong>1-Second Live SSE KV Telemetry:</strong> Real-time tracking of GDN recurrent state slots, sparse QSA KV utilization, and tok/s during prefill and decode.</li>
+                    <li><strong>Hybrid Cloud Routing:</strong> Collapsible switcher between 100% local models and Google Ultra OAuth (sandboxed <code>agy.exe</code>), Gemini AI Studio, Claude, and OpenAI.</li>
+                    <li><strong>Expressive Minnie Avatars:</strong> Dynamic inline states (<code>[[minnie:&lt;expr&gt;]]</code>) across dark and light studio themes.</li>
+                </ul>
+            </div>
+
+            <div class="pillar-card emerald">
+                <div class="tag-pill emerald" style="align-self: flex-start;">Live WebGL2 &amp; Code IDE</div>
+                <div class="pkg-title">GPU Console, 1:1 Line Jump &amp; Ctrl+F/H</div>
+                <ul class="pkg-list">
+                    <li><strong>Full WebGL1/WebGL2 Diagnostics:</strong> Captures <code>gl.getError()</code> across textures/FBOs/uniforms/draws, <code>getShaderInfoLog</code> + GLSL lines, <code>getProgramInfoLog</code>, incomplete FBO status, and CORS errors directly inside the internal Console tab.</li>
+                    <li><strong>Zero-Offset <code>1:1</code> Line Mapping:</strong> Single-line <code>about:srcdoc</code> bridge ensures Console line badges (<code>L119</code>) jump straight to the exact line in the Code Editor, alongside <strong>1-click <code>🔧 Fix Error</code></strong>.</li>
+                    <li><strong><code>📂 Open File</code> &amp; Search/Replace:</strong> Load local files into any chat and use <code>Ctrl+F</code> / <code>Ctrl+H</code> with Case, Regex, and live syntax-aligned match highlights.</li>
+                </ul>
+            </div>
+
+            <div class="pillar-card purple">
+                <div class="tag-pill" style="align-self: flex-start;">Interactive 3D Workbench</div>
+                <div class="pkg-title">3D Studio, PBR Inspector &amp; GLB/OBJ Export</div>
+                <ul class="pkg-list">
+                    <li><strong>Docked PBR &amp; Transform Inspector:</strong> Real-time roughness, metalness, emissive, transform, and scene hierarchy editing.</li>
+                    <li><strong>Geometry &amp; Texture Tools:</strong> Interactive vertex-edit and wireframe modes, built-in photo texture cropper, and UV tiling/offset controls.</li>
+                    <li><strong>Procedural + Export Pipeline:</strong> Verified non-stub Three.js generation (<code>create_3d_model</code>) with 1-click <strong>GLB</strong> and <strong>OBJ</strong> scene export.</li>
+                </ul>
+            </div>
+        </div>
+
+        <h2>6. Pure C++ Agentic Runtime: Zero CLI Bloat, Closed-Loop Browser Self-Healing &amp; Audit V2</h2>
+
+        <p>
+            Traditional coding agents shell out to external Python scripts, Node.js helpers, or POSIX utilities (<code>grep</code>, <code>sed</code>, <code>find</code>, <code>ls</code>) dozens of times per task. On Windows workstations, shell escaping quirks and missing CLI packages routinely derail autonomous runs—and violate Minnie's core principle: <strong>zero user-installed runtime dependencies</strong>.
+        </p>
+
+        <p>
+            Because <code>moecher.exe</code> <em>is</em> both the LLM engine and the agentic host, <strong>v2.09 executes core software engineering directly in-process in native C++17</strong> and closes the loop with the live browser GPU engine:
+        </p>
+
+        <div class="arch-diagram">┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│  CLOSED-LOOP PURE C++ AGENTIC &amp; LIVE BROWSER GPU VERIFICATION PIPELINE (moecher.exe)     │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│  1. Native C++17 Workspace Recon (`src/tool_exec.hpp` — 0 Shell / 0 Python Spawned!)     │
+│     • `list_directory` &amp; `search_files` (std::filesystem + regex/glob in ~0.2 ms)        │
+│     • `read_file`, `write_file`, `edit_file` (surgical exact-match patching)             │
+│                                      │                                                   │
+│                                      ▼                                                   │
+│  2. Automatic ~250 ms Chrome V8 + WebGL2 Live Preview Mount on HTML Write/Edit           │
+│     • Executes real V8 JS, compiles GLSL shaders, checks FBO completeness &amp; `gl.getError`│
+│     • Appends `[Live Browser Preview Check: PASSED]` OR exact `Line N` stack trace       │
+│       directly into the tool response so Qwen4 self-heals at ~70–80 tok/s (with MTP!)    │
+│                                      │                                                   │
+│                                      ▼                                                   │
+│  3. Long-Horizon Continuity (`100%` KV Window Guard + Anti-Thrashing Memory)             │
+│     • Protects 38 KB (8 rounds) of active working-set code from context pruning          │
+│     • Distills Session Fact Ledger &amp; resumes mid-token via `"prefix": true` completion   │
+└──────────────────────────────────────────────────────────────────────────────────────────┘</div>
+
+        <ul>
+            <li><strong>NextN MTP Active on Tool Turns (<code>~70–80 tok/s</code>):</strong> Re-enabling Qwen4's native <code>blk.40</code> speculative drafter during structured <code>&lt;tool_call&gt;</code> generation—while eliminating duplicate system tool-schema blocks—accelerates multi-file coding and surgical <code>edit_file</code> patches by over <code>+55%</code>.</li>
+            <li><strong>Autonomous Multi-Pass Security Audit Engine V2 (<code>src/audit_v2.cpp</code>):</strong> Automatically clones target Git URLs and branches, runs C++/CUDA/Web polyglot reconnaissance with strict sibling-repository isolation, and enforces a deterministic <strong>pre-report citation &amp; verbatim-snippet verification gate</strong> so hallucinated file paths or line numbers never reach the final audit report.</li>
+        </ul>
+
+        <h2>7. Defense-in-Depth Runtime &amp; Application Security</h2>
+
+        <p>
+            Giving an 80 tok/s local model agency over files, network fetches, and optional host builds requires enterprise-grade isolation. In commits <code>28be80e</code> and <code>3a42a59</code>, we hardened every boundary of <code>moecher.exe</code>:
+        </p>
+
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Security Layer</th>
+                        <th>Enforcement Mechanism Inside <code>moecher.exe</code></th>
+                        <th>Threat Mitigated</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr class="highlight-row">
+                        <td><strong>1. Startup Capability Gates + Logits Masking</strong></td>
+                        <td><code>--tools</code>, <code>--allow-file-write</code>, and <code>--allow-host-exec</code> are <strong>off by default</strong> at CLI startup and immutable from the UI/API; <code>disallow_tool_calls_</code> masks <code>&lt;tool_call&gt;</code> tokens directly at the CUDA sampler when disabled.</td>
+                        <td>Prevents UI privilege escalation and eliminates hallucinated raw tool markup in safe chat mode.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>2. Canonical Workspace Confinement</strong></td>
+                        <td>All file operations resolve via <code>std::filesystem::weakly_canonical</code> against <code>--workspace</code>; out-of-workspace paths pause execution behind an interactive UI authorization modal.</td>
+                        <td>Blocks <code>../</code> traversal, symlink escapes, and silent reads/writes outside the project root.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>3. CSRF &amp; Anti-Drive-By Browser Gate</strong></td>
+                        <td>Per-instance <code>X-Moecher-CSRF</code> token + strict <code>Origin</code> and <code>Sec-Fetch-Site</code> (<code>cross-site</code> &rarr; <code>403</code>) validation on state-changing routes.</td>
+                        <td>Stops malicious third-party websites open in your browser from invoking <code>localhost:8001</code>.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>4. Constant-Time LAN Authentication</strong></td>
+                        <td>Constant-time byte comparison for <code>Authorization: Bearer</code> / <code>X-API-Key</code> when serving over LAN (<code>--host 0.0.0.0</code>).</td>
+                        <td>Eliminates timing side-channel attacks on API credentials.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>5. SSRF &amp; Media Intent Isolation</strong></td>
+                        <td><code>fetch_url</code> and <code>/api/proxy</code> block loopback, RFC1918 private, and cloud link-local IPs (<code>127/8</code>, <code>10/8</code>, <code>169.254/16</code>, <code>::1</code>, <code>fe80::/10</code>); strict <code>\b...\b</code> word-boundary regex guards media embeds.</td>
+                        <td>Prevents Server-Side Request Forgery against internal services and false-positive media hijacks.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>6. MCP Environment Secret Redaction</strong></td>
+                        <td>Automatically masks <code>*KEY*</code>, <code>*TOKEN*</code>, <code>*SECRET*</code>, and <code>*PASSWORD*</code> env vars in <code>/api/mcp</code> status payloads and logs.</td>
+                        <td>Prevents accidental credential leakage in UI diagnostics or shared transcripts.</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <h2>8. Try Qwen4-35B-A3B &amp; the Pure-C++ Agentic Studio Today</h2>
+
+        <div class="arch-diagram"># 1. Download your preferred First-Party Qwen4-35B-A3B package:
+#    Option A — 16g_fast: 80.12 tok/s Decode &amp; 1,085.5 tok/s Prefill (100% All-VRAM on 16 GB GPUs)
 python scripts/download_model.py --model qwen4_16g
+
+#    Option B — 16g_q4k: 58.84 tok/s on 16 GB Hybrid / 100% All-VRAM on &gt;= 24 GB GPUs (4.5-bit Q4_K)
+python scripts/download_model.py --model qwen4_q4
+
+# 2A. Launch in Safe Conversational &amp; Creative Mode (Default-Deny Sandbox):
 .\moecher.exe -m models/qwen4_35b_a3b_16g/moecher_manifest.json --port 8001
 
-# Option B — 16g_q4k: 58.84 tok/s on 16 GB Hybrid / 100% All-VRAM on &gt;= 24 GB GPUs (4.5-bit Q4_K)
-python scripts/download_model.py --model qwen4_q4
-.\moecher.exe -m models/qwen4_35b_a3b_q4k/moecher_manifest.json --port 8001</div>
+# 2B. Launch in Full Pure-C++ Agentic Coding &amp; Live WebGL2 Self-Healing Mode (Zero Shell Needed!):
+.\moecher.exe -m models/qwen4_35b_a3b_16g/moecher_manifest.json --port 8001 `
+  --agentic-mode --tools --allow-file-write --workspace E:\my_project</div>
 
         <!-- Author Social Sharing Drawer (Open by default for immediate 1-click LinkedIn publishing) -->
         <details open class="linkedin-hub" style="cursor: pointer;">
@@ -1120,70 +1283,44 @@ python scripts/download_model.py --model qwen4_q4
             <div class="hub-grid">
                 <div class="post-editor-box">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px;">
-                        <span style="font-weight: 700; font-size: 0.95rem;">📄 LinkedIn Feed Post Draft</span>
+                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                            <span style="font-weight: 700; font-size: 0.95rem;">📄 LinkedIn Feed Post (Editable)</span>
+                            <span class="char-badge" id="linkedinCharCount">0 / 3,000 chars</span>
+                        </div>
                         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                            <a href="../graphics/qwen4_minnie_linkedin_cover.jpg" download="qwen4_minnie_linkedin_cover.jpg" class="nav-btn">🖼️ Save Cover</a>
                             <button class="nav-btn" onclick="copyPlainPost()">Copy Plain</button>
                             <button class="nav-btn primary" onclick="copyLinkedInFeedPost()">⚡ Copy 1-Click for LinkedIn</button>
                         </div>
                     </div>
-                    <div class="post-text-area" id="linkedinPostRaw">Can a mainstream *16 GB consumer GPU* on Windows 11 run Alibaba's new official *Qwen4-35B-A3B* (Gated DeltaNet + Query-Sparse Attention + 21.5 GiB N-Gram PLE + Vision + NextN MTP) at *80+ tokens/sec*—with *zero* third-party GGUF or Unsloth dependencies?
+                    <div class="post-text-area" id="linkedinPostRaw" contenteditable="true" spellcheck="false">Can a *16 GB consumer GPU* on Windows 11 run Alibaba's official *Qwen4-35B-A3B* at *80+ tok/s*—beat *PolyStrata* by *+60.2%*—AND power a self-healing WebGL2/3D Agentic Studio inside one zero-dependency C++ binary?
 
-Today we are releasing a dedicated bare-metal *qwen4* engine in *MinnieTheMoEcher v2.09* alongside *two first-party native packages on Hugging Face*, quantized directly from Alibaba's official 105.8 GiB BF16 safetensors via our own GPU *imatrix* pipeline.
+Today we're releasing *MinnieTheMoEcher v2.09*: a bare-metal *qwen4* CUDA engine, *two 1st-party Hugging Face packages* (quantized directly from Alibaba's 105.8 GiB BF16 safetensors—0 Unsloth or 3rd-party GGUFs), plus major upgrades across UI, C++ agency &amp; security!
 
-On an *NVIDIA RTX 5060 Ti 16 GB GDDR7 + 32 GB DDR5 Windows 11 PC*, Minnie beats *PolyStrata v0.1.33* by *+60.2% in decode* and *+11.1% in prefill*—and leaps *3.86× in decode / 39.7× in prefill* ahead of our prior *Qwen 3.8 Flash-Next*!
+📊 *WINDOWS 11 SCORECARD (RTX 5060 Ti 16GB + 32GB DDR5)*
+🥇 *Minnie 16g_fast (100% All-VRAM imatrix IQ3_XXS/IQ2_XS):*
+• *80.12 tok/s* decode | *1,085.5 tok/s* prefill | 90.3% MTP (+60.2% decode &amp; +11.1% prefill vs PolyStrata!)
+🥈 *Minnie 16g_q4k (4.5-bit Q4_K Hybrid / 24GB+ VRAM):*
+• *58.84 tok/s* decode | *746.0 tok/s* prefill | 92.0% MTP (+17.7% vs PolyStrata even at 4.5-bit!)
+🥉 *PolyStrata v0.1.33 (.strata + MTP):* 50.00 tok/s | 976.7 tok/s prefill
+4️⃣ *llama.cpp (-ot MoE, no MTP):* ~28.0 tok/s | ~380 tok/s prefill
+5️⃣ *Prior Qwen 3.8 Flash-Next:* 20.74 tok/s | 27.3 tok/s (3.86× decode &amp; 39.7× prefill leap!)
+6️⃣ *vLLM / SGLang (WSL2):* ~9.0 tok/s
 
-━━━━━━━━━━━━━━━━━━━━━
-📊 *LIVE WINDOWS 11 SCORECARD (RTX 5060 Ti 16GB + 32GB DDR5)*
-━━━━━━━━━━━━━━━━━━━━━
+⚡ *Why so fast?* Zero-sync GPU MoE tile building across 41 layers, *0-byte CUDA SASS stack spills* (STACK: 0 via cuobjdump), NextN skip_ffn pruning, and 10.73 GiB 2/3-gram PLE at *0 MiB VRAM* in Windows' OS Standby Cache!
 
-🥇 *MinnieTheMoEcher — 16g_fast (100% All-VRAM imatrix IQ3_XXS/IQ2_XS):*
-• *80.12 tok/s* decode | *1,085.5 tok/s* prefill | *90.3%* NextN MTP accept (+60.2% vs PolyStrata!)
+🛠️ *WHAT'S NEW IN MINNIE v2.09*
+🎨 *Studio UI &amp; WebGL2/3D Workbenches:* 3-col Dark/Light UI, 1s SSE KV telemetry, Hybrid Cloud routing, internal *WebGL1/WebGL2 GPU console* (gl.getError, GLSL shader/link logs, FBO status) with 1:1 line mapping, click-to-line jump, 1-click Fix Error, Open File, Ctrl+F/Ctrl+H Search/Replace &amp; *3D Studio* (PBR inspector, photo cropper, UV tools, GLB/OBJ export).
 
-🥈 *MinnieTheMoEcher — 16g_q4k (4.5-bit Q4_K 3-Tier Hybrid / 24GB Ready):*
-• *58.84 tok/s* decode | *746.0 tok/s* prefill | *92.0%* NextN MTP accept (+17.7% vs PolyStrata even at 4.5-bit Q4_K!)
+🤖 *Pure C++ Agentic Loop:* In-process C++17 list_directory, search_files, read/write/edit_file (0 Python/Node/grep/sed!), ~250ms Chrome V8 + WebGL2 live verification for autonomous self-healing at ~75 tok/s, seamless 100%-KV prefix auto-continuation, 38 KB anti-thrashing guard &amp; Audit V2.
 
-🥉 *PolyStrata v0.1.33 (.strata Tiered Pack + MTP):*
-• *50.00 tok/s* decode | *976.7 tok/s* prefill
+🔒 *Hardened Security:* Default-deny CLI gates + CUDA logits &lt;tool_call&gt; masking, canonical --workspace + UI approval modals, CSRF + Origin/Sec-Fetch-Site checks &amp; SSRF blocking.
 
-4️⃣ *llama.cpp (b8672+, -ot MoE Offload, No MTP):*
-• *~28.0 tok/s* decode | *~380 tok/s* prefill
+🤗 16G All-VRAM: https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-16g
+🤗 Q4_K Hybrid/24G: https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-q4k
+⚡ GitHub: https://github.com/tinobruno/MinnieTheMoEcher
 
-5️⃣ *Prior Gen — Qwen 3.8 Flash-Next (54.4 GiB 3rd-Party IQ1_M, No MTP):*
-• *20.74 tok/s* decode | *27.3 tok/s* prefill
-
-6️⃣ *vLLM / SGLang (Windows WSL2 Offload):*
-• *~9.0 tok/s* (VRAM/WSL2 swap-bound)
-
-━━━━━━━━━━━━━━━━━━━━━
-🧬 *WHAT CHANGED: QWEN 3.8 FLASH-NEXT vs. OFFICIAL QWEN4-35B-A3B*
-━━━━━━━━━━━━━━━━━━━━━
-
-1️⃣ *Native NextN Multi-Token Prediction (blk.40):*
-Qwen 3.8 Flash-Next had 48 layers and *no* speculative MTP layer (strictly M=1 decode). Official Qwen4 pairs a 40-layer 3:1 GDN/QSA trunk (Top-8 of 256 experts + 4-stream Hyper-Connections) with a built-in *NextN MTP drafter* hitting *90.3%–92.0% acceptance*—nearly doubling tokens verified per pass!
-
-2️⃣ *Zero-VRAM Layer-2 16-Head 2/3-Gram PLE (10.73 GiB vs 26.82 GiB):*
-Instead of a 26.82 GiB external GGUF shard, Qwen4's 160M-row 2/3-gram PLE packs cleanly into *10.73 GiB IQ4_NL (ple_ngram.bin)*—mapped at *0 MiB GPU VRAM* and pre-warmed into Windows' *OS Standby Page Cache* via PrefetchVirtualMemory (0 bytes of private RAM commit, 0 NVMe page faults!).
-
-3️⃣ *4× Compressed QSA Sparse Indexer + 3D M-RoPE Vision:*
-Sub-quadratic 2,048-token sparse block selection up to 1M context, plus a lazy-loaded 27-block BF16 Vision Tower (*vision.bin*, 851.8 MiB) costing *0 MiB VRAM* during text decode.
-
-4️⃣ *Zero-Byte CUDA SASS Stack Spills (STACK: 0):*
-Using cuobjdump on Blackwell sm_120a, we eliminated hidden 192-byte local-DRAM stack spills via compile-time <QUANT_TYPE, MAX_TM> unrolling, GPU-only bucket-linked MoE tile building, and dead-MoE skip_ffn pruning in NextN MTP!
-
-━━━━━━━━━━━━━━━━━━━━━
-🤗 *DOWNLOAD BOTH FIRST-PARTY PACKAGES NOW*
-━━━━━━━━━━━━━━━━━━━━━
-
-• *16G All-VRAM Speed Edition (80.1 tok/s):*
-https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-16g
-• *Q4_K 4.5-Bit Fidelity Edition (58.8 tok/s on 16GB / All-VRAM on >=24GB):*
-https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-q4k
-• *Full Interactive Article & Code:*
-https://github.com/tinobruno/MinnieTheMoEcher
-
-Are you running 16 GB or 24 GB+ local GPUs—and would you pick 80.1 tok/s All-VRAM or 58.8 tok/s 4.5-bit Q4_K? Let me know below! 👇
-
-#LLM #CUDA #Qwen4 #LocalAI #MoE #NVIDIA #Blackwell #HuggingFace #CPlusPlus #SystemsEngineering</div>
+#LLM #CUDA #Qwen4 #LocalAI #AgenticAI #WebGL2 #CPlusPlus #CyberSecurity #NVIDIA #Blackwell #HuggingFace</div>
                 </div>
 
                 <!-- Live LinkedIn Feed Card Mockup -->
@@ -1197,6 +1334,7 @@ Are you running 16 GB or 24 GB+ local GPUs—and would you pick 80.1 tok/s All-V
                         </div>
                     </div>
                     <div class="linkedin-content" id="linkedinFeedPreview"></div>
+                    <img src="../graphics/qwen4_minnie_linkedin_cover.jpg" alt="MinnieTheMoEcher × Qwen4 Cover" style="width: 100%; display: block; border-top: 1px solid #282e33;">
                     <div class="linkedin-footer">
                         <span>👍 Like</span>
                         <span>💬 Comment</span>
@@ -1227,8 +1365,21 @@ Are you running 16 GB or 24 GB+ local GPUs—and would you pick 80.1 tok/s All-V
             return raw.replace(/\*([^*]+)\*/g, (m, p1) => toUnicodeBold(p1));
         }
 
-        const rawPost = document.getElementById('linkedinPostRaw').innerText;
-        document.getElementById('linkedinFeedPreview').innerText = formatForLinkedIn(rawPost);
+        function syncLinkedInPreview() {
+            const rawEl = document.getElementById('linkedinPostRaw');
+            const formatted = formatForLinkedIn(rawEl.innerText);
+            document.getElementById('linkedinFeedPreview').innerText = formatted;
+            const utf16Count = formatted.length;
+            const badge = document.getElementById('linkedinCharCount');
+            if (badge) {
+                badge.innerText = utf16Count.toLocaleString() + ' / 3,000 LinkedIn chars';
+                badge.style.color = utf16Count <= 3000 ? 'var(--accent-green)' : 'var(--accent-red)';
+                badge.style.borderColor = utf16Count <= 3000 ? 'rgba(34, 197, 94, 0.35)' : 'rgba(239, 68, 68, 0.45)';
+            }
+        }
+
+        document.getElementById('linkedinPostRaw').addEventListener('input', syncLinkedInPreview);
+        syncLinkedInPreview();
 
         function showToast(msg) {
             const t = document.getElementById('toast');
