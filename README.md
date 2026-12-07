@@ -16,12 +16,33 @@
 
 Most local AI tools stop at token generation. **MinnieTheMoEcher (`moecher`) is a complete, self-contained AI operating runtime** engineered from the ground up in bare-metal C++, CUDA, and Apple Metal. 
 
-Compile once, launch a single zero-dependency binary, and unlock the entire spectrum of modern AI directly on your own silicon—with zero cloud lock-in, zero Python environment fragility, and zero runtime bloat:
+Compile once, launch a single zero-dependency binary, and unlock the entire spectrum of modern AI directly on your own silicon—with zero cloud lock-in, zero Python environment fragility, and zero runtime bloat.
+
+**This is not another llama.cpp fork.** Local AI tooling today splits into two camps that never talk to each other: **inference engines** (llama.cpp, Ollama, vLLM) and **agent harnesses** (OpenClaw-class frameworks, coding agents). `moecher` is both — a bare-metal engine *and* a full agentic harness in one binary. In fact, the runtime you are talking to while reading this README, and the interactive 3D workbench rendered beside it, are the same `moecher` process doing both jobs at once.
+
+- **One Binary, Two Categories**: replaces your inference server *and* your agent harness — no Python stack, no plugin ecosystems, no glue processes.
+- **Self-Aware Runtime**: the engine, the agent loop, the Web UI, and the interactive **3D/HTML workbench** (yes, there is a playable built-in game) are all one compiled executable.
 
 - **Autonomous Coding & Live Workbench**: Full-repository reasoning, multi-file refactoring, and an integrated HTML/JS/CSS **Canvas Workbench** for instant interactive execution.
 - **Security-First Local Agency**: Native file-system engineering, sandboxed shell execution, live web research, and **Model Context Protocol (MCP)** tool orchestration—strictly disabled by default and explicitly capability-gated at startup.
 - **Omnimodal Creative Studio**: A unified local pipeline for long-form **content authoring**, **image generation & editing**, **neural audio & voice synthesis**, **video production**, and **interactive 3D model creation**.
 - **From White Paper to Silicon**: `moecher` follows a relentless engineering roadmap aimed at building the most complete local AI runtime in existence. It serves as the primary testbed where original research architectures described in our white papers are continuously brought to life—including **[Zero Decode Bypass (ZDB)](Articles/ARTICLE_FOLLOWUP_ZERO_DECODE_BYPASS.md)** *(System 1 non-autoregressive inference)*, **AI Metacognition & Hybrid System 1/2 Arbitration**, **FrankensTin Vision Delegation**, and **Asynchronous Double-Buffered MoE DMA**.
+
+---
+
+## 🎯 Not Just Another Inference Engine
+
+`moecher` is not a thin wrapper around llama.cpp — it is a **full agentic runtime** with a native HTML5 workbench, MCP tool-call execution, multi-agent orchestration, and a live 3D visualizer. The engine ships as a single executable (`moecher.exe` / `moecher`), but the runtime surface goes far beyond token generation:
+
+| Capability | What it means |
+|---|---|
+| **🌐 HTML5 Workbench** | A browser-rendered UI with live CUDA/Metal metrics, 3D scene preview, and real-time telemetry |
+| **🤖 MCP Server** | Exposes tool-calling to any MCP-compatible client (Cursor, VS Code, custom agents) out of the box |
+| **🎮 Agentic Harness** | Multi-agent orchestration with system-1/2 arbitration, vision delegation, and asynchronous MoE DMA — agents that *think*, not just respond |
+| **📊 Benchmark Matrix** | Live performance numbers across NVIDIA, Apple Silicon, AMD, and Intel — expandable community benchmark requests welcome |
+| **🔬 Research Testbed** | Implements original architectures (Zero Decode Bypass, FrankensTin Vision Delegation) described in published white papers |
+
+This makes `moecher` a competitor to inference engines **and** agent harnesses simultaneously. If you're evaluating both categories, this is one repo that covers both.
 
 ---
 
