@@ -5,6 +5,15 @@
 # MinnieTheMoECher
 ### The Bare-Metal, Self-Contained Agentic AI Runtime for NVIDIA GPUs & Apple Silicon
 
+<p align="center">
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License"></a>
+  <img src="https://img.shields.io/github/stars/tinobruno/MinnieTheMoEcher?style=flat&color=gold" alt="Stars">
+  <img src="https://img.shields.io/github/issues/tinobruno/MinnieTheMoEcher" alt="Issues">
+  <img src="https://img.shields.io/github/last-commit/tinobruno/MinnieTheMoEcher" alt="Last commit">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms">
+  <img src="https://img.shields.io/badge/backend-CUDA%20%7C%20Metal-orange" alt="Backend">
+</p>
+
 Most local AI tools stop at token generation. **MinnieTheMoEcher (`moecher`) is a complete, self-contained AI operating runtime** engineered from the ground up in bare-metal C++, CUDA, and Apple Metal. 
 
 Compile once, launch a single zero-dependency binary, and unlock the entire spectrum of modern AI directly on your own silicon—with zero cloud lock-in, zero Python environment fragility, and zero runtime bloat:
@@ -16,7 +25,22 @@ Compile once, launch a single zero-dependency binary, and unlock the entire spec
 
 ---
 
+## 📖 Table of Contents
+
+- [Quick Start](#quick-start-in-3-steps-windows-linux--macos)
+- [Architecture & Engine Overview](#architecture--engine-overview)
+- [Supported Models & Profiles](#supported-models--profiles)
+- [Performance & Benchmarks](#performance--benchmarks)
+- [Setup Guide](#setup-guide)
+- [Running the Server](#running-the-server)
+- [User Interfaces — Web UI, CLI, OpenAI API & ZDB](#user-interfaces)
+- [Changelog](#changelog)
+
+---
+
 ## Quick Start in 3 Steps (Windows, Linux & macOS)
+
+<!-- TODO: add a 30-60s demo GIF of the Web UI / HTML workbench (graphics/moecher_webui_demo.gif) and embed it right above this section — demos are the single biggest README conversion lever -->
 
 `moecher` compiles into a single self-contained executable (`moecher.exe` / `moecher`) with the full Web UI embedded directly inside the binary. On first launch, if no local models are present in `./models/`, `moecher` opens an **Interactive First-Run Model Downloader** to fetch pre-quantized weights directly from Hugging Face.
 
@@ -59,6 +83,22 @@ Launch the runtime and open `http://localhost:8001`:
 > [!TIP]
 > **Enabling Local Agentic Capabilities**: By default, `moecher` starts in a read-safe conversational and creative mode. To grant the runtime local agentic permissions (workspace file read/write/edit, headless web browsing, or host shell execution), pass the explicit capability flags at startup:
 > `moecher --agentic-mode --tools --allow-file-write --allow-host-exec --headless-browsing`
+
+---
+
+### 🌟 Community & Support
+
+<p align="center">
+  <a href="https://star-history.com/#tinobruno/MinnieTheMoEcher&Date">
+    <img src="https://api.star-history.com/svg?repos=tinobruno/MinnieTheMoEcher&type=date&legend=top-left" alt="Star History Chart" width="80%">
+  </a>
+</p>
+
+**If `moecher` saved you time — or you just enjoyed the benchmarks — consider starring the repo.** Stars are how other developers discover projects like this, and every single star directly feeds [GitHub Trending](https://github.com/trending), which is where new contributors and benchmark requests find us. ⭐
+
+- 🐛 **Bug reports & hardware benchmark requests are always welcome** — open an [issue](https://github.com/tinobruno/MinnieTheMoEcher/issues) with your GPU/CPU model and `moecher` logs; we happily expand the hardware support matrix together.
+- 💡 **Feature ideas & research proposals** (ZDB variants, new quantization schemes, vision delegates) — open an issue and describe the problem you're trying to solve locally.
+- 🤝 **Contributions**: the codebase is deliberately split into decoupled translation units and `.inl` model passes so multiple developers can work in parallel — see [RULES.md](RULES.md) and [DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md).
 
 ---
 
