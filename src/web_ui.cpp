@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <cctype>
+#include <cstring>
 
 using json = nlohmann::json;
 
@@ -21,12 +22,10 @@ void register_web_routes(httplib::Server& svr) {
         if (in.is_open()) {
             std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             in.close();
-            if (!embedded.empty() && content.find("[truncated for diff preview]") != std::string::npos) {
-                std::ofstream fix_out(disk_path, std::ios::binary | std::ios::trunc);
-                if (fix_out.is_open()) fix_out.write(embedded.data(), (std::streamsize)embedded.size());
+            if (!content.empty()) {
+                res.set_content(std::move(content), mime);
+            } else if (!embedded.empty()) {
                 res.set_content(std::string(embedded), mime);
-            } else {
-                res.set_content(content, mime);
             }
         } else if (!embedded.empty()) {
             res.set_content(std::string(embedded), mime);
@@ -68,6 +67,73 @@ void register_web_routes(httplib::Server& svr) {
     svr.Get("/sw.js", [&serve_asset](const httplib::Request&, httplib::Response& res) {
         res.set_header("Service-Worker-Allowed", "/");
         serve_asset("web/sw.js", moecher::embedded_web::SW_JS(), "application/javascript; charset=utf-8", res);
+    });
+    svr.Get("/dino.html", [&serve_asset, &inject_csrf_meta](const httplib::Request&, httplib::Response& res) {
+        serve_asset("web/dino.html", moecher::embedded_web::DINO_HTML(), "text/html; charset=utf-8", res);
+        res.body = inject_csrf_meta(std::move(res.body));
+    });
+    auto serve_favicon = [&serve_asset](const httplib::Request&, httplib::Response& res) {
+        serve_asset("web/favicon.svg", moecher::embedded_web::FAVICON_SVG(), "image/svg+xml", res);
+        res.set_header("Cache-Control", "public, max-age=86400");
+    };
+    svr.Get("/favicon.svg", serve_favicon);
+    svr.Get("/favicon.ico", serve_favicon);
+
+    // Offline Self-Contained Vendor Bundle (/vendor/*): disk in dev, embedded C++ binary fallback in standalone mode
+    auto vendor_mime_for = [](const std::string& p) -> const char* {
+        auto ends_ci = [&](const char* suf) {
+            size_t sl = std::strlen(suf);
+            if (p.size() < sl) return false;
+            for (size_t i = 0; i < sl; ++i) {
+                if (std::tolower((unsigned char)p[p.size() - sl + i]) != std::tolower((unsigned char)suf[i])) return false;
+            }
+            return true;
+        };
+        if (ends_ci(".js") || ends_ci(".mjs")) return "application/javascript; charset=utf-8";
+        if (ends_ci(".css")) return "text/css; charset=utf-8";
+        if (ends_ci(".woff2")) return "font/woff2";
+        if (ends_ci(".woff")) return "font/woff";
+        if (ends_ci(".ttf")) return "font/ttf";
+        if (ends_ci(".svg")) return "image/svg+xml";
+        if (ends_ci(".json")) return "application/json; charset=utf-8";
+        if (ends_ci(".png")) return "image/png";
+        if (ends_ci(".jpg") || ends_ci(".jpeg")) return "image/jpeg";
+        if (ends_ci(".webp")) return "image/webp";
+        return "application/octet-stream";
+    };
+
+    svr.Options(R"(/vendor/(.+))", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+        res.status = 204;
+    });
+
+    svr.Get(R"(/vendor/(.+))", [&vendor_mime_for](const httplib::Request& req, httplib::Response& res) {
+        std::string rel = req.matches.size() > 1 ? req.matches[1].str() : "";
+        if (rel.empty() || rel.front() == '/' || rel.find("..") != std::string::npos ||
+            rel.find('\\') != std::string::npos || rel.find(':') != std::string::npos) {
+            res.status = 403;
+            res.set_content("Forbidden", "text/plain");
+            return;
+        }
+        const auto* embedded = moecher::embedded_web::find_vendor_asset(rel);
+        const char* mime = embedded ? embedded->mime_type : vendor_mime_for(rel);
+
+        std::string disk_path = "web/vendor/" + rel;
+        std::ifstream in(disk_path, std::ios::binary);
+        if (in.is_open()) {
+            std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            res.set_content(std::move(content), mime);
+        } else if (embedded && embedded->data && embedded->size > 0) {
+            res.set_content(reinterpret_cast<const char*>(embedded->data), embedded->size, mime);
+        } else {
+            res.status = 404;
+            res.set_content("Not Found", "text/plain");
+            return;
+        }
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Cache-Control", "public, max-age=31536000, immutable");
     });
 
     // Health & status check

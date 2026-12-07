@@ -75,7 +75,7 @@ To package `moecher.exe`, its embedded Web UI, desktop/Start-Menu launchers, and
    ```powershell
    .\installer\build_7z_installer.ps1
    ```
-The resulting `dist\Moecher-Setup.exe` (~15–40 MB) includes a custom **Hardware & Memory Configuration** wizard page (VRAM & DRAM L2 cache limits) and 1-click component checkboxes to download *Qwen 3.8 27B Vision*, *NVIDIA Nemotron 3.5 Lightning/Bolt*, or *DeepSeek V4/V4.1 Flash* during installation.
+The resulting `dist\Moecher-Setup.exe` (~15–40 MB) includes a custom **Hardware & Memory Configuration** wizard page (VRAM & DRAM L2 cache limits) and 1-click component checkboxes to download *Official Qwen4-35B-A3B (`16g_fast` All-VRAM & `16g_q4k`)*, *Qwen 3.8 27B Vision*, *NVIDIA Nemotron 3.5 Lightning/Bolt*, or *DeepSeek V4/V4.1 Flash* during installation.
 
 ---
 
@@ -292,6 +292,12 @@ Depending on the prompt context and active features, you may observe generation 
 When you launch `./moecher` (`.\moecher.exe`) for the first time with no local models, it automatically opens an interactive menu to download pre-quantized models from Hugging Face into `./models/`. You can also download any model package directly via [`scripts/download_model.py`](scripts/download_model.py):
 
 ```bash
+# Official Qwen4-35B-A3B Vision + NextN MTP (80.1 tok/s — 16GB All-VRAM Recommended):
+python scripts/download_model.py --model qwen4_16g
+
+# Official Qwen4-35B-A3B Vision + NextN MTP (4.5-bit Q4_K — 16GB Hybrid / 24GB+ All-VRAM):
+python scripts/download_model.py --model qwen4_q4
+
 # Qwen 3.8 27B Vision (13GB/16GB GPU & Apple Silicon Mode):
 python scripts/download_model.py --model qwen_13g
 

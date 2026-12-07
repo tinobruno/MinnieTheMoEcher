@@ -4,7 +4,7 @@
 ; ─────────────────────────────────────────────────────────────────────────────
 
 #define MyAppName "Moecher Inference Engine"
-#define MyAppVersion "2.07"
+#define MyAppVersion "2.09"
 #define MyAppPublisher "MinnieTheMoEcher Project"
 #define MyAppExeName "moecher.exe"
 
@@ -37,10 +37,12 @@ Name: "custom"; Description: "Custom Installation"; Flags: iscustom
 
 [Components]
 Name: "core"; Description: "Moecher Engine Core & Web UI (~40 MB)"; Types: full custom; Flags: fixed
+Name: "dl_qwen4_16g"; Description: "Download Official Qwen4-35B-A3B Vision+MTP imatrix (~24.8 GB) - 16GB All-VRAM [Recommended]"; Types: full custom
+Name: "dl_qwen4_q4"; Description: "Download Official Qwen4-35B-A3B Vision+MTP Q4_K (~32.1 GB) - 16GB Hybrid / 24GB+ All-VRAM"; Types: custom
 Name: "dl_nemotron_bolt_24gb"; Description: "Download NVIDIA Nemotron 3.5 Bolt 24GB 74B-A9B IQ2_XXS (~30.0 GB) - 16GB/24GB GPU"; Types: custom
 Name: "dl_nemotron_bolt"; Description: "Download NVIDIA Nemotron 3.5 Bolt 74B-A9B NVFP4 (~67.5 GB) from Hugging Face"; Types: custom
-Name: "dl_nemotron"; Description: "Download NVIDIA Nemotron 3.5 Lightning 30B-A3B NVFP4 (~21.6 GB) from Hugging Face"; Types: full custom
-Name: "dl_qwen_13g"; Description: "Download Qwen 3.8 27B Vision - 16GB GPU Mode (~13.8 GB) from Hugging Face"; Types: full custom
+Name: "dl_nemotron"; Description: "Download NVIDIA Nemotron 3.5 Lightning 30B-A3B NVFP4 (~21.6 GB) from Hugging Face"; Types: custom
+Name: "dl_qwen_13g"; Description: "Download Qwen 3.8 27B Vision - 16GB GPU Mode (~13.8 GB) from Hugging Face"; Types: custom
 Name: "dl_qwen_flash_next"; Description: "Download Qwen 3.8 Flash-Next GSQ-RCO-IQ1_M (~55.2 GB) - 16GB/24GB GPU Hybrid"; Types: custom
 Name: "dl_qwen"; Description: "Download Qwen 3.8 27B INT4 with MTP Speculative Decoding (~19.1 GB) from Hugging Face"; Types: custom
 Name: "dl_deepseek"; Description: "Download DeepSeek V4 Flash IQ2 - Standard (~81.4 GB) from Hugging Face"; Types: custom
@@ -57,6 +59,8 @@ Source: "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\x64\cublas
 Source: "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\x64\cublasLt64_13.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: core
 
 ; Launchers, Scripts, Icons & Web UI
+Source: "..\installer\start_qwen4_16g_server.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: core
+Source: "..\installer\start_qwen4_q4_server.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: core
 Source: "..\installer\start_nemotron_bolt_16gb_server.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: core
 Source: "..\installer\start_nemotron_bolt_24gb_server.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: core
 Source: "..\installer\start_nemotron_server.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: core
@@ -72,6 +76,8 @@ Source: "..\web\*"; DestDir: "{app}\web"; Flags: ignoreversion recursesubdirs cr
 
 [Icons]
 ; Start Menu Shortcuts
+Name: "{group}\Moecher (Qwen4 35B-A3B 16GB All-VRAM)"; Filename: "{app}\start_qwen4_16g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\Moecher (Qwen4 35B-A3B Q4_K Hybrid/24GB)"; Filename: "{app}\start_qwen4_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
 Name: "{group}\Moecher (Nemotron 3.5 Bolt 16GB Hybrid)"; Filename: "{app}\start_nemotron_bolt_16gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
 Name: "{group}\Moecher (Nemotron 3.5 Bolt 24GB Resident)"; Filename: "{app}\start_nemotron_bolt_24gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
 Name: "{group}\Moecher (Nemotron 3.5 Lightning NVFP4)"; Filename: "{app}\start_nemotron_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
@@ -84,6 +90,8 @@ Name: "{group}\Test API"; Filename: "{app}\test_qwen.bat"; WorkingDir: "{app}"
 Name: "{group}\Uninstall Moecher"; Filename: "{uninstallexe}"
 
 ; Desktop Shortcuts
+Name: "{autodesktop}\Moecher (Qwen4 35B-A3B 16GB)"; Filename: "{app}\start_qwen4_16g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
+Name: "{autodesktop}\Moecher (Qwen4 35B-A3B Q4_K)"; Filename: "{app}\start_qwen4_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
 Name: "{autodesktop}\Moecher (Nemotron 3.5 Bolt 16GB)"; Filename: "{app}\start_nemotron_bolt_16gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
 Name: "{autodesktop}\Moecher (Nemotron 3.5 Bolt 24GB)"; Filename: "{app}\start_nemotron_bolt_24gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
 Name: "{autodesktop}\Moecher (Nemotron 3.5 Lightning NVFP4)"; Filename: "{app}\start_nemotron_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
@@ -201,6 +209,16 @@ begin
     SaveStringToFile(AppDir + '\start_deepseek_q4_server.bat', DeepSeekQ4BatContent, False);
     
     // Trigger model downloads for selected components
+    if WizardIsComponentSelected('dl_qwen4_16g') then
+    begin
+      Exec('powershell.exe', '-ExecutionPolicy Bypass -File "' + AppDir + '\download_model.ps1" -Model qwen4_16g -DestDir "' + AppDir + '\models"', AppDir, SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
+    end;
+
+    if WizardIsComponentSelected('dl_qwen4_q4') then
+    begin
+      Exec('powershell.exe', '-ExecutionPolicy Bypass -File "' + AppDir + '\download_model.ps1" -Model qwen4_q4 -DestDir "' + AppDir + '\models"', AppDir, SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
+    end;
+
     if WizardIsComponentSelected('dl_nemotron_bolt_24gb') then
     begin
       Exec('powershell.exe', '-ExecutionPolicy Bypass -File "' + AppDir + '\download_model.ps1" -Model nemotron_bolt_24gb -DestDir "' + AppDir + '\models"', AppDir, SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);

@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
     bool buffered_io = false;
     std::string log_path = "moecher.log";
     std::string expert_dtype_override = "";
-    int default_thinking_budget = 4096;
+    int default_thinking_budget = 0;
     std::string imatrix_dataset = "";
     std::string imatrix_out = "";
     int imatrix_max_tokens = -1;
@@ -673,20 +673,41 @@ int main(int argc, char** argv) {
             std::error_code ec;
             std::string dl_cmd;
 #if defined(_WIN32) || defined(_WIN64)
+            std::string ps_fallback_cmd;
+            if (std::filesystem::exists("download_model.ps1", ec)) {
+                ps_fallback_cmd = std::string("powershell -ExecutionPolicy Bypass -File download_model.ps1 -Model ") + chosen_key;
+            } else if (std::filesystem::exists("installer/download_model.ps1", ec)) {
+                ps_fallback_cmd = std::string("powershell -ExecutionPolicy Bypass -File installer\\download_model.ps1 -Model ") + chosen_key + " -DestDir models";
+            }
             if (std::filesystem::exists("scripts/download_model.py", ec)) {
                 dl_cmd = std::string("python scripts\\download_model.py --model ") + chosen_key;
-            } else if (std::filesystem::exists("download_model.ps1", ec)) {
-                dl_cmd = std::string("powershell -ExecutionPolicy Bypass -File download_model.ps1 -Model ") + chosen_key;
-            } else if (std::filesystem::exists("installer/download_model.ps1", ec)) {
-                dl_cmd = std::string("powershell -ExecutionPolicy Bypass -File installer\\download_model.ps1 -Model ") + chosen_key + " -DestDir models";
+            } else {
+                dl_cmd = ps_fallback_cmd;
             }
 #else
             if (std::filesystem::exists("scripts/download_model.py", ec)) {
                 dl_cmd = std::string("python3 scripts/download_model.py --model ") + chosen_key;
+            } else if (std::filesystem::exists("models", ec) || true) {
+                // Direct curl fallback on Linux/macOS if scripts/download_model.py is absent
+                const char* hf_repo = nullptr;
+                const char* sub_dir = nullptr;
+                if (chosen_key == "qwen4_16g") { hf_repo = "TinoBruno/moecher-qwen4-35b-a3b-16g"; sub_dir = "models/qwen4_35b_a3b_16g"; }
+                else if (chosen_key == "qwen4_q4") { hf_repo = "TinoBruno/moecher-qwen4-35b-a3b-q4k"; sub_dir = "models/qwen4_35b_a3b_q4k"; }
+                if (hf_repo && sub_dir) {
+                    dl_cmd = std::string("mkdir -p ") + sub_dir +
+                             " && for f in moecher_manifest.json config.json generation_config.json tokenizer.json tokenizer_config.json preprocessor_config.json chat_template.jinja expert_freq.bin vision.bin resident.bin experts.bin ple_ngram.bin; do "
+                             "curl -fL -C - \"https://huggingface.co/" + hf_repo + "/resolve/main/$f\" -o \"" + sub_dir + "/$f\" || exit 1; done";
+                }
             }
 #endif
             if (!dl_cmd.empty()) {
                 int rc = std::system(dl_cmd.c_str());
+#if defined(_WIN32) || defined(_WIN64)
+                if (rc != 0 && !ps_fallback_cmd.empty() && dl_cmd != ps_fallback_cmd) {
+                    printf("[INFO] Python downloader unavailable (code %d); falling back to PowerShell + curl.exe...\n", rc);
+                    rc = std::system(ps_fallback_cmd.c_str());
+                }
+#endif
                 if (rc != 0) {
                     LOG_ERROR("Model download command exited with code %d", rc);
                     return false;

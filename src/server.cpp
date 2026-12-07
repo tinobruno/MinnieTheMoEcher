@@ -68,11 +68,11 @@ struct ServerConfigState {
 
     float temperature = 0.6f;
     float repetition_penalty = 1.00f;
-    std::string reasoning_effort = "medium";
-    int thinking_budget = 4096;
+    std::string reasoning_effort = "high";
+    int thinking_budget = 0;
     bool thinking_enabled = true;
     bool cpu_experts = true;
-    int max_tokens = 4096;
+    int max_tokens = 0;
 
     std::vector<std::string> active_tools = {
         "web_search", "youtube_search", "google_search", "fetch_url",
@@ -527,8 +527,9 @@ static json prune_messages_to_fit(
     if (pruned.size() > 0 && pruned[0].value("role", "") == "system") preserve_count++;
     if (pruned.size() > preserve_count && pruned[preserve_count].value("role", "") == "user") preserve_count++;
 
-    // Leave ~32% headroom whenever pruning triggers so the next 4-6 tool rounds hit fast incremental KV continuation (<0.5s) instead of re-prefilling every round, AND report synthesis retains ample generation space!
-    const size_t target_tokens = (size_t)std::max(1024, (max_allowed_tokens * 68) / 100);
+    // High-hysteresis target (~52% of max_allowed_tokens on >=24K windows, ~65% on smaller windows) so once pruning triggers,
+    // the next 15-20 tool rounds hit instant (<0.2s) `turn_kv_snapshot_` prefix continuation without re-pruning every round!
+    const size_t target_tokens = (size_t)std::max(1024, (max_allowed_tokens * (max_allowed_tokens >= 20000 ? 52 : 65)) / 100);
 
     // Compute the start index of the active conversational turn (latest real user message + any active-turn tool rounds / assistant prefix)
     // so pruning NEVER shreds or evicts the active turn while older completed turns still exist!
@@ -560,6 +561,26 @@ static json prune_messages_to_fit(
         return std::min(preserve_count, arr.size());
     };
 
+    auto message_full_char_size = [&](const json& m) -> size_t {
+        size_t sz = get_message_content_string(m).size() + 48;
+        if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+            sz += m["reasoning_content"].get<std::string>().size();
+        }
+        if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+            for (const auto& tc : m["tool_calls"]) {
+                sz += 64;
+                if (tc.contains("function") && tc["function"].is_object() && tc["function"].contains("arguments")) {
+                    const auto& a = tc["function"]["arguments"];
+                    sz += a.is_string() ? a.get<std::string>().size() : a.dump().size();
+                } else if (tc.contains("arguments")) {
+                    const auto& a = tc["arguments"];
+                    sz += a.is_string() ? a.get<std::string>().size() : a.dump().size();
+                }
+            }
+        }
+        return sz;
+    };
+
     // Protect up to the newest 6 tool-call rounds (bounded by ~half of target budget in chars)
     // AND always protect the active user/assistant continuation turn when older turns still precede it!
     auto calc_recent_protect_start = [&](const json& arr) -> size_t {
@@ -584,7 +605,7 @@ static json prune_messages_to_fit(
             while (candidate > preserve_count) {
                 std::string r = arr[candidate - 1].value("role", "");
                 if (r == "tool" || r == "function") {
-                    round_chars += get_message_content_string(arr[candidate - 1]).size();
+                    round_chars += message_full_char_size(arr[candidate - 1]);
                     candidate--;
                 } else {
                     break;
@@ -592,7 +613,7 @@ static json prune_messages_to_fit(
             }
             if (candidate == idx) break;
             if (candidate > preserve_count && arr[candidate - 1].value("role", "") == "assistant") {
-                round_chars += get_message_content_string(arr[candidate - 1]).size();
+                round_chars += message_full_char_size(arr[candidate - 1]);
                 candidate--;
             }
             if (rounds_protected > 0 && (protected_chars + round_chars) > max_protect_chars) {
@@ -621,12 +642,12 @@ static json prune_messages_to_fit(
         return std::max(preserve_count, eff_start);
     };
 
-    // Step 0: Strip finished `reasoning_content` scratchpads from all historical messages before `active_turn_start`
-    // so completed <think> traces never bloat token counts or force eviction of recent code!
+    // Step 0: Strip finished `reasoning_content` scratchpads from historical turns (and completed prior tool rounds
+    // when over budget) so 12K-token <think> monologues never bloat token counts or force eviction of recent code!
     {
-        size_t active_s = calc_active_turn_start(pruned);
+        size_t strip_limit = (pruned.size() > 0) ? (pruned.size() - 1) : 0;
         bool stripped_hist_reasoning = false;
-        for (size_t i = 0; i < active_s && i < pruned.size(); ++i) {
+        for (size_t i = 0; i < strip_limit; ++i) {
             if (pruned[i].contains("reasoning_content") && pruned[i]["reasoning_content"].is_string() &&
                 !pruned[i]["reasoning_content"].get<std::string>().empty()) {
                 pruned[i].erase("reasoning_content");
@@ -636,7 +657,7 @@ static json prune_messages_to_fit(
         if (stripped_hist_reasoning) {
             test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
             if (test_prompt.size() <= (size_t)max_allowed_tokens) {
-                LOG_INFO("[Context] Pruning complete by stripping historical reasoning_content: retained %zu messages, prompt length %zu / %d",
+                LOG_INFO("[Context] Pruning complete by stripping finished reasoning_content: retained %zu messages, prompt length %zu / %d",
                          pruned.size(), test_prompt.size(), max_allowed_tokens);
                 return pruned;
             }
@@ -825,8 +846,7 @@ static json prune_messages_to_fit(
     auto compute_total_chars = [&](const json& arr) -> size_t {
         size_t sum = 0;
         for (const auto& m : arr) {
-            sum += get_message_content_string(m).size() + 48;
-            if (m.contains("tool_calls")) sum += 120;
+            sum += message_full_char_size(m);
         }
         return sum;
     };
@@ -845,8 +865,7 @@ static json prune_messages_to_fit(
             }
             if (evict_idx == std::string::npos) break;
             record_tool_breadcrumbs(pruned[evict_idx]);
-            size_t removed_sz = get_message_content_string(pruned[evict_idx]).size() + 48;
-            if (pruned[evict_idx].contains("tool_calls")) removed_sz += 120;
+            size_t removed_sz = message_full_char_size(pruned[evict_idx]);
             cur_chars = (cur_chars > removed_sz) ? (cur_chars - removed_sz) : 0;
             pruned.erase(evict_idx);
             recent_protect_start = calc_recent_protect_start(pruned);
@@ -1124,7 +1143,78 @@ static json prune_messages_to_fit(
         }
     }
 
-    // Step 2b: Prune any remaining intermediate turns between preserve_count and calc_newest_single_round_start(pruned)
+    // Step 2a-2: Compact oversized `tool_calls` arguments (e.g. 50KB write_file / edit_file / create_3d_model payloads
+    // from completed or truncated tool calls) so a single giant write_file argument NEVER starves the next round!
+    while (test_prompt.size() > (size_t)max_allowed_tokens) {
+        size_t best_msg = std::string::npos;
+        size_t best_tc = std::string::npos;
+        size_t best_len = 0;
+        for (size_t i = preserve_count; i < pruned.size(); ++i) {
+            if (pruned[i].value("role", "") != "assistant" || !pruned[i].contains("tool_calls") || !pruned[i]["tool_calls"].is_array()) continue;
+            const auto& tcs = pruned[i]["tool_calls"];
+            for (size_t k = 0; k < tcs.size(); ++k) {
+                std::string raw_args;
+                if (tcs[k].contains("function") && tcs[k]["function"].is_object() && tcs[k]["function"].contains("arguments")) {
+                    const auto& a = tcs[k]["function"]["arguments"];
+                    raw_args = a.is_string() ? a.get<std::string>() : a.dump();
+                } else if (tcs[k].contains("arguments")) {
+                    const auto& a = tcs[k]["arguments"];
+                    raw_args = a.is_string() ? a.get<std::string>() : a.dump();
+                }
+                if (raw_args.size() > best_len) {
+                    best_len = raw_args.size();
+                    best_msg = i;
+                    best_tc = k;
+                }
+            }
+        }
+        if (best_len < 2200 || best_msg == std::string::npos) break;
+
+        auto& tc_obj = pruned[best_msg]["tool_calls"][best_tc];
+        bool has_fn_obj = (tc_obj.contains("function") && tc_obj["function"].is_object());
+        std::string raw_args;
+        if (has_fn_obj && tc_obj["function"].contains("arguments")) {
+            const auto& a = tc_obj["function"]["arguments"];
+            raw_args = a.is_string() ? a.get<std::string>() : a.dump();
+        } else if (tc_obj.contains("arguments")) {
+            const auto& a = tc_obj["arguments"];
+            raw_args = a.is_string() ? a.get<std::string>() : a.dump();
+        }
+
+        std::string compacted_args;
+        try {
+            json parsed = json::parse(raw_args);
+            if (parsed.is_object()) {
+                for (const char* field : {"content", "new_content", "target_content", "code"}) {
+                    if (parsed.contains(field) && parsed[field].is_string()) {
+                        std::string v = parsed[field].get<std::string>();
+                        if (v.size() > 1600) {
+                            parsed[field] = v.substr(0, 700) +
+                                "\n/* [... " + std::to_string(v.size()) + " chars compacted in history to fit context window; use read_file to inspect lines on disk ...] */\n" +
+                                v.substr(v.size() - 700);
+                        }
+                    }
+                }
+                compacted_args = parsed.dump(-1, ' ', false, json::error_handler_t::replace);
+            }
+        } catch (...) {}
+
+        if (compacted_args.empty() || compacted_args.size() + 200 >= raw_args.size()) {
+            compacted_args = raw_args.substr(0, 700) +
+                "\n/* [... " + std::to_string(raw_args.size()) + " chars of tool arguments compacted to fit context window ...] */\n" +
+                raw_args.substr(raw_args.size() - 700);
+        }
+
+        if (has_fn_obj) tc_obj["function"]["arguments"] = compacted_args;
+        else tc_obj["arguments"] = compacted_args;
+
+        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        if (test_prompt.size() <= (size_t)max_allowed_tokens) {
+            LOG_INFO("[Context] Pruning complete via bulky tool_calls argument compaction: retained %zu messages, prompt length %zu / %d",
+                     pruned.size(), test_prompt.size(), max_allowed_tokens);
+            return pruned;
+        }
+    }
     while (pruned.size() > preserve_count + 2 && calc_newest_single_round_start(pruned) > preserve_count) {
         pruned.erase(preserve_count);
         test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
@@ -1766,14 +1856,17 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
     float model_default_temp = rec_sampling.value("temperature", engine.cfg_.default_temperature >= 0.0f ? engine.cfg_.default_temperature : 0.0f);
     float model_default_rep = rec_sampling.value("repetition_penalty", engine.cfg_.default_repetition_penalty > 0.0f ? engine.cfg_.default_repetition_penalty : 1.00f);
     std::string model_default_effort = rec_sampling.value("reasoning_effort", !engine.cfg_.default_reasoning_effort.empty() ? engine.cfg_.default_reasoning_effort : std::string("high"));
-    int model_default_budget = rec_sampling.value("thinking_budget", engine.cfg_.default_thinking_budget >= 0 ? engine.cfg_.default_thinking_budget : default_thinking_budget);
-    bool model_thinking_enabled = (model_default_effort != "none" && model_default_budget > 0);
+    int model_default_budget = (default_thinking_budget > 0)
+        ? default_thinking_budget
+        : rec_sampling.value("thinking_budget", engine.cfg_.default_thinking_budget >= 0 ? engine.cfg_.default_thinking_budget : 0);
+    bool model_thinking_enabled = (model_default_effort != "none" && model_default_effort != "off");
     bool model_anti_loop = rec_sampling.value("anti_loop", false);
     g_server_config.temperature = model_default_temp;
     g_server_config.repetition_penalty = model_default_rep;
     g_server_config.reasoning_effort = model_default_effort;
-    g_server_config.thinking_budget = model_default_budget > 0 ? model_default_budget : 2048;
+    g_server_config.thinking_budget = model_default_budget >= 0 ? model_default_budget : 0;
     g_server_config.thinking_enabled = model_thinking_enabled;
+    g_server_config.max_tokens = 0;
     const bool supports_cpu_exp = engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram());
     g_server_config.cpu_experts = supports_cpu_exp ? engine.default_enable_cpu_experts_ : false;
     engine.enable_cpu_experts_ = g_server_config.cpu_experts;
@@ -1786,10 +1879,11 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
              g_server_config.reasoning_effort.c_str(), g_server_config.thinking_budget,
              model_anti_loop ? "enabled" : "disabled");
     httplib::Server svr;
+    svr.new_task_queue = [] { return new httplib::ThreadPool(32); };
     svr.set_tcp_nodelay(true);
     svr.set_read_timeout(1800, 0);
     svr.set_write_timeout(1800, 0);
-    svr.set_keep_alive_timeout(120);
+    svr.set_keep_alive_timeout(15);
     svr.set_payload_max_length(64 * 1024 * 1024); // 64 MB
     svr.set_socket_options([](socket_t sock) {
         int opt = 1;
@@ -2043,6 +2137,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"reasoning_effort", g_server_config.reasoning_effort},
             {"thinking_budget", g_server_config.thinking_budget},
             {"thinking_enabled", g_server_config.thinking_enabled},
+            {"max_tokens", g_server_config.max_tokens},
             {"anti_loop", engine.default_enable_anti_loop_},
             {"supports_cpu_experts", engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())},
             {"cpu_experts", (engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())) ? engine.default_enable_cpu_experts_ : false},
@@ -2662,7 +2757,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             float min_p = request.value("min_p", default_min_p);
             int default_top_k = (engine.cfg_.default_top_k > 0) ? engine.cfg_.default_top_k : rec.value("top_k", 1024);
             int top_k = request.value("top_k", default_top_k);
-            int max_tokens = request.value("max_tokens", 20000);
+            int max_tokens = request.value("max_tokens", 0);
             bool stream = request.value("stream", false);
             float default_rep = (temperature <= 0.0f) ? 1.00f :
                 (g_server_config.repetition_penalty > 0.0f ? g_server_config.repetition_penalty :
@@ -2924,7 +3019,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             if (false) {
             }
 
-            if (reasoning_effort == "none") {
+            if (reasoning_effort == "none" || reasoning_effort == "off" || reasoning_effort == "disabled") {
                 enable_thinking = false;
                 max_thinking_tokens = 0;
             }
@@ -2939,8 +3034,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         max_thinking_tokens = 0;
                     }
                     if (enable_thinking && request["thinking"].contains("budget_tokens") && request["thinking"]["budget_tokens"].is_number_integer()) {
-                        max_thinking_tokens = request["thinking"]["budget_tokens"].get<int>();
-                        if (max_thinking_tokens <= 0) enable_thinking = false;
+                        max_thinking_tokens = std::max(0, request["thinking"]["budget_tokens"].get<int>());
                     }
                 }
             }
@@ -2948,18 +3042,19 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 if (request["chat_template_kwargs"].contains("thinking") && request["chat_template_kwargs"]["thinking"].is_boolean()) {
                     enable_thinking = request["chat_template_kwargs"]["thinking"].get<bool>();
                     if (!enable_thinking) max_thinking_tokens = 0;
+                } else if (request["chat_template_kwargs"].contains("enable_thinking") && request["chat_template_kwargs"]["enable_thinking"].is_boolean()) {
+                    enable_thinking = request["chat_template_kwargs"]["enable_thinking"].get<bool>();
+                    if (!enable_thinking) max_thinking_tokens = 0;
                 }
             }
             if (enable_thinking && request.contains("max_thinking_tokens") && request["max_thinking_tokens"].is_number_integer()) {
-                max_thinking_tokens = request["max_thinking_tokens"].get<int>();
-                if (max_thinking_tokens <= 0) enable_thinking = false;
+                max_thinking_tokens = std::max(0, request["max_thinking_tokens"].get<int>());
             }
             if (enable_thinking && request.contains("thinking_budget") && request["thinking_budget"].is_number_integer()) {
-                max_thinking_tokens = request["thinking_budget"].get<int>();
-                if (max_thinking_tokens <= 0) enable_thinking = false;
+                max_thinking_tokens = std::max(0, request["thinking_budget"].get<int>());
             }
 
-            if (reasoning_effort == "none" || !enable_thinking || max_thinking_tokens <= 0) {
+            if (reasoning_effort == "none" || reasoning_effort == "off" || !enable_thinking) {
                 enable_thinking = false;
                 max_thinking_tokens = 0;
                 reasoning_effort = "none";
@@ -3123,7 +3218,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 }
             }
 
-            if (!enable_thinking || reasoning_effort == "none" || max_thinking_tokens <= 0) {
+            if (!enable_thinking || reasoning_effort == "none" || reasoning_effort == "off") {
                 enable_thinking = false;
                 max_thinking_tokens = 0;
                 reasoning_effort = "none";
@@ -3198,8 +3293,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     if (reasoning_effort == "none" || reasoning_effort.empty()) {
                         reasoning_effort = "high";
                     }
-                    if (max_thinking_tokens <= 0) {
-                        max_thinking_tokens = (default_thinking_budget > 0) ? default_thinking_budget : 4096;
+                    if (max_thinking_tokens < 0) {
+                        max_thinking_tokens = (default_thinking_budget > 0) ? default_thinking_budget : 0;
                     }
                 }
                 if (do_server_exec && !synthesis_only) {
@@ -3414,17 +3509,27 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         std::string last_completed_content;
                         std::vector<json> round_new_tool_msgs;
 
-                        // Reserve completion headroom: on <=8K GPUs reserve 2048 during exploration; on 16K GPUs reserve 3584 during exploration (so even unpruned rounds have room for <think> + report/tool calls) and 6144 on synthesis_only!
+                        // Reserve generous completion headroom (8192 on 32K GPUs -> 24,576 prompt ceiling) so active rounds
+                        // have ample contiguous space while 15-20 consecutive tool rounds hit instant turn_kv_snapshot_ cache!
                         int default_comp_cap = (engine.cfg_.max_seq_len <= 8192 && !synthesis_only && !tools.empty())
                                                    ? 2048
                                                    : ((engine.cfg_.max_seq_len <= 20480 && !synthesis_only && !tools.empty())
                                                        ? 3584
-                                                       : std::min(synthesis_only ? 6144 : 4096, (std::max)(2048, (engine.cfg_.max_seq_len * 3) / 8)));
+                                                       : std::min(8192, (std::max)(4096, engine.cfg_.max_seq_len / 4)));
                         int max_completion_cap = default_comp_cap;
-                        int completion_reserve = std::min(max_tokens, max_completion_cap);
+                        int completion_reserve = (max_tokens > 0) ? std::min(max_tokens, max_completion_cap) : max_completion_cap;
                         if (completion_reserve < 256) completion_reserve = 256;
                         int max_allowed_prompt = engine.cfg_.max_seq_len - completion_reserve;
                         if (max_allowed_prompt < 1024) max_allowed_prompt = (std::max)(512, engine.cfg_.max_seq_len - 256);
+
+                        int req_last_prompt_tokens = 0;
+                        int req_total_completion_tokens = 0;
+                        int req_total_evaluated_prompt_tokens = 0;
+                        size_t req_max_cached_tokens = 0;
+                        double req_total_prefill_sec = 0.0;
+                        double req_total_decode_sec = 0.0;
+                        int req_server_tool_calls = 0;
+                        double req_server_tool_sec = 0.0;
 
                         for (int round = 0; round < max_tool_rounds; round++) {
                             bool conv_has_image = false;
@@ -3586,10 +3691,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     ext_model_id,
                                     current_messages,
                                     tools_sys_suffix,
-                                    max_tokens,
+                                    (max_tokens > 0 ? max_tokens : 16384),
                                     temperature,
                                     req_thinking,
-                                    req_thinking_tokens,
+                                    (req_thinking && req_thinking_tokens <= 0 ? 8192 : req_thinking_tokens),
                                     token_stream_cb
                                 );
                                 engine.prompt_token_count_ = ext_stats.prompt_tokens;
@@ -3629,7 +3734,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     engine.enable_tree_mtp_ = false;
                                 }
 
-                                int eff_max_tokens = std::min(max_tokens, (std::max)(1, (int)(engine.cfg_.max_seq_len - prompt.size() - 1)));
+                                int eff_max_tokens = (max_tokens > 0)
+                                    ? std::min(max_tokens, (std::max)(1, (int)(engine.cfg_.max_seq_len - prompt.size() - 1)))
+                                    : 0;
                                 engine.disallow_tool_calls_ = synthesis_only || !g_enable_tools || tools.empty();
                                 engine.generate(prompt, eff_max_tokens, temperature, token_stream_cb, repetition_penalty, req_thinking, req_thinking_tokens, top_p, min_p, top_k,
                                    d_vis_out, mm_prompt.visual_start_pos, mm_prompt.visual_num_tokens, eff_bypass_prefix_cache, stop_words, presence_penalty);
@@ -3649,6 +3756,12 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
                             final_finish_reason = engine.last_finish_reason_.empty() ? "stop" : engine.last_finish_reason_;
                             last_completed_content = round_content;
+                            req_last_prompt_tokens = engine.prompt_token_count_;
+                            req_total_completion_tokens += engine.completion_token_count_;
+                            req_total_evaluated_prompt_tokens += engine.last_prefill_tokens_;
+                            req_max_cached_tokens = (std::max)(req_max_cached_tokens, engine.last_cached_tokens_);
+                            req_total_prefill_sec += engine.last_prefill_sec_;
+                            req_total_decode_sec += engine.last_decode_sec_;
 
                             if (g_enable_tools && !tools.empty() && !synthesis_only) {
                                 reasoning_filter.flush_remaining([&](const std::string& safe_text) -> bool {
@@ -3839,6 +3952,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             };
 
                             for (const auto& tc : round_tool_calls) {
+                                auto srv_tool_t0 = std::chrono::steady_clock::now();
                                 std::string exec_output;
                                 if (tc.name == "web_search" || tc.name == "google_search") {
                                     std::string query;
@@ -4434,6 +4548,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     {"tool_call_id", tc.id},
                                     {"content", exec_output}
                                 };
+                                req_server_tool_calls++;
+                                req_server_tool_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - srv_tool_t0).count();
                                 current_messages.push_back(tool_reply);
                                 round_new_tool_msgs.push_back(tool_reply);
                             }
@@ -4480,7 +4596,20 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             }
                         }
 
-                        // Final finish chunk
+                        // Final finish chunk (aggregates hardware tokens & timings across all internal rounds of this HTTP request)
+                        const int final_prompt_tok = req_last_prompt_tokens > 0 ? req_last_prompt_tokens : engine.prompt_token_count_;
+                        const int final_comp_tok = req_total_completion_tokens > 0 ? req_total_completion_tokens : engine.completion_token_count_;
+                        const int final_eval_tok = req_total_evaluated_prompt_tokens > 0 ? req_total_evaluated_prompt_tokens : engine.last_prefill_tokens_;
+                        const double final_prefill_sec = req_total_prefill_sec > 0.0 ? req_total_prefill_sec : engine.last_prefill_sec_;
+                        const double final_decode_sec = req_total_decode_sec > 0.0 ? req_total_decode_sec : engine.last_decode_sec_;
+                        const double final_prefill_tps = (final_prefill_sec > 0.0 && final_eval_tok > 0)
+                            ? ((double)final_eval_tok / final_prefill_sec)
+                            : engine.last_prefill_tps_;
+                        const double final_decode_tps = (final_decode_sec > 0.0 && final_comp_tok > 0)
+                            ? ((double)final_comp_tok / final_decode_sec)
+                            : engine.last_decode_tps_;
+                        const size_t final_cached_tok = (std::max)(req_max_cached_tokens, engine.last_cached_tokens_);
+
                         json finish = {
                             {"id", req_id},
                             {"object", "chat.completion.chunk"},
@@ -4492,16 +4621,18 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                 {"finish_reason", final_finish_reason}
                             }}},
                             {"usage", {
-                                {"prompt_tokens", engine.prompt_token_count_},
-                                {"completion_tokens", engine.completion_token_count_},
-                                {"total_tokens", engine.prompt_token_count_ + engine.completion_token_count_},
-                                {"evaluated_prompt_tokens", engine.last_prefill_tokens_},
-                                {"prefill_sec", engine.last_prefill_sec_},
-                                {"prefill_tps", engine.last_prefill_tps_},
-                                {"decode_sec", engine.last_decode_sec_},
-                                {"decode_tps", engine.last_decode_tps_},
+                                {"prompt_tokens", final_prompt_tok},
+                                {"completion_tokens", final_comp_tok},
+                                {"total_tokens", final_prompt_tok + final_comp_tok},
+                                {"evaluated_prompt_tokens", final_eval_tok},
+                                {"prefill_sec", final_prefill_sec},
+                                {"prefill_tps", final_prefill_tps},
+                                {"decode_sec", final_decode_sec},
+                                {"decode_tps", final_decode_tps},
+                                {"server_tool_calls", req_server_tool_calls},
+                                {"server_tool_sec", req_server_tool_sec},
                                 {"prompt_tokens_details", {
-                                    {"cached_tokens", engine.last_cached_tokens_}
+                                    {"cached_tokens", final_cached_tok}
                                 }},
                                 {"kv_cache", engine.generate_kv_cache_status_json()}
                             }}
@@ -4551,8 +4682,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 int nonstream_audit_verify_retries = 0;
 
                 // Reserve sufficient completion headroom so long conversations retain generation space (at least 3/8 of context window, e.g. 3072 on 8192)
-                int max_completion_cap = std::min(4096, (std::max)(2048, (engine.cfg_.max_seq_len * 3) / 8));
-                int completion_reserve = std::min(max_tokens, max_completion_cap);
+                int max_completion_cap = std::min(8192, (std::max)(2048, engine.cfg_.max_seq_len / 4));
+                int completion_reserve = (max_tokens > 0) ? std::min(max_tokens, max_completion_cap) : max_completion_cap;
                 if (completion_reserve < 256) completion_reserve = 256;
                 int max_allowed_prompt = engine.cfg_.max_seq_len - completion_reserve;
                 if (max_allowed_prompt < 1024) max_allowed_prompt = (std::max)(512, engine.cfg_.max_seq_len - 256);
@@ -4584,10 +4715,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             ext_model_id,
                             current_messages,
                             tools_sys_suffix,
-                            max_tokens,
+                            (max_tokens > 0 ? max_tokens : 16384),
                             temperature,
                             req_thinking,
-                            req_thinking_tokens,
+                            (req_thinking && req_thinking_tokens <= 0 ? 8192 : req_thinking_tokens),
                             nullptr
                         );
                         response_text = ext_stats.full_content;
@@ -4905,14 +5036,18 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             std::string path;
                             std::string content;
                             bool overwrite = true;
+                            bool is_trunc = false;
                             try {
                                 json args = json::parse(tc.arguments);
-                                path = args.value("path", "");
-                                content = args.value("content", "");
-                                overwrite = args.value("overwrite", true);
+                                path = moecher::tooling::json_get_string(args, "path", "");
+                                content = moecher::tooling::json_get_string(args, "content", "");
+                                overwrite = moecher::tooling::json_get_bool(args, "overwrite", true);
+                                is_trunc = moecher::tooling::json_get_bool(args, "__truncated", false);
                             } catch (...) { path = tc.arguments; }
-                            LOG_INFO("Executing built-in tool write_file: %s (%zu bytes)", path.c_str(), content.size());
-                            if (!is_path_authorized(path)) {
+                            LOG_INFO("Executing built-in tool write_file: %s (%zu bytes, truncated=%d)", path.c_str(), content.size(), (int)is_trunc);
+                            if (is_trunc) {
+                                exec_output = "[Error: write_file tool call was cut off mid-stream before closing </tool_call> because output hit max_tokens / context limit. Disk file was NOT modified. Keep <think> concise (<1,500 tokens) or apply targeted edit_file patches.]";
+                            } else if (!is_path_authorized(path)) {
                                 exec_output = "[Authorization Required: The path '" + path + "' is outside the current workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization for path: " + path + "]";
                             } else {
                                 exec_output = moecher::tooling::write_file(path, content, overwrite, "*");
@@ -4921,14 +5056,18 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             std::string path;
                             std::string target_content;
                             std::string replacement_content;
+                            bool is_trunc = false;
                             try {
                                 json args = json::parse(tc.arguments);
-                                path = args.value("path", "");
-                                target_content = args.value("target_content", "");
-                                replacement_content = args.value("replacement_content", "");
+                                path = moecher::tooling::json_get_string(args, "path", "");
+                                target_content = moecher::tooling::json_get_string(args, "target_content", "");
+                                replacement_content = moecher::tooling::json_get_string(args, "replacement_content", "");
+                                is_trunc = moecher::tooling::json_get_bool(args, "__truncated", false);
                             } catch (...) { path = tc.arguments; }
-                            LOG_INFO("Executing built-in tool edit_file: %s", path.c_str());
-                            if (!is_path_authorized(path)) {
+                            LOG_INFO("Executing built-in tool edit_file: %s (truncated=%d)", path.c_str(), (int)is_trunc);
+                            if (is_trunc) {
+                                exec_output = "[Error: edit_file tool call was cut off mid-stream before closing </tool_call> because output hit max_tokens / context limit. Disk file was NOT modified. Keep <think> concise (<1,500 tokens) and apply smaller targeted edit_file patches.]";
+                            } else if (!is_path_authorized(path)) {
                                 exec_output = "[Authorization Required: The path '" + path + "' is outside the current workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization for path: " + path + "]";
                             } else {
                                 exec_output = moecher::tooling::edit_file(path, target_content, replacement_content, "*");

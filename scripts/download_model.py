@@ -6,6 +6,8 @@ Downloads optimized model packages from Hugging Face directly into models/
 Supports resume, chunked download, and progress indication.
 
 Usage:
+    python scripts/download_model.py --model qwen4_16g
+    python scripts/download_model.py --model qwen4_q4
     python scripts/download_model.py --model qwen_13g
     python scripts/download_model.py --model qwen_flash_next
     python scripts/download_model.py --model nemotron
@@ -308,8 +310,8 @@ def main():
     parser.add_argument(
         "--model", "-m",
         choices=list(MODELS.keys()),
-        default="qwen_13g",
-        help="Model package to download (default: qwen_13g)"
+        default="qwen4_16g",
+        help="Model package to download (default: qwen4_16g)"
     )
     parser.add_argument(
         "--dest-dir", "-d",

@@ -362,14 +362,14 @@ try {
         reasoningEffort.value = savedEffort;
     }
     const savedBudget = localStorage.getItem('moecher_thinking_budget');
-    if (savedBudget && thinkingBudget) {
-        thinkingBudget.value = savedBudget;
-    }
-    // Initial sync (upgrade legacy 4096 cap when High effort was selected without a manual override)
-    if (reasoningEffort && thinkingBudget && reasoningEffort.value === 'high' &&
-        !localStorage.getItem('moecher_thinking_budget_manual') && Number(thinkingBudget.value) === 4096) {
-        thinkingBudget.value = '8192';
-        localStorage.setItem('moecher_thinking_budget', '8192');
+    const hasManualBudget = localStorage.getItem('moecher_thinking_budget_manual') === '1';
+    if (thinkingBudget) {
+        if (hasManualBudget && savedBudget !== null) {
+            thinkingBudget.value = savedBudget;
+        } else {
+            thinkingBudget.value = '0';
+            localStorage.setItem('moecher_thinking_budget', '0');
+        }
     }
     if (thinkingEnabled && reasoningEffort) {
         if (!thinkingEnabled.checked && reasoningEffort.value !== 'none') {
@@ -424,13 +424,9 @@ if (reasoningEffort) {
                 thinkingEnabled.checked = true;
                 localStorage.setItem('moecher_thinking_enabled', 'true');
             }
-            if (thinkingBudget) {
-                const presetMap = { low: '1024', medium: '4096', high: '8192', xhigh: '12288', max: '16384' };
-                if (presetMap[val]) {
-                    thinkingBudget.value = presetMap[val];
-                    localStorage.setItem('moecher_thinking_budget', presetMap[val]);
-                    localStorage.removeItem('moecher_thinking_budget_manual');
-                }
+            if (thinkingBudget && localStorage.getItem('moecher_thinking_budget_manual') !== '1') {
+                thinkingBudget.value = '0';
+                localStorage.setItem('moecher_thinking_budget', '0');
             }
         }
     });
@@ -438,8 +434,18 @@ if (reasoningEffort) {
 
 if (thinkingBudget) {
     thinkingBudget.addEventListener('input', (e) => {
-        localStorage.setItem('moecher_thinking_budget', e.target.value);
-        localStorage.setItem('moecher_thinking_budget_manual', '1');
+        const v = String(e.target.value || '').trim();
+        localStorage.setItem('moecher_thinking_budget', v || '0');
+        if (!v || Number(v) <= 0) {
+            localStorage.removeItem('moecher_thinking_budget_manual');
+        } else {
+            localStorage.setItem('moecher_thinking_budget_manual', '1');
+        }
+    });
+}
+if (tokensInput) {
+    tokensInput.addEventListener('input', () => {
+        tokensInput.dataset.manualModified = '1';
     });
 }
 
@@ -1078,7 +1084,8 @@ async function saveSessionCheckpoint(extra = {}) {
         await fetch(`${getApiBase()}/api/sessions/${encodeURIComponent(currentSessionId)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            signal: (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') ? AbortSignal.timeout(5000) : undefined
         });
         fetchSessionsList();
     } catch (e) {
@@ -1837,8 +1844,32 @@ function loadHtmlIntoPreview(htmlCode, autoSwitchTab = true) {
     }
 }
 
+function shouldAllowMarkdownPreviewOverride(candidateHtml) {
+    const cand = String(candidateHtml || '').trim();
+    if (!cand) return false;
+    const hasActiveWorkspaceHtml = !!(
+        editorFileBadge &&
+        !editorFileBadge.classList.contains('hidden') &&
+        /\.html?$/i.test(editorFileBadge.textContent || '') &&
+        currentHtmlCode &&
+        currentHtmlCode.length >= 1024
+    );
+    if (hasActiveWorkspaceHtml) {
+        const isFullDoc = /(?:<!doctype\s+html|<html[\s>])[\s\S]*<\/html>/i.test(cand);
+        if (!isFullDoc || cand.length < currentHtmlCode.length * 0.65 || /^\s*\.\.\./m.test(cand)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Extract HTML or previewable code specifically from the LAST assistant turn
 function getLastTurnPreviewCode() {
+    if (editorFileBadge && !editorFileBadge.classList.contains('hidden') &&
+        /\.html?$/i.test(editorFileBadge.textContent || '') &&
+        currentHtmlCode && currentHtmlCode.trim().length >= 1024) {
+        return currentHtmlCode;
+    }
     const allAssistantMsgs = document.querySelectorAll('#messages-container .message.assistant');
     if (allAssistantMsgs.length === 0) return '';
     const lastAssistantMsg = allAssistantMsgs[allAssistantMsgs.length - 1];
@@ -1932,25 +1963,25 @@ function getTurnHtmlCode(assistantMsgEl, rawText) {
     if (isFullHtmlDocument(rawText) || is3DContent(rawText)) {
         return rawText;
     }
-    // Fallback: If code was generated inside reasoning block, extract it so preview still renders
-    if (assistantMsgEl) {
+    // Fallback: If a complete HTML document was generated inside reasoning block and no live HTML is loaded yet, extract it
+    const alreadyHasLoadedHtml = !!(currentHtmlCode && currentHtmlCode.trim().length >= 512 && /<(?:!doctype|html|body|canvas|script)/i.test(currentHtmlCode));
+    if (assistantMsgEl && !alreadyHasLoadedHtml) {
         const reasoningBlocks = assistantMsgEl.querySelectorAll('.reasoning-block pre code');
         for (let i = reasoningBlocks.length - 1; i >= 0; i--) {
             const code = reasoningBlocks[i].textContent || '';
             const lang = (reasoningBlocks[i].className || '').toLowerCase();
-            if (isHtmlContent(code, lang) || is3DContent(code, lang)) {
+            if ((isFullHtmlDocument(code) && code.length >= 512) || is3DContent(code, lang)) {
                 return code;
             }
         }
         const rEl = assistantMsgEl.querySelector('.reasoning-block') || assistantMsgEl.querySelector('.reasoning-content');
         if (rEl) {
             const rText = rEl.textContent || '';
-            const mReasoningHtml = rText.match(/```(?:html|xml)?\s*([\s\S]*?)```/i) ||
-                                  rText.match(/(<!DOCTYPE\s+html[\s\S]*?<\/html>)/i) ||
-                                  rText.match(/(<html[\s\S]*?<\/html>)/i);
+            const mReasoningHtml = rText.match(/(<!DOCTYPE\s+html[\s\S]*?<\/html>)/i) ||
+                                   rText.match(/(<html[\s\S]*?<\/html>)/i);
             if (mReasoningHtml) {
                 const code = mReasoningHtml[1].trim();
-                if (isHtmlContent(code) || is3DContent(code)) return code;
+                if (code.length >= 512 && (isFullHtmlDocument(code) || is3DContent(code))) return code;
             }
         }
     }
@@ -2017,13 +2048,14 @@ function sanitizePreviewPayload(rawInput) {
     const strippedJs = s.replace(/"\s*\}\s*\}\s*(?:\{\s*"(?:name|tool|function)"[\s\S]*)?$/, '').replace(/"\s*\}\s*$/, '').trim();
     if (!/<(?:body|div|canvas|svg|main|section|table|form|h[1-6])\b/i.test(strippedJs) && is3DContent(strippedJs)) {
         const b64Js = btoa(unescape(encodeURIComponent(strippedJs)));
+        const localOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://127.0.0.1:8001';
         return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0b1017}canvas{display:block;width:100%;height:100%}</style>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"><\/script>
-<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"><\/script>
+<script src="${localOrigin}/vendor/three/three.min.js"><\/script>
+<script src="${localOrigin}/vendor/three/js/controls/OrbitControls.js"><\/script>
 </head>
 <body>
 <script>
@@ -2073,9 +2105,10 @@ function renderPreviewIframe(htmlCode) {
 
     // Single-line (zero-newline) console, DOM resource, runtime & full WebGL1/WebGL2 diagnostic bridge
     // so about:srcdoc line numbers match preview-code-editor 1-to-1 with zero line-offset drift!
-    const consoleBridge = '<script>(function(){function s(a){if(a===null)return"null";if(a===undefined)return"undefined";if(a instanceof Error)return(a.stack||a.message||String(a));if(typeof a==="object"){try{return JSON.stringify(a,null,2);}catch(e){return Object.prototype.toString.call(a);}}return String(a);}var _seenGl=Object.create(null),_glCount=0;function _locFromStack(st){if(!st)return null;var ls=String(st).split(/\\r?\\n/);for(var i=1;i<ls.length;i++){if(ls[i].indexOf("_mGl")!==-1)continue;var m=ls[i].match(/(?:about:srcdoc|<anonymous>):(\\d+):(\\d+)/i);if(m){var ln=parseInt(m[1],10),cl=parseInt(m[2],10);if(ln>0)return{lineno:ln,colno:cl,str:" (line "+ln+":"+cl+")"};}}return null;}function p(t,args,meta){try{var m=Array.prototype.slice.call(args).map(s).join(" ");var payload={type:"moecher-console-log",level:t,message:m,timestamp:new Date().toLocaleTimeString()};if(meta){if(meta.lineno)payload.lineno=meta.lineno;if(meta.colno)payload.colno=meta.colno;if(meta.stack)payload.stack=meta.stack;}window.parent.postMessage(payload,"*");}catch(e){}}function _emitGl(lvl,key,msg,st){if(_glCount>=35)return;if(_seenGl[key]){_seenGl[key]++;if(_seenGl[key]===2)p(lvl,[msg+" (repeated)"]);return;}_seenGl[key]=1;_glCount++;var lc=_locFromStack(st);p(lvl,[msg+(lc?lc.str:"")],lc?{lineno:lc.lineno,colno:lc.colno,stack:st||""}:{stack:st||""});}var _l=console.log,_w=console.warn,_e=console.error,_i=console.info,_d=console.debug,_as=console.assert;console.log=function(){_l.apply(console,arguments);p("log",arguments);};console.debug=function(){if(_d)_d.apply(console,arguments);p("log",arguments);};console.warn=function(){_w.apply(console,arguments);p("warn",arguments);};console.error=function(){_e.apply(console,arguments);var st="";for(var k=0;k<arguments.length;k++){if(arguments[k]&&arguments[k].stack){st=String(arguments[k].stack);break;}}if(!st){try{throw new Error();}catch(x){st=x.stack||"";}}var lc=_locFromStack(st);p("error",arguments,lc?{lineno:lc.lineno,colno:lc.colno,stack:st}:(st?{stack:st}:null));};console.info=function(){_i.apply(console,arguments);p("info",arguments);};console.assert=function(cond){if(_as)_as.apply(console,arguments);if(!cond){var rest=Array.prototype.slice.call(arguments,1);p("error",["Assertion failed:"].concat(rest.length?rest:["console.assert"]));}};var _glBudget=2800;["pointerdown","click","keydown","change"].forEach(function(ev){window.addEventListener(ev,function(){if(_glBudget<600)_glBudget=600;},true);});var _GL_ERR={1280:"INVALID_ENUM",1281:"INVALID_VALUE",1282:"INVALID_OPERATION",1285:"OUT_OF_MEMORY",1286:"INVALID_FRAMEBUFFER_OPERATION",37442:"CONTEXT_LOST_WEBGL"};var _FBO_ERR={36054:"FRAMEBUFFER_INCOMPLETE_ATTACHMENT",36055:"FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT",36057:"FRAMEBUFFER_INCOMPLETE_DIMENSIONS",36061:"FRAMEBUFFER_UNSUPPORTED",36182:"FRAMEBUFFER_INCOMPLETE_MULTISAMPLE"};function _mGlInstrument(gl){if(!gl||gl.__mWrapped)return gl;gl.__mWrapped=true;gl.__mPendErr=0;try{if(gl.canvas&&gl.canvas.addEventListener){gl.canvas.addEventListener("webglcontextlost",function(){p("error",["WebGL Error: GPU context lost (webglcontextlost)"]);});}}catch(_){}var _origGetErr=gl.getError;if(_origGetErr){gl.getError=function _mGlGetErr(){if(gl.__mPendErr){var pe=gl.__mPendErr;gl.__mPendErr=0;return pe;}return _origGetErr.call(gl);};}var _origSS=gl.shaderSource,_origCS=gl.compileShader,_origLP=gl.linkProgram,_origUP=gl.useProgram,_origGE=gl.getExtension,_origCFS=gl.checkFramebufferStatus;if(_origSS){gl.shaderSource=function _mGlSS(sh,src){try{if(sh)sh.__mSrc=String(src||"");}catch(_){}return _origSS.apply(gl,arguments);};}if(_origCS){gl.compileShader=function _mGlCS(sh){var r=_origCS.apply(gl,arguments);try{if(sh&&!gl.getShaderParameter(sh,gl.COMPILE_STATUS)&&!sh.__mLogged){sh.__mLogged=true;var log=String(gl.getShaderInfoLog(sh)||"Shader compile failed").trim();var sl="";var m=log.match(/ERROR:\\s*\\d+:(\\d+):/i);if(m&&sh.__mSrc){var lns=sh.__mSrc.split(/\\r?\\n/);var li=parseInt(m[1],10)-1;if(li>=0&&li<lns.length)sl=" | GLSL: "+lns[li].trim();}_emitGl("error","cs:"+log,"WebGL Shader Compile Error: "+log+sl,(new Error()).stack);}}catch(_){}return r;};}if(_origLP){gl.linkProgram=function _mGlLP(pr){var r=_origLP.apply(gl,arguments);try{if(pr&&!gl.getProgramParameter(pr,gl.LINK_STATUS)&&!pr.__mLogged){pr.__mLogged=true;var log=String(gl.getProgramInfoLog(pr)||"Program link failed").trim();_emitGl("error","lp:"+log,"WebGL Program Link Error: "+log,(new Error()).stack);}}catch(_){}return r;};}if(_origUP){gl.useProgram=function _mGlUP(pr){if(pr){try{if(!gl.getProgramParameter(pr,gl.LINK_STATUS)){_emitGl("error","up:unlinked","WebGL INVALID_OPERATION: useProgram() called with unlinked/invalid WebGLProgram",(new Error()).stack);}}catch(_){}}var r=_origUP.apply(gl,arguments);if(_origGetErr&&_glBudget>0){_glBudget--;var e=_origGetErr.call(gl);if(e&&e!==0){if(!gl.__mPendErr)gl.__mPendErr=e;var st=(new Error()).stack;var lc=_locFromStack(st);_emitGl("error","useProgram:"+e+":"+(lc?lc.lineno:0),"WebGL "+(_GL_ERR[e]||("0x"+e.toString(16)))+": useProgram() failed",st);}}return r;};}if(_origGE){gl.getExtension=function _mGlGE(nm){var r=_origGE.apply(gl,arguments);if(!r&&nm)_emitGl("warn","ext:"+nm,"WebGL Warning: Extension \'"+nm+"\' is not supported",(new Error()).stack);return r;};}if(_origCFS){gl.checkFramebufferStatus=function _mGlCFS(t){var r=_origCFS.apply(gl,arguments);if(r&&r!==36053){var fn=_FBO_ERR[r]||("0x"+r.toString(16));_emitGl("error","fbo:"+r,"WebGL Framebuffer Incomplete: "+fn+" (0x"+r.toString(16)+")",(new Error()).stack);}return r;};}var _ops=["texImage2D","texSubImage2D","texStorage2D","texParameteri","texParameterf","framebufferTexture2D","renderbufferStorage","bindTexture","bindFramebuffer","bindBuffer","bufferData","bufferSubData","vertexAttribPointer","drawArrays","drawElements","drawArraysInstanced","drawElementsInstanced","clear","readPixels","blitFramebuffer","drawBuffers","viewport","uniform1f","uniform2f","uniform3f","uniform4f","uniform1i","uniform2i","uniform3i","uniform4i","uniform1fv","uniform2fv","uniform3fv","uniform4fv","uniformMatrix2fv","uniformMatrix3fv","uniformMatrix4fv"];_ops.forEach(function(fn){var orig=gl[fn];if(typeof orig!=="function")return;gl[fn]=function _mGlOp(){var rv;try{rv=orig.apply(gl,arguments);}catch(ex){_emitGl("error","exc:"+fn+":"+ex.message,"WebGL Exception in "+fn+"(): "+ex.message,ex.stack||(new Error()).stack);throw ex;}if(_origGetErr&&_glBudget>0){_glBudget--;var err=_origGetErr.call(gl);if(err&&err!==0){if(!gl.__mPendErr)gl.__mPendErr=err;var st=(new Error()).stack;var lc=_locFromStack(st);var ename=_GL_ERR[err]||("0x"+err.toString(16));var extra="";if(err===1286&&_origCFS){try{var fs=_origCFS.call(gl,gl.FRAMEBUFFER);if(fs&&fs!==36053)extra=" ["+(_FBO_ERR[fs]||("0x"+fs.toString(16)))+"]";}catch(_){}}_emitGl("error",fn+":"+err+":"+(lc?lc.lineno:0),"WebGL "+ename+" in gl."+fn+"()"+extra,st);}}return rv;};});return gl;}try{if(window.HTMLCanvasElement&&HTMLCanvasElement.prototype.getContext){var _origGC=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function _mGlGC(kind){var ctx=_origGC.apply(this,arguments);if(ctx&&typeof kind==="string"&&/webgl|experimental-webgl/i.test(kind)){_mGlInstrument(ctx);}return ctx;};}}catch(_){}window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&(e.target.tagName==="IMG"||e.target.tagName==="SCRIPT"||e.target.tagName==="LINK")){var u=e.target.src||e.target.href||"<resource>";p("error",["Resource Load / CORS Error: Failed to load <"+e.target.tagName.toLowerCase()+"> "+u]);return;}var loc=e.lineno?(" (line "+e.lineno+(e.colno?":"+e.colno:"")+")"):"";p("error",[(e.message||"Runtime Error")+loc],{lineno:e.lineno||0,colno:e.colno||0,stack:(e.error&&e.error.stack)?String(e.error.stack):""});},true);window.addEventListener("unhandledrejection",function(e){var r=e.reason;p("error",["Unhandled Promise Rejection: "+(r?(r.stack||r):"Unknown")],{stack:(r&&r.stack)?String(r.stack):""});});})();<\/script>';
+    const consoleBridge = '<script>(function(){function s(a){if(a===null)return"null";if(a===undefined)return"undefined";if(a instanceof Error)return(a.stack||a.message||String(a));if(typeof a==="object"){try{return JSON.stringify(a,null,2);}catch(e){return Object.prototype.toString.call(a);}}return String(a);}var _seenGl=Object.create(null),_glCount=0;function _locFromStack(st){if(!st)return null;var ls=String(st).split(/\\r?\\n/),frs=[];for(var i=1;i<ls.length&&frs.length<4;i++){if(ls[i].indexOf("_mGl")!==-1)continue;var m=ls[i].match(/(?:about:srcdoc|<anonymous>):(\\d+):(\\d+)/i);if(m){var ln=parseInt(m[1],10),cl=parseInt(m[2],10);if(ln>0){var fm=ls[i].match(/at\\s+([A-Za-z0-9_$<.]+)\\s*\\(/);frs.push({fn:fm?fm[1]:"",ln:ln,cl:cl});}}}if(!frs.length)return null;var f0=frs[0],f1=null;for(var j=1;j<frs.length;j++){if(Math.abs(frs[j].ln-f0.ln)>3){f1=frs[j];break;}}return{lineno:f0.ln,colno:f0.cl,callerLine:f1?f1.ln:0,key:f0.ln+(f1?"<-"+f1.ln:""),str:" (line "+f0.ln+":"+f0.cl+(f1?" <- called from "+(f1.fn?f1.fn+" at ":"")+"line "+f1.ln+":"+f1.cl:"")+")"};}function p(t,args,meta){try{var m=Array.prototype.slice.call(args).map(s).join(" ");var payload={type:"moecher-console-log",level:t,message:m,timestamp:new Date().toLocaleTimeString()};if(meta){if(meta.lineno)payload.lineno=meta.lineno;if(meta.colno)payload.colno=meta.colno;if(meta.callerLine)payload.callerLine=meta.callerLine;if(meta.stack)payload.stack=meta.stack;}window.parent.postMessage(payload,"*");}catch(e){}}function _emitGl(lvl,key,msg,st){if(_glCount>=35)return;if(_seenGl[key]){_seenGl[key]++;if(_seenGl[key]===2)p(lvl,[msg+" (repeated)"]);return;}_seenGl[key]=1;_glCount++;var lc=_locFromStack(st);p(lvl,[msg+(lc?lc.str:"")],lc?{lineno:lc.lineno,colno:lc.colno,callerLine:lc.callerLine||0,stack:st||""}:{stack:st||""});}var _l=console.log,_w=console.warn,_e=console.error,_i=console.info,_d=console.debug,_as=console.assert;console.log=function(){_l.apply(console,arguments);p("log",arguments);};console.debug=function(){if(_d)_d.apply(console,arguments);p("log",arguments);};console.warn=function(){_w.apply(console,arguments);p("warn",arguments);};console.error=function(){_e.apply(console,arguments);var st="";for(var k=0;k<arguments.length;k++){if(arguments[k]&&arguments[k].stack){st=String(arguments[k].stack);break;}}if(!st){try{throw new Error();}catch(x){st=x.stack||"";}}var lc=_locFromStack(st);p("error",arguments,lc?{lineno:lc.lineno,colno:lc.colno,callerLine:lc.callerLine||0,stack:st}:(st?{stack:st}:null));};console.info=function(){_i.apply(console,arguments);p("info",arguments);};console.assert=function(cond){if(!cond){var rest=Array.prototype.slice.call(arguments,1);p("error",["Assertion failed:"].concat(rest.length?rest:["console.assert"]));}if(_as)_as.apply(console,arguments);};window.__mRafCalls=0;var _origRaf=window.requestAnimationFrame;if(_origRaf){window.requestAnimationFrame=function(cb){window.__mRafCalls++;if(window.__mRafCalls<=24){var _done=false;var _id=_origRaf.call(window,function(t){if(_done)return;_done=true;cb(t);});setTimeout(function(){if(_done)return;_done=true;try{cb(performance.now());}catch(e){setTimeout(function(){throw e;},0);}},36);return _id;}return _origRaf.call(window,cb);};}var _glBudget=2800;["pointerdown","click","keydown","change"].forEach(function(ev){window.addEventListener(ev,function(){if(_glBudget<600)_glBudget=600;},true);});var _GL_ERR={1280:"INVALID_ENUM",1281:"INVALID_VALUE",1282:"INVALID_OPERATION",1285:"OUT_OF_MEMORY",1286:"INVALID_FRAMEBUFFER_OPERATION",37442:"CONTEXT_LOST_WEBGL"};var _FBO_ERR={36054:"FRAMEBUFFER_INCOMPLETE_ATTACHMENT",36055:"FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT",36057:"FRAMEBUFFER_INCOMPLETE_DIMENSIONS",36061:"FRAMEBUFFER_UNSUPPORTED",36182:"FRAMEBUFFER_INCOMPLETE_MULTISAMPLE"};function _mGlInstrument(gl){if(!gl||gl.__mWrapped)return gl;gl.__mWrapped=true;gl.__mPendErr=0;try{if(gl.canvas&&gl.canvas.addEventListener){gl.canvas.addEventListener("webglcontextlost",function(){p("error",["WebGL Error: GPU context lost (webglcontextlost)"]);});}}catch(_){}var _origGetErr=gl.getError;if(_origGetErr){gl.getError=function _mGlGetErr(){if(gl.__mPendErr){var pe=gl.__mPendErr;gl.__mPendErr=0;return pe;}return _origGetErr.call(gl);};}var _origSS=gl.shaderSource,_origCS=gl.compileShader,_origLP=gl.linkProgram,_origCFS=gl.checkFramebufferStatus;if(_origSS){gl.shaderSource=function _mGlSS(sh,src){try{if(sh)sh.__mSrc=String(src||"");}catch(_){}return _origSS.apply(gl,arguments);};}if(_origCS){gl.compileShader=function _mGlCS(sh){var r=_origCS.apply(gl,arguments);try{if(sh&&!gl.getShaderParameter(sh,gl.COMPILE_STATUS)&&!sh.__mLogged){sh.__mLogged=true;var log=String(gl.getShaderInfoLog(sh)||"Shader compile failed").trim();var sl="";var m=log.match(/ERROR:\\s*\\d+:(\\d+):/i);if(m&&sh.__mSrc){var lns=sh.__mSrc.split(/\\r?\\n/);var li=parseInt(m[1],10)-1;if(li>=0&&li<lns.length)sl=" | GLSL: "+lns[li].trim();}_emitGl("error","cs:"+log,"WebGL Shader Compile Error: "+log+sl,(new Error()).stack);}}catch(_){}return r;};}if(_origLP){gl.linkProgram=function _mGlLP(pr){var r=_origLP.apply(gl,arguments);try{if(pr&&!gl.getProgramParameter(pr,gl.LINK_STATUS)&&!pr.__mLogged){pr.__mLogged=true;var log=String(gl.getProgramInfoLog(pr)||"Program link failed").trim();_emitGl("error","lp:"+log,"WebGL Program Link Error: "+log,(new Error()).stack);}}catch(_){}return r;};}if(_origCFS){gl.checkFramebufferStatus=function _mGlCFS(t){var r=_origCFS.apply(gl,arguments);if(r&&r!==36053){var fn=_FBO_ERR[r]||("0x"+r.toString(16));_emitGl("error","fbo:"+r,"WebGL Framebuffer Incomplete: "+fn+" (0x"+r.toString(16)+")",(new Error()).stack);}return r;};}var _ops=["useProgram","texImage2D","texSubImage2D","texStorage2D","texParameteri","texParameterf","framebufferTexture2D","renderbufferStorage","bindTexture","bindFramebuffer","bindBuffer","bufferData","bufferSubData","vertexAttribPointer","drawArrays","drawElements","drawArraysInstanced","drawElementsInstanced","clear","readPixels","blitFramebuffer","drawBuffers","viewport","uniform1f","uniform2f","uniform3f","uniform4f","uniform1i","uniform2i","uniform3i","uniform4i","uniform1fv","uniform2fv","uniform3fv","uniform4fv","uniformMatrix2fv","uniformMatrix3fv","uniformMatrix4fv"];_ops.forEach(function(fn){var orig=gl[fn];if(typeof orig!=="function")return;gl[fn]=function _mGlOp(){var rv;try{rv=orig.apply(gl,arguments);}catch(ex){_emitGl("error","exc:"+fn+":"+ex.message,"WebGL Exception in "+fn+"(): "+ex.message,ex.stack||(new Error()).stack);throw ex;}if(_origGetErr&&_glBudget>0){_glBudget--;var err=_origGetErr.call(gl);if(err&&err!==0){if(!gl.__mPendErr)gl.__mPendErr=err;var st=(new Error()).stack;var lc=_locFromStack(st);var ename=_GL_ERR[err]||("0x"+err.toString(16));var extra="";if(err===1286&&_origCFS){try{var fs=_origCFS.call(gl,gl.FRAMEBUFFER);if(fs&&fs!==36053)extra=" ["+(_FBO_ERR[fs]||("0x"+fs.toString(16)))+"]";}catch(_){}}_emitGl("error",fn+":"+err+":"+(lc?lc.key:0),"WebGL "+ename+" in gl."+fn+"()"+extra,st);}}return rv;};});return gl;}try{if(window.HTMLCanvasElement&&HTMLCanvasElement.prototype.getContext){var _origGC=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function _mGlGC(kind){var ctx=_origGC.apply(this,arguments);if(ctx&&typeof kind==="string"&&/webgl|experimental-webgl/i.test(kind)){_mGlInstrument(ctx);}return ctx;};}}catch(_){}window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&(e.target.tagName==="IMG"||e.target.tagName==="SCRIPT"||e.target.tagName==="LINK")){var u=e.target.src||e.target.href||"<resource>";p("error",["Resource Load / CORS Error: Failed to load <"+e.target.tagName.toLowerCase()+"> "+u]);return;}var loc=e.lineno?(" (line "+e.lineno+(e.colno?":"+e.colno:"")+")"):"";p("error",[(e.message||"Runtime Error")+loc],{lineno:e.lineno||0,colno:e.colno||0,stack:(e.error&&e.error.stack)?String(e.error.stack):""});},true);window.addEventListener("unhandledrejection",function(e){var r=e.reason;p("error",["Unhandled Promise Rejection: "+(r?(r.stack||r):"Unknown")],{stack:(r&&r.stack)?String(r.stack):""});});})();<\/script>';
 
-    const importMap = '<script type="importmap">{"imports":{"three":"https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/","three/examples/jsm/":"https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/"}}<\/script>';
+    const localOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://127.0.0.1:8001';
+    const importMap = `<script type="importmap">{"imports":{"three":"${localOrigin}/vendor/three/build/three.module.js","three/addons/":"${localOrigin}/vendor/three/examples/jsm/","three/examples/jsm/":"${localOrigin}/vendor/three/examples/jsm/"}}<\/script>`;
 
     let finalHtml = (typeof htmlCode === 'string') ? htmlCode : '';
     if (!/^\s*(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<style[\s>]|<script[\s>]|<canvas[\s>]|<div[\s>]|<svg[\s>])/i.test(finalHtml)) {
@@ -2083,6 +2116,16 @@ function renderPreviewIframe(htmlCode) {
     } else {
         finalHtml = finalHtml.replace(/"\s*\}\s*\}?\s*$/, '');
     }
+    // Line-count-preserving CDN -> local /vendor/ mapper so LLM-generated apps run 100% offline with zero line-number drift
+    finalHtml = finalHtml
+        .replace(/https?:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/three\.js\/r\d+\/three\.min\.js/gi, `${localOrigin}/vendor/three/three.min.js`)
+        .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three(?:@[^\s"'<>\/]+)?\/build\/three\.min\.js/gi, `${localOrigin}/vendor/three/three.min.js`)
+        .replace(/https?:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/three\.js\/r\d+\/three\.module(?:\.min)?\.js/gi, `${localOrigin}/vendor/three/build/three.module.js`)
+        .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three(?:@[^\s"'<>\/]+)?\/build\/three\.module(?:\.min)?\.js/gi, `${localOrigin}/vendor/three/build/three.module.js`)
+        .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three(?:@[^\s"'<>\/]+)?\/examples\/jsm\//gi, `${localOrigin}/vendor/three/examples/jsm/`)
+        .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three(?:@[^\s"'<>\/]+)?\/examples\/js\/((?:controls\/OrbitControls|controls\/TransformControls|exporters\/GLTFExporter|exporters\/OBJExporter|utils\/BufferGeometryUtils)\.js)/gi, `${localOrigin}/vendor/three/js/$1`)
+        .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/marked(?:@[^\s"'<>\/]+)?(?:\/lib)?\/marked(?:\.min)?\.js/gi, `${localOrigin}/vendor/marked/marked.min.js`)
+        .replace(/https?:\/\/fonts\.googleapis\.com\/css2\?[^\s"'<>]+/gi, `${localOrigin}/vendor/fonts/fonts.css`);
     const injectContent = consoleBridge + (!finalHtml.includes('type="importmap"') && !finalHtml.includes("type='importmap'") ? importMap : '');
     if (/<head[\s>]/i.test(finalHtml)) {
         finalHtml = finalHtml.replace(/<head([^>]*)>/i, '<head$1>' + injectContent);
@@ -2866,6 +2909,7 @@ function setupConsoleListener() {
             addConsoleLog(event.data.level, event.data.message, event.data.timestamp, {
                 lineno: event.data.lineno || 0,
                 colno: event.data.colno || 0,
+                callerLine: event.data.callerLine || 0,
                 stack: event.data.stack || ''
             });
         }
@@ -2888,6 +2932,20 @@ function resolveConsoleEntryLocation(entry) {
         return { line: entry.lineno, col: entry.colno || 1 };
     }
     const combined = `${entry.message || ''}\n${entry.stack || ''}`;
+    // 0. Exact GLSL offending source line captured from gl.shaderSource (e.g. "| GLSL: outColor = vec4(s * 0.25, 1.0);")
+    const exactGlsl = combined.match(/\|\s*GLSL:\s*(.+?)(?:\s*\(line\s+\d+|$)/m);
+    if (exactGlsl && exactGlsl[1]) {
+        const needle = exactGlsl[1].trim();
+        const src = (previewCodeEditor && previewCodeEditor.value) ? previewCodeEditor.value : currentHtmlCode;
+        if (needle.length >= 4 && src) {
+            const srcLines = src.split('\n');
+            for (let li = 0; li < srcLines.length; li++) {
+                if (srcLines[li].includes(needle)) {
+                    return { line: li + 1, col: Math.max(1, srcLines[li].indexOf(needle) + 1) };
+                }
+            }
+        }
+    }
     // 1. Direct (line X:Y) or about:srcdoc:X:Y or <anonymous>:X:Y
     const srcMatch = combined.match(/\(line\s+(\d+)(?::(\d+))?\)/i) ||
                      combined.match(/(?:about:srcdoc|<anonymous>|blob:[^\s)]+):(\d+)(?::(\d+))?/i) ||
@@ -2952,6 +3010,7 @@ function addConsoleLog(level, message, timestamp, meta = null) {
         timestamp,
         lineno: (meta && meta.lineno) ? meta.lineno : 0,
         colno: (meta && meta.colno) ? meta.colno : 0,
+        callerLine: (meta && meta.callerLine) ? meta.callerLine : 0,
         stack: (meta && meta.stack) ? meta.stack : ''
     };
     consoleLogs.push(entry);
@@ -4577,7 +4636,7 @@ let agenticSettings = {
     requireAuth: true,
     authorizedPaths: [],
     maxTurns: 8,
-    maxToolRounds: 10,
+    maxToolRounds: 25,
     compactToolOutputs: true,
     omitPastReasoning: false,
     searchProvider: 'tavily',
@@ -5040,7 +5099,14 @@ function loadAgenticSettings() {
         if (savedMaxTurns !== null) agenticSettings.maxTurns = parseInt(savedMaxTurns, 10);
 
         const savedMaxToolRounds = localStorage.getItem('moecher_agentic_max_tool_rounds');
-        if (savedMaxToolRounds !== null) agenticSettings.maxToolRounds = parseInt(savedMaxToolRounds, 10) || 10;
+        if (savedMaxToolRounds !== null) agenticSettings.maxToolRounds = parseInt(savedMaxToolRounds, 10) || 25;
+        if (!localStorage.getItem('moecher_agentic_max_rounds_v2')) {
+            localStorage.setItem('moecher_agentic_max_rounds_v2', '1');
+            if (!agenticSettings.maxToolRounds || agenticSettings.maxToolRounds <= 10) {
+                agenticSettings.maxToolRounds = 25;
+                localStorage.setItem('moecher_agentic_max_tool_rounds', '25');
+            }
+        }
 
         const savedCompactTools = localStorage.getItem('moecher_agentic_compact_tools');
         if (savedCompactTools !== null) agenticSettings.compactToolOutputs = savedCompactTools === 'true';
@@ -5093,7 +5159,7 @@ function saveAgenticSettings() {
         localStorage.setItem('moecher_agentic_boundary', agenticSettings.boundaryEnforced);
         localStorage.setItem('moecher_agentic_require_auth', agenticSettings.requireAuth);
         localStorage.setItem('moecher_agentic_max_turns', agenticSettings.maxTurns);
-        localStorage.setItem('moecher_agentic_max_tool_rounds', agenticSettings.maxToolRounds || 10);
+        localStorage.setItem('moecher_agentic_max_tool_rounds', agenticSettings.maxToolRounds || 25);
         localStorage.setItem('moecher_agentic_compact_tools', agenticSettings.compactToolOutputs);
         localStorage.setItem('moecher_agentic_omit_reasoning', agenticSettings.omitPastReasoning);
         localStorage.setItem('moecher_search_provider', agenticSettings.searchProvider || 'tavily');
@@ -5466,7 +5532,7 @@ function initAgenticSettingsUI() {
         saveAgenticSettings();
     };
 
-    updateMaxToolRoundsUI(agenticSettings.maxToolRounds || 10);
+    updateMaxToolRoundsUI(agenticSettings.maxToolRounds || 25);
 
     if (maxRoundsSlider) {
         maxRoundsSlider.addEventListener('input', (e) => updateMaxToolRoundsUI(parseInt(e.target.value, 10)));
@@ -5978,10 +6044,16 @@ async function fetchBackendSystemPrompt() {
             reasoningEffort.value = data.reasoning_effort;
             try { localStorage.setItem('moecher_reasoning_effort', String(data.reasoning_effort)); } catch(e) {}
         }
-        const savedBudget = localStorage.getItem('moecher_thinking_budget');
-        if (data && data.thinking_budget !== undefined && thinkingBudget && (!savedBudget || isNewServerInstance)) {
+        const hasManualBudget = localStorage.getItem('moecher_thinking_budget_manual') === '1';
+        if (data && data.thinking_budget !== undefined && thinkingBudget && (!hasManualBudget || isNewServerInstance)) {
             thinkingBudget.value = data.thinking_budget;
             try { localStorage.setItem('moecher_thinking_budget', String(data.thinking_budget)); } catch(e) {}
+            if (Number(data.thinking_budget) <= 0) {
+                try { localStorage.removeItem('moecher_thinking_budget_manual'); } catch(e) {}
+            }
+        }
+        if (data && data.max_tokens !== undefined && tokensInput && !tokensInput.dataset.manualModified) {
+            tokensInput.value = data.max_tokens;
         }
         const savedThinking = localStorage.getItem('moecher_thinking_enabled');
         if (data && data.thinking_enabled !== undefined && thinkingEnabled && (savedThinking === null || isNewServerInstance)) {
@@ -6355,9 +6427,17 @@ function buildOptimizedMessagesPayload() {
     let baseSys = (sysPrompt !== '') ? sysPrompt : modelDefaultSys;
     const minnieInlineInstruction =
         "- Inline Minnie Expressions: When an expressive visual reaction genuinely fits the moment, embed a single inline tag `[[minnie:<expr>]]` (`wink`, `nono`, `italian`, `laugh`, `cry`, `shock`, `love`, `think`, `fierce`, `sleep`) seamlessly inside your answer text (at the start or right beside the relevant phrase — prefer this inline tag over a separate `minnie_express` tool call). Examples: `[[minnie:nono]] Absolutely not!`, `[[minnie:italian]] Pineapple on carbonara?!`, `All done in one shot [[minnie:wink]]`.";
+    const targetedEditRule =
+        "- Once a substantial file (e.g. >300 lines) exists on disk, NEVER rewrite the whole file with `write_file` just to fix 1–5 errors — always apply targeted patches with `edit_file`.";
     const applyMinnieInlineSysPrompt = (s) => {
-        if (agenticSettings.tools && agenticSettings.tools.minnie_express === false) return s;
         let out = s || '';
+        if (out.includes('## Agentic Engineering Workflow:') && !out.includes('NEVER rewrite the whole file with `write_file`')) {
+            out = out.replace(
+                '## Agentic Engineering Workflow:\n',
+                '## Agentic Engineering Workflow:\n' + targetedEditRule + '\n'
+            );
+        }
+        if (agenticSettings.tools && agenticSettings.tools.minnie_express === false) return out;
         if (out.includes("animate Minnie's live avatar in the upper-left UI via `minnie_express`")) {
             out = out.replace(/-\s*You can animate Minnie's live avatar in the upper-left UI via `minnie_express`[^\n]*/g, minnieInlineInstruction);
         } else if (!out.includes('[[minnie:')) {
@@ -6540,44 +6620,59 @@ function buildOptimizedMessagesPayload() {
     };
 
     // Batched Fact-Ledger Compaction for active multi-round turns:
-    // Keep messages strictly append-only across 4-6 rounds (100% turn_kv_snapshot_ prefix cache hit in <0.5s!),
-    // and only advance the Frozen Fact Ledger checkpoint in batches when approaching 72% of physical context window.
+    // Keep messages strictly append-only across active rounds (100% turn_kv_snapshot_ prefix cache hit in <0.5s!),
+    // and only advance the Frozen Fact Ledger checkpoint when non-thinking message payload exceeds the prompt token budget.
+    // Never count transient `reasoning_content` toward message eviction: `<think>` is already blueprint-compacted in GPU KV cache
+    // and stripped first by server-side Step 0 before any `write_file`/`edit_file`/`read_file` message ever needs eviction.
     if (activeTurnCompactionState && activeTurnCompactionState.active && sliceStartIdx === 0) {
         const modelMaxCtx = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
-        const charCeiling = Math.max(18000, Math.floor(modelMaxCtx * 0.72 * 3.7));
+        const serverCompReserve = Math.min(8192, Math.max(2048, Math.floor(modelMaxCtx / 4)));
+        const maxPromptTokens = Math.max(2048, modelMaxCtx - serverCompReserve);
+        const charCeiling = Math.max(18000, Math.floor(maxPromptTokens * 3.5));
         const tStart = activeTurnCompactionState.turnStartIdx;
         let cIdx = Math.max(tStart + 1, activeTurnCompactionState.compactedUpToIdx || (tStart + 1));
+
+        const estimateHistoryMsgChars = (m) => {
+            if (!m) return 0;
+            const c = m.content;
+            let sz = (typeof c === 'string' ? c.length : JSON.stringify(c || '').length) + 64;
+            if (Array.isArray(m.tool_calls)) {
+                for (const tc of m.tool_calls) {
+                    const a = (tc && tc.function) ? tc.function.arguments : (tc ? tc.arguments : '');
+                    sz += (typeof a === 'string' ? a.length : JSON.stringify(a || '').length) + 48;
+                }
+            }
+            return sz;
+        };
 
         let estChars = (messagesToSend[0] ? messagesToSend[0].content.length : 0) +
                        (activeTurnCompactionState.frozenLedgerText ? activeTurnCompactionState.frozenLedgerText.length : 0);
         for (let i = 0; i <= tStart && i < historySlice.length; i++) {
-            const c = historySlice[i].content;
-            estChars += (typeof c === 'string' ? c.length : JSON.stringify(c || '').length) + 64;
+            estChars += estimateHistoryMsgChars(historySlice[i]);
         }
         for (let i = cIdx; i < historySlice.length; i++) {
-            const c = historySlice[i].content;
-            estChars += (typeof c === 'string' ? c.length : JSON.stringify(c || '').length) + 80;
+            estChars += estimateHistoryMsgChars(historySlice[i]);
         }
 
         if (estChars > charCeiling && historySlice.length > cIdx + 4) {
-            // Protect the newest 2 tool rounds (~4 messages, bounded by 40% of charCeiling) in verbatim raw form
+            // Protect up to the newest 4 tool rounds (bounded by 65% of charCeiling) in verbatim raw form
             let newCompactIdx = historySlice.length;
             let keptRecentChars = 0;
             let keptRounds = 0;
-            while (newCompactIdx > cIdx && keptRounds < 2) {
+            while (newCompactIdx > cIdx && keptRounds < 4) {
                 let stepIdx = newCompactIdx - 1;
                 let stepChars = 0;
                 while (stepIdx > tStart && (historySlice[stepIdx].role === 'tool' || historySlice[stepIdx].role === 'function')) {
-                    stepChars += String(historySlice[stepIdx].content || '').length;
+                    stepChars += estimateHistoryMsgChars(historySlice[stepIdx]);
                     stepIdx--;
                 }
                 if (stepIdx > tStart && historySlice[stepIdx].role === 'assistant') {
-                    stepChars += String(historySlice[stepIdx].content || '').length;
+                    stepChars += estimateHistoryMsgChars(historySlice[stepIdx]);
                     stepIdx--;
                 } else {
                     break;
                 }
-                if (keptRounds > 0 && (keptRecentChars + stepChars) > charCeiling * 0.45) {
+                if (keptRounds > 0 && (keptRecentChars + stepChars) > charCeiling * 0.65) {
                     break;
                 }
                 keptRecentChars += stepChars;
@@ -6723,10 +6818,9 @@ function buildOptimizedMessagesPayload() {
             cleanedMsg.tool_calls = msg.tool_calls;
         }
 
-        // If explicitly requested, preserve past reasoning; otherwise omit full past reasoning traces
-        // (NEVER attach finished reasoning_content to an active `prefix: true` continuation message,
-        // otherwise an 8K <think> block consumes 50% of the 16K KV window during code/HTML continuation!)
-        if (!msg.prefix && agenticSettings.omitPastReasoning === false && msg.reasoning_content) {
+        // Preserve reasoning traces across tool rounds of the current active turn (per encoding_qwen4.py),
+        // while omitting completed <think> scratchpads from earlier user turns and active `prefix: true` continuations.
+        if (isCurrentActiveTurn && !msg.prefix && agenticSettings.omitPastReasoning === false && msg.reasoning_content) {
             cleanedMsg.reasoning_content = msg.reasoning_content;
         } else if (!msg.prefix && msg.reasoning_note) {
             cleanedMsg.reasoning_note = msg.reasoning_note;
@@ -6814,34 +6908,51 @@ function extractToolCallsFromContent(text) {
         });
     }
 
-    // 1. XML <tool_call> tags (standard JSON or Nemotron <function=...> XML)
+    // 1. XML <tool_call> tags (standard JSON or Nemotron/Qwen <function=...> XML)
     const toolCallRegex = /<\s*tool_call>([\s\S]*?)(?:<\/\s*tool_call>|$)/gi;
     let m;
     while ((m = toolCallRegex.exec(text)) !== null) {
+        const hasClosingToolCall = /<\/\s*tool_call>\s*$/i.test(m[0]);
         const inner = m[1].trim();
         if (!inner) continue;
 
-        // Check Qwen / Nemotron XML format: <function=name><parameter=k>v</parameter></function> (including truncated/unclosed blocks)
+        // Check Qwen / Nemotron XML format: <function=name><parameter=k>v</parameter></function>
         const nemoFnMatch = inner.match(/<\s*function\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?\s*>([\s\S]*?)(?:<\/\s*function\s*>|$)/i);
         if (nemoFnMatch) {
+            const hasClosingFn = /<\/\s*function\s*>\s*$/i.test(nemoFnMatch[0]);
             const fnName = nemoFnMatch[1];
             const fnBody = nemoFnMatch[2];
             const argsObj = {};
             const paramRegex = /<\s*parameter\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?[^>]*>([\s\S]*?)(?=<\/\s*parameter\s*>|<\s*parameter\b|$)/gi;
             let pm;
+            let anyUnclosedParam = false;
             const stringOnlyKeys = new Set(['code', 'content', 'replacement_content', 'target_content', 'old_content', 'path', 'command', 'query', 'url', 'name', 'expression', 'mode', 'pattern']);
             while ((pm = paramRegex.exec(fnBody)) !== null) {
+                const afterParam = fnBody.slice(pm.index + pm[0].length);
+                if (!/^\s*<\/\s*parameter\s*>/i.test(afterParam)) {
+                    anyUnclosedParam = true;
+                }
                 const pName = pm[1].trim();
                 let pVal = pm[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
                 if (!stringOnlyKeys.has(pName)) {
                     const trimmedVal = pVal.trim();
-                    try {
-                        pVal = JSON.parse(trimmedVal);
-                    } catch (e) {
-                        pVal = trimmedVal;
+                    const lowVal = trimmedVal.toLowerCase();
+                    if (lowVal === 'true') pVal = true;
+                    else if (lowVal === 'false') pVal = false;
+                    else if (lowVal === 'null' || lowVal === 'none') pVal = null;
+                    else {
+                        try {
+                            pVal = JSON.parse(trimmedVal);
+                        } catch (e) {
+                            pVal = trimmedVal;
+                        }
                     }
                 }
                 argsObj[pName] = pVal;
+            }
+            if ((fnName === 'write_file' || fnName === 'edit_file' || fnName === 'write' || fnName === 'create_file' || fnName === 'edit') &&
+                (!hasClosingToolCall || !hasClosingFn || anyUnclosedParam)) {
+                argsObj.__truncated = true;
             }
             addCall(fnName, argsObj);
             continue;
@@ -7552,6 +7663,9 @@ function executeBrowserFetch(url, mode = 'text', pattern = '', maxChars = 4000) 
 }
 
 async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
+    const isWebGlCandidate = /\bwebgl2?|experimental-webgl\b/i.test(String(htmlSource || ''));
+    const settleAfterLoadMs = isWebGlCandidate ? 780 : 220;
+    const maxLoadWaitMs = isWebGlCandidate ? 1250 : 480;
     if (previewIframe) {
         await new Promise((resolve) => {
             let settled = false;
@@ -7559,19 +7673,110 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
                 if (settled) return;
                 settled = true;
                 previewIframe.removeEventListener('load', onLoaded);
-                setTimeout(resolve, 220);
+                setTimeout(resolve, settleAfterLoadMs);
             };
             const onLoaded = () => finish();
             previewIframe.addEventListener('load', onLoaded, { once: true });
-            setTimeout(finish, 480);
+            setTimeout(finish, maxLoadWaitMs);
         });
     } else {
-        await new Promise(r => setTimeout(r, 240));
+        await new Promise(r => setTimeout(r, settleAfterLoadMs));
     }
 
-    const errs = Array.isArray(consoleLogs) ? consoleLogs.filter(e => e && e.level === 'error') : [];
+    const errs = Array.isArray(consoleLogs) ? consoleLogs.filter(e => e && e.level === 'error').slice() : [];
+    const srcText = String(htmlSource || '');
+    const srcLines = srcText.split('\n');
+
+    // Inspect same-origin previewIframe DOM & window for swallowed try/catch error overlays (e.g. #err-overlay) and dead rAF loops!
+    let iframeRafCalls = null;
+    try {
+        if (previewIframe && previewIframe.contentWindow && previewIframe.contentDocument) {
+            const cw = previewIframe.contentWindow;
+            const cd = previewIframe.contentDocument;
+            if (typeof cw.__mRafCalls === 'number') {
+                iframeRafCalls = cw.__mRafCalls;
+            }
+            // Only fall back to scraping DOM error overlays when try/catch swallowed the error without emitting console/GLSL errors
+            const errOverlayCandidates = (errs.length === 0)
+                ? cd.querySelectorAll('[id*="err" i], [class*="err" i], [id*="fail" i], [class*="fail" i], [id*="fatal" i]')
+                : [];
+            for (const el of errOverlayCandidates) {
+                if (el.children && el.children.length > 0 && el.querySelector('[id*="err" i], [class*="err" i]')) {
+                    // Prefer the outer container once, skip nested duplicates via seen set below
+                }
+                const st = cw.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.01) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                const rawTxt = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (rawTxt.length >= 6 && /\b(?:error|failed|exception|not\s+defined|not\s+supported|missing|invalid|cannot\s+read|null|undefined|shader|compile|link)\b/i.test(rawTxt)) {
+                    let guessedLine = 0;
+                    const symM = rawTxt.match(/\b([A-Za-z_$][\w$]*)\s+is\s+not\s+defined\b/) ||
+                                 rawTxt.match(/\b([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*\s+is\s+not\s+a\s+function\b/);
+                    if (symM && symM[1]) {
+                        const sym = symM[1];
+                        for (let li = 0; li < srcLines.length; li++) {
+                            if (srcLines[li].includes(sym)) { guessedLine = li + 1; break; }
+                        }
+                    }
+                    errs.push({
+                        level: 'error',
+                        message: `Visible Error Overlay Active (#${el.id || el.className || 'overlay'}): ${rawTxt.slice(0, 260)}`,
+                        lineno: guessedLine
+                    });
+                    break;
+                }
+            }
+        }
+    } catch (_) {}
+
+    // Detect incomplete multi-part / placeholder scaffolding BEFORE declaring PASSED!
+    const incompleteWarnings = [];
+    const placeholderRe = /(?:__\s*(?:JS[_\s]*)?(?:CONT|PART|CHUNK|REMAINING|INSERT)[A-Za-z0-9_\s]*__|\/\*\s*(?:CONT\d*|__[A-Za-z0-9_]+__|PART[_\s]*\d+\b|TODO\s*:?\s*(?:implement|insert|remaining|part))[^*]*\*\/|<!--\s*(?:CONT\d*|__[A-Za-z0-9_]+__|PART[_\s]*\d+\b|INSERT[_\s])[-\s\w]*-->|\/\/\s*__(?:CONT|PART|CHUNK|JS_PART)[A-Za-z0-9_]*__)/i;
+    for (let li = 0; li < srcLines.length; li++) {
+        const pm = srcLines[li].match(placeholderRe);
+        if (pm) {
+            incompleteWarnings.push(`Unfilled placeholder marker still present on line ${li + 1}: \`${pm[0].trim()}\``);
+            if (incompleteWarnings.length >= 3) break;
+        }
+    }
+    const scriptBlocks = [];
+    const scriptBlockRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+    let sbMatch;
+    while ((sbMatch = scriptBlockRe.exec(srcText)) !== null) {
+        if (sbMatch[1] && sbMatch[1].trim()) scriptBlocks.push(sbMatch[1]);
+    }
+    const allJs = scriptBlocks.join('\n');
+    if (/\.getContext\s*\(\s*['"](?:webgl2?|experimental-webgl)['"]/i.test(allJs) &&
+        /(?:createShader|createProgram|createFramebuffer)\s*\(/.test(allJs)) {
+        if (!/\brequestAnimationFrame\s*\(/.test(allJs) && !/\.setAnimationLoop\s*\(/.test(allJs)) {
+            incompleteWarnings.push('WebGL context/shaders/FBOs are initialized, but NO `requestAnimationFrame(...)` render loop exists yet in `<script>`.');
+        } else if (iframeRafCalls === 0 && errs.length === 0) {
+            incompleteWarnings.push('WebGL script defines `requestAnimationFrame(...)`, but 0 animation frames were scheduled at startup (execution halted or returned early before starting the render loop — check initialization / try-catch blocks).');
+        }
+    }
+    const htmlWithoutScripts = srcText.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+    const btnIds = [];
+    const btnIdRe = /<button\b[^>]*\bid\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    let bm;
+    while ((bm = btnIdRe.exec(htmlWithoutScripts)) !== null) {
+        if (!/\bonclick\s*=/i.test(bm[0])) btnIds.push(bm[1]);
+    }
+    if (btnIds.length >= 2 && !/querySelectorAll\s*\(\s*['"]button/i.test(allJs)) {
+        const unwiredBtns = btnIds.filter(id => !allJs.includes(id));
+        if (unwiredBtns.length >= 2) {
+            incompleteWarnings.push(`HTML buttons have zero JS event handlers in \`<script>\`: ${unwiredBtns.slice(0, 6).map(x => '#' + x).join(', ')}`);
+        }
+    }
+
     if (errs.length === 0) {
-        return `\n[Live Browser & WebGL2 Runtime Check: PASSED — Rendered cleanly in Live Preview with 0 JS syntax/runtime errors and 0 WebGL shader/link errors. No shell/python syntax-check scripts needed.]`;
+        if (incompleteWarnings.length > 0) {
+            return `\n[Live Browser & WebGL2 Runtime Check — INCOMPLETE FILE WARNING in ${filePath}]:\n` +
+                   `0 JS/WebGL errors so far, BUT ${filePath} is NOT complete yet:\n` +
+                   incompleteWarnings.map((w, i) => `${i + 1}. ${w}`).join('\n') +
+                   `\nDo NOT stop or report completion yet — immediately call \`edit_file\` to implement the missing JavaScript logic!`;
+        }
+        return `\n[Live Browser & WebGL2 Runtime Check: PASSED — ${filePath} is already loaded and rendering live in the Live Preview panel with 0 JS syntax/runtime errors and 0 WebGL shader/link errors. No shell/python syntax-check scripts or duplicate full-file re-echoing needed — summarize concisely!]`;
     }
 
     const seen = new Set();
@@ -7584,10 +7789,10 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
         if (uniqueErrs.length >= 5) break;
     }
 
-    const srcLines = (htmlSource || '').split('\n');
     const formatted = uniqueErrs.map((err, idx) => {
         const loc = resolveConsoleEntryLocation(err);
-        let entry = `${idx + 1}. ${(err.message || '').trim()}${loc && loc.line ? ` (${filePath} line ${loc.line})` : ''}`;
+        const cLine = (err && err.callerLine) ? err.callerLine : 0;
+        let entry = `${idx + 1}. ${(err.message || '').trim()}${loc && loc.line ? ` (${filePath} line ${loc.line}${cLine && Math.abs(cLine - loc.line) > 3 ? `, caller line ${cLine}` : ''})` : ''}`;
         if (loc && loc.line >= 1 && loc.line <= srcLines.length) {
             const fromL = Math.max(1, loc.line - 2);
             const toL = Math.min(srcLines.length, loc.line + 2);
@@ -7597,6 +7802,16 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
                 ctx.push(`   ${mk} ${String(ln).padStart(4, ' ')} | ${srcLines[ln - 1]}`);
             }
             entry += `\n${ctx.join('\n')}`;
+        }
+        if (cLine >= 1 && cLine <= srcLines.length && (!loc || Math.abs(cLine - loc.line) > 3)) {
+            const cFrom = Math.max(1, cLine - 5);
+            const cTo = Math.min(srcLines.length, cLine + 2);
+            const cCtx = [`   Caller call-site context (${filePath} line ${cLine}):`];
+            for (let ln = cFrom; ln <= cTo; ln++) {
+                const mk = (ln === cLine) ? '>>' : '  ';
+                cCtx.push(`   ${mk} ${String(ln).padStart(4, ' ')} | ${srcLines[ln - 1]}`);
+            }
+            entry += `\n${cCtx.join('\n')}`;
         }
         return entry;
     });
@@ -8038,7 +8253,7 @@ async function sendMessage(options = {}) {
                     sendBtn.disabled = false;
                     setGeneratingState(false);
                     const turnHtmlDone = getTurnHtmlCode(null, prevText);
-                    if (turnHtmlDone) {
+                    if (turnHtmlDone && shouldAllowMarkdownPreviewOverride(turnHtmlDone)) {
                         loadHtmlIntoPreview(turnHtmlDone, is3DContent(turnHtmlDone));
                     }
                     saveCurrentSessionToServer({ status: 'completed', canResume: false });
@@ -8157,7 +8372,7 @@ async function sendMessage(options = {}) {
         ? resumeDoc.max_rounds
         : ((zdbSettings && zdbSettings.enabled)
             ? 1
-            : (isSecurityAuditTurn ? Math.max(agenticSettings.maxToolRounds || 10, autoAuditRounds) : (agenticSettings.maxToolRounds || 10)));
+            : (isSecurityAuditTurn ? Math.max(agenticSettings.maxToolRounds || 25, autoAuditRounds) : (agenticSettings.maxToolRounds || 25)));
 
     // Initial visual feedback while engine starts thinking/elaborating
     const liveIndicator = document.createElement('div');
@@ -8179,8 +8394,11 @@ async function sendMessage(options = {}) {
         <div class="elaboration-dots"><span></span><span></span><span></span></div>
     `;
     mainContent.appendChild(liveIndicator);
-    const rawBudget = thinkingBudget ? parseInt(thinkingBudget.value, 10) : 4096;
-    const budgetVal = isThinking ? (isSecurityAuditTurn ? Math.max(rawBudget || 4096, 4096) : rawBudget) : 0;
+    const parsedBudget = thinkingBudget ? parseInt(thinkingBudget.value, 10) : 0;
+    const rawBudget = (Number.isFinite(parsedBudget) && parsedBudget >= 0) ? parsedBudget : 0;
+    const budgetVal = isThinking ? rawBudget : 0;
+    const parsedMaxTok = tokensInput ? parseInt(tokensInput.value, 10) : 0;
+    const turnMaxTokens = (Number.isFinite(parsedMaxTok) && parsedMaxTok >= 0) ? parsedMaxTok : 0;
 
     const startTime = performance.now();
     let totalPromptTokens = 0;
@@ -8203,6 +8421,49 @@ async function sendMessage(options = {}) {
     let turnCachedTokens = 0;
     let turnPrefillTps = 0;
     let turnPrefillSec = 0;
+    let turnDecodeTps = 0;
+    let turnDecodeSec = 0;
+
+    const accumulateUsageStats = (u) => {
+        if (!u || typeof u !== 'object') return;
+        lastTurnUsage = u;
+        if (typeof u.prompt_tokens === 'number' && u.prompt_tokens > 0) {
+            totalPromptTokens = u.prompt_tokens;
+        }
+        if (typeof u.completion_tokens === 'number' && u.completion_tokens > 0) {
+            totalCompletionTokens += u.completion_tokens;
+        }
+        if (typeof u.evaluated_prompt_tokens === 'number' && u.evaluated_prompt_tokens > 0) {
+            turnEvaluatedTokens += u.evaluated_prompt_tokens;
+        }
+        if (typeof u.prefill_sec === 'number' && u.prefill_sec > 0) {
+            turnPrefillSec += u.prefill_sec;
+        }
+        if (typeof u.prefill_tps === 'number' && u.prefill_tps > 0) {
+            turnPrefillTps = u.prefill_tps;
+        }
+        if (typeof u.decode_sec === 'number' && u.decode_sec > 0) {
+            turnDecodeSec += u.decode_sec;
+        }
+        if (typeof u.decode_tps === 'number' && u.decode_tps > 0) {
+            turnDecodeTps = u.decode_tps;
+        }
+        const cTok = (u.prompt_tokens_details && typeof u.prompt_tokens_details.cached_tokens === 'number')
+            ? u.prompt_tokens_details.cached_tokens
+            : (typeof u.cached_prompt_tokens === 'number' ? u.cached_prompt_tokens : undefined);
+        if (typeof cTok === 'number') {
+            turnCachedTokens = Math.max(turnCachedTokens, cTok);
+        }
+        if (typeof u.server_tool_calls === 'number' && u.server_tool_calls > 0) {
+            turnToolCallsCount += u.server_tool_calls;
+        }
+        if (typeof u.server_tool_sec === 'number' && u.server_tool_sec > 0) {
+            turnToolTimeMs += u.server_tool_sec * 1000.0;
+        }
+        if (u.kv_cache && typeof renderKvCacheStatusUI === 'function') {
+            renderKvCacheStatusUI(u.kv_cache);
+        }
+    };
 
     let round = resumeDoc ? (resumeDoc.round || 0) : 0;
     let totalDisplayStep = (currentTurnUIRecord && Array.isArray(currentTurnUIRecord.assistant.rounds))
@@ -8371,7 +8632,7 @@ async function sendMessage(options = {}) {
                     model: currentModelId || 'deepseek-v4-flash',
                     llm_provider: currentLlmProvider || 'local',
                     messages: msgs,
-                    max_tokens: opts.maxTokens || (parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000),
+                    max_tokens: opts.maxTokens !== undefined ? opts.maxTokens : turnMaxTokens,
                     temperature: turnTemperature,
                     repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
                     stream: true,
@@ -8418,12 +8679,7 @@ async function sendMessage(options = {}) {
                             const dj = JSON.parse(ds);
                             if (dj.kv_cache && typeof renderKvCacheStatusUI === 'function') renderKvCacheStatusUI(dj.kv_cache);
                             if (dj.usage) {
-                                totalPromptTokens += dj.usage.prompt_tokens || 0;
-                                totalCompletionTokens += dj.usage.completion_tokens || 0;
-                                if (dj.usage.evaluated_prompt_tokens !== undefined) turnEvaluatedTokens += dj.usage.evaluated_prompt_tokens;
-                                if (dj.usage.cached_prompt_tokens !== undefined) turnCachedTokens = Math.max(turnCachedTokens, dj.usage.cached_prompt_tokens);
-                                if (dj.usage.prefill_tps) turnPrefillTps = dj.usage.prefill_tps;
-                                if (dj.usage.prefill_sec) turnPrefillSec += dj.usage.prefill_sec;
+                                accumulateUsageStats(dj.usage);
                             }
                             if (dj.choices && dj.choices.length > 0) {
                                 if (dj.choices[0].finish_reason) fReason = dj.choices[0].finish_reason;
@@ -9348,7 +9604,7 @@ async function sendMessage(options = {}) {
                 model: currentModelId || "deepseek-v4-flash",
                 llm_provider: currentLlmProvider || "local",
                 messages: messagesToSend,
-                max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
+                max_tokens: turnMaxTokens,
                 temperature: turnTemperature,
                 repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
                 ...(isQwen4Family ? {
@@ -9463,6 +9719,47 @@ async function sendMessage(options = {}) {
             const reader = response.body.getReader();
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
+            let lastThinkingDomFlushMs = 0;
+            let lastContentDomFlushMs = 0;
+            let lastScrollFlushMs = 0;
+            let dirtyThinkingDom = false;
+            let dirtyContentDom = false;
+
+            const flushStreamContentDom = () => {
+                dirtyContentDom = false;
+                const partition = partitionContentAndThinking(rawRoundContent);
+                if (partition.thinking) {
+                    isReasoningDone = !partition.isThinkingOpen;
+                    roundReasoning = partition.thinking;
+                    if (currentRoundCard) {
+                        currentRoundCard.setThinking(roundReasoning);
+                    }
+                } else if (!isReasoningDone) {
+                    isReasoningDone = true;
+                }
+                roundContent = partition.content;
+                const liveDigest = extractExplicitRoundDigestTag(roundContent);
+                if (liveDigest && currentRoundCard) {
+                    currentRoundCard.setDigest(liveDigest.replace(/\s*\n\s*/g, ' | '));
+                }
+                const displayContent = stripToolCallsFromText(roundContent);
+                if (window.MinnieAvatar && displayContent.length > 0) {
+                    const inlineExprs = window.MinnieAvatar.extractInlineExpressions(displayContent);
+                    if (inlineExprs.length > roundInlineExprSeenCount) {
+                        window.MinnieAvatar.express(inlineExprs[inlineExprs.length - 1], 6);
+                        roundInlineExprSeenCount = inlineExprs.length;
+                    }
+                }
+                lastRoundContent = displayContent;
+                if (displayContent.length > 0) {
+                    renderMarkdownContent(displayContent, mainContent);
+                } else if (isRawToolCallString(roundContent) || isRawToolCallString(rawRoundContent)) {
+                    mainContent.innerHTML = '';
+                }
+                if (typeof voiceSettings !== 'undefined' && voiceSettings.autoRead && voiceSettings.streamingTts && !partition.isThinkingOpen) {
+                    processStreamingTtsChunk(displayContent, assistantMsgDiv);
+                }
+            };
 
             while (true) {
                 const { done, value } = await reader.read();
@@ -9486,18 +9783,7 @@ async function sendMessage(options = {}) {
                             }
 
                             if (data.usage) {
-                                lastTurnUsage = data.usage;
-                                if (data.usage.prompt_tokens !== undefined) totalPromptTokens = data.usage.prompt_tokens;
-                                if (data.usage.completion_tokens !== undefined) totalCompletionTokens = data.usage.completion_tokens;
-                                if (data.usage.evaluated_prompt_tokens !== undefined) turnEvaluatedTokens = data.usage.evaluated_prompt_tokens;
-                                if (data.usage.prefill_tps !== undefined) turnPrefillTps = data.usage.prefill_tps;
-                                if (data.usage.prefill_sec !== undefined) turnPrefillSec = data.usage.prefill_sec;
-                                if (data.usage.prompt_tokens_details && data.usage.prompt_tokens_details.cached_tokens !== undefined) {
-                                    turnCachedTokens = data.usage.prompt_tokens_details.cached_tokens;
-                                }
-                                if (data.usage.kv_cache && typeof renderKvCacheStatusUI === 'function') {
-                                    renderKvCacheStatusUI(data.usage.kv_cache);
-                                }
+                                accumulateUsageStats(data.usage);
                             }
 
                             if (data.zero_decode_bypass) {
@@ -9523,7 +9809,7 @@ async function sendMessage(options = {}) {
                                 if (delta.tool_limit_reached || delta.tool_warning) {
                                     const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
                                     if (procBadge) procBadge.remove();
-                                    showToast(delta.tool_warning || `Maximum tool execution rounds reached (${delta.max_tool_rounds || 10}).`);
+                                    showToast(delta.tool_warning || `Maximum tool execution rounds reached (${delta.max_tool_rounds || 25}).`);
                                 }
 
                                 if (delta.processing_status) {
@@ -9547,6 +9833,12 @@ async function sendMessage(options = {}) {
                                 }
 
                                 if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
+                                    if (roundFirstTokenTime === null) {
+                                        roundFirstTokenTime = performance.now();
+                                        if (round1TtftMs === null) {
+                                            round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
+                                        }
+                                    }
                                     for (const tc of delta.tool_calls) {
                                         const idx = tc.index !== undefined ? tc.index : roundToolCalls.length;
                                         if (!roundToolCalls[idx]) {
@@ -9616,7 +9908,14 @@ async function sendMessage(options = {}) {
                                         roundReasoning += delta.reasoning_content;
                                     }
                                     if (currentRoundCard) {
-                                        currentRoundCard.setThinking(roundReasoning);
+                                        const nowThkMs = performance.now();
+                                        if (nowThkMs - lastThinkingDomFlushMs >= 90) {
+                                            lastThinkingDomFlushMs = nowThkMs;
+                                            dirtyThinkingDom = false;
+                                            currentRoundCard.setThinking(roundReasoning);
+                                        } else {
+                                            dirtyThinkingDom = true;
+                                        }
                                     }
                                 }
 
@@ -9661,55 +9960,23 @@ async function sendMessage(options = {}) {
 
                                     if (!replaced) {
                                         rawRoundContent += delta.content;
-
-                                        // Partition incoming stream to detect reasoning blocks vs true response content
-                                        const partition = partitionContentAndThinking(rawRoundContent);
-
-                                        if (partition.thinking) {
-                                            isReasoningDone = !partition.isThinkingOpen;
-                                            roundReasoning = partition.thinking;
-                                            if (currentRoundCard) {
-                                                currentRoundCard.setThinking(roundReasoning);
-                                            }
-                                        } else if (!isReasoningDone) {
-                                            isReasoningDone = true;
-                                        }
-
-                                        roundContent = partition.content;
-                                        const liveDigest = extractExplicitRoundDigestTag(roundContent);
-                                        if (liveDigest && currentRoundCard) {
-                                            currentRoundCard.setDigest(liveDigest.replace(/\s*\n\s*/g, ' | '));
-                                        }
-
-                                        // Filter out raw tool call JSON so it never pollutes the chat UI
-                                        const displayContent = stripToolCallsFromText(roundContent);
-                                        if (window.MinnieAvatar && displayContent.length > 0) {
-                                            const inlineExprs = window.MinnieAvatar.extractInlineExpressions(displayContent);
-                                            if (inlineExprs.length > roundInlineExprSeenCount) {
-                                                window.MinnieAvatar.express(inlineExprs[inlineExprs.length - 1], 6);
-                                                roundInlineExprSeenCount = inlineExprs.length;
-                                            }
-                                        }
-                                        lastRoundContent = displayContent;
-                                        if (displayContent.length > 0) {
-                                            renderMarkdownContent(displayContent, mainContent);
-                                        } else if (isRawToolCallString(roundContent) || isRawToolCallString(rawRoundContent)) {
-                                            mainContent.innerHTML = '';
-                                        }
-
-                                        // Real-time streaming text-to-speech (speaks sentences as tokens arrive)
-                                        // ONLY speak when not inside an active thinking block
-                                        if (typeof voiceSettings !== 'undefined' && voiceSettings.autoRead && voiceSettings.streamingTts && !partition.isThinkingOpen) {
-                                            processStreamingTtsChunk(displayContent, assistantMsgDiv);
+                                        const nowCntMs = performance.now();
+                                        const throttleMs = rawRoundContent.length > 8000 ? 140 : 80;
+                                        if (nowCntMs - lastContentDomFlushMs >= throttleMs) {
+                                            lastContentDomFlushMs = nowCntMs;
+                                            flushStreamContentDom();
+                                        } else {
+                                            dirtyContentDom = true;
                                         }
                                     }
                                 }
                             }
 
-                            messagesContainer.scrollTo({
-                                top: messagesContainer.scrollHeight,
-                                behavior: 'smooth'
-                            });
+                            const nowScrMs = performance.now();
+                            if (nowScrMs - lastScrollFlushMs >= 90) {
+                                lastScrollFlushMs = nowScrMs;
+                                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                            }
 
                         } catch (e) {
                             console.error('JSON Parse error', e, dataStr);
@@ -9717,6 +9984,15 @@ async function sendMessage(options = {}) {
                     }
                 }
             }
+
+            if (dirtyThinkingDom && currentRoundCard) {
+                dirtyThinkingDom = false;
+                currentRoundCard.setThinking(roundReasoning);
+            }
+            if (dirtyContentDom) {
+                flushStreamContentDom();
+            }
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
             const roundStreamEndTime = performance.now();
             const roundPrefillMs = (roundFirstTokenTime !== null ? roundFirstTokenTime : roundStreamEndTime) - roundStartTime;
@@ -10173,6 +10449,36 @@ async function sendMessage(options = {}) {
                         tool_call_id: tc.id,
                         content: storedToolOutput
                     });
+
+                    // Keep successful active-turn tool calls & reasoning 100% verbatim and append-only in chatHistory
+                    // so subsequent rounds preserve full code visibility AND hit instant GPU KV + GDN continuation;
+                    // only scrub aborted/failed write_file/edit_file payloads that never modified disk.
+                    const pushedAsst = chatHistory[preRoundHistoryLen];
+                    if (pushedAsst && pushedAsst.role === 'assistant' && Array.isArray(pushedAsst.tool_calls)) {
+                        if (tc.name === 'write_file' || tc.name === 'edit_file') {
+                            const wasFailedOrTrunc = Boolean(tc.__truncated) ||
+                                (typeof storedToolOutput === 'string' && /^\s*\[?Error:/i.test(storedToolOutput));
+                            if (wasFailedOrTrunc) {
+                                const matchingTc = pushedAsst.tool_calls.find(x => x && x.id === tc.id);
+                                if (matchingTc && matchingTc.function) {
+                                    const rawArgStr = typeof matchingTc.function.arguments === 'string'
+                                        ? matchingTc.function.arguments
+                                        : JSON.stringify(matchingTc.function.arguments || {});
+                                    let pathHint = toolTarget || 'file';
+                                    try {
+                                        const pa = JSON.parse(rawArgStr);
+                                        if (pa && typeof pa.path === 'string' && pa.path) pathHint = pa.path;
+                                    } catch (_) {}
+                                    if (rawArgStr.length > 600) {
+                                        matchingTc.function.arguments = JSON.stringify({
+                                            path: pathHint,
+                                            content: `[Failed/truncated ${tc.name} payload (${rawArgStr.length} chars) omitted from history — disk file was not modified]`
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Extract or synthesize compact <round_digest> for this step and append to Fact Ledger & disk checkpoint!
@@ -10628,7 +10934,7 @@ async function sendMessage(options = {}) {
 
             if (turnMediaDoc && turnMediaDoc.html) {
                 loadHtmlIntoPreview(turnMediaDoc.html, true);
-            } else if (turnHtml && turnHtml.trim().length > 0) {
+            } else if (turnHtml && turnHtml.trim().length > 0 && shouldAllowMarkdownPreviewOverride(turnHtml)) {
                 const is3dTurn = is3DContent(turnHtml);
                 if (is3dTurn) window.lastUserPromptWas3D = true;
                 loadHtmlIntoPreview(turnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
@@ -10687,7 +10993,7 @@ async function sendMessage(options = {}) {
                     model: currentModelId || "deepseek-v4-flash",
                     llm_provider: currentLlmProvider || "local",
                     messages: finalMessages,
-                    max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
+                    max_tokens: turnMaxTokens,
                     temperature: turnTemperature,
                     repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
                     stream: true,
@@ -10739,6 +11045,9 @@ async function sendMessage(options = {}) {
                                     const dJson = JSON.parse(dStr);
                                     if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
                                         renderKvCacheStatusUI(dJson.kv_cache);
+                                    }
+                                    if (dJson.usage) {
+                                        accumulateUsageStats(dJson.usage);
                                     }
                                     if (dJson.choices && dJson.choices.length > 0) {
                                         if (dJson.choices[0].finish_reason) {
@@ -10841,6 +11150,9 @@ async function sendMessage(options = {}) {
                                 if (dStr === '[DONE]') break;
                                 try {
                                     const dJson = JSON.parse(dStr);
+                                    if (dJson.usage) {
+                                        accumulateUsageStats(dJson.usage);
+                                    }
                                     const cDelta = dJson.choices && dJson.choices[0] && dJson.choices[0].delta;
                                     if (cDelta && cDelta.content !== undefined) {
                                         const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
@@ -10905,7 +11217,7 @@ async function sendMessage(options = {}) {
                     model: currentModelId || "deepseek-v4-flash",
                     llm_provider: currentLlmProvider || "local",
                     messages: contMessages,
-                    max_tokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
+                    max_tokens: turnMaxTokens,
                     temperature: turnTemperature,
                     repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
                     stream: true,
@@ -11019,7 +11331,7 @@ async function sendMessage(options = {}) {
         // Refresh Live HTML / 3D Preview Panel once Seamless Auto-Continuation (or Synthesis Guard) finishes assembling the complete document!
         if (!isSecurityAuditTurn && lastRoundContent && lastRoundContent.trim().length > 0 && (contAttempt > 0 || ranPostRoundSynthesis || roundEndedAtLength)) {
             const completedTurnHtml = getTurnHtmlCode(assistantMsgDiv, lastRoundContent);
-            if (completedTurnHtml && completedTurnHtml.trim().length > 0) {
+            if (completedTurnHtml && completedTurnHtml.trim().length > 0 && shouldAllowMarkdownPreviewOverride(completedTurnHtml)) {
                 const is3dTurn = is3DContent(completedTurnHtml);
                 if (is3dTurn) window.lastUserPromptWas3D = true;
                 loadHtmlIntoPreview(completedTurnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
@@ -11113,7 +11425,7 @@ async function sendMessage(options = {}) {
         const ttftMs = (round1TtftMs !== null ? round1TtftMs : totalPrefillMs);
         const ttftSec = ttftMs / 1000.0;
         const prefillSec = (turnPrefillSec > 0) ? turnPrefillSec : (totalPrefillMs / 1000.0);
-        const decodeSec = totalDecodeMs / 1000.0;
+        const decodeSec = (turnDecodeSec > 0) ? turnDecodeSec : (totalDecodeMs / 1000.0);
         const toolTimeSec = turnToolTimeMs / 1000.0;
 
         const evaluatedTokens = (turnEvaluatedTokens > 0)
@@ -11122,12 +11434,18 @@ async function sendMessage(options = {}) {
         const cachedTokens = turnCachedTokens;
 
         const actualCompletionTokens = totalCompletionTokens > 0 ? totalCompletionTokens : 1;
-        const prefillTps = (turnPrefillTps > 0)
-            ? turnPrefillTps
-            : ((prefillSec > 0 && evaluatedTokens > 0) ? (evaluatedTokens / prefillSec) : 0.0);
-        const decodeTps = (decodeSec > 0 && actualCompletionTokens > 1) 
-            ? ((actualCompletionTokens - 1) / decodeSec) 
-            : (decodeSec > 0 ? (actualCompletionTokens / decodeSec) : 0.0);
+        const prefillTps = (turnPrefillSec > 0 && turnEvaluatedTokens > 0)
+            ? (turnEvaluatedTokens / turnPrefillSec)
+            : ((turnPrefillTps > 0)
+                ? turnPrefillTps
+                : ((prefillSec > 0 && evaluatedTokens > 0) ? (evaluatedTokens / prefillSec) : 0.0));
+        const decodeTps = (turnDecodeSec > 0 && totalCompletionTokens > 0)
+            ? (totalCompletionTokens / turnDecodeSec)
+            : ((turnDecodeTps > 0)
+                ? turnDecodeTps
+                : ((decodeSec > 0 && actualCompletionTokens > 1)
+                    ? ((actualCompletionTokens - 1) / decodeSec)
+                    : (decodeSec > 0 ? (actualCompletionTokens / decodeSec) : 0.0)));
 
         const lastStats = {
             ttftSec,
@@ -11150,8 +11468,8 @@ async function sendMessage(options = {}) {
         sessionStats.totalCachedPromptTokens = (sessionStats.totalCachedPromptTokens || 0) + cachedTokens;
         sessionStats.totalPrefillHardwareSec = (sessionStats.totalPrefillHardwareSec || 0) + prefillSec;
         sessionStats.totalTtftMs += ttftMs;
-        sessionStats.totalPrefillMs += totalPrefillMs;
-        sessionStats.totalDecodeTimeMs += totalDecodeMs;
+        sessionStats.totalPrefillMs += (prefillSec * 1000.0);
+        sessionStats.totalDecodeTimeMs += (decodeSec * 1000.0);
         sessionStats.totalToolTimeMs += turnToolTimeMs;
         sessionStats.totalToolCalls += turnToolCallsCount;
 
@@ -11176,10 +11494,10 @@ async function sendMessage(options = {}) {
             cachedTokens: cachedTokens,
             evaluatedTokens: evaluatedTokens,
             completionTokens: actualCompletionTokens,
-            thinking: isThinking ? `On (${turnReasoningEffort}, budget ${budgetVal})` : 'Off',
+            thinking: isThinking ? `On (${turnReasoningEffort}, ${budgetVal > 0 ? `budget ${budgetVal}` : 'Auto'})` : 'Off',
             temperature: turnTemperature,
             repPenalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
-            maxTokens: parseInt(tokensInput ? tokensInput.value : 20000, 10) || 20000,
+            maxTokens: turnMaxTokens > 0 ? turnMaxTokens : 'Auto',
             cpuExperts: !isCloud ? ((typeof cpuExpertsEnabled !== 'undefined' && cpuExpertsEnabled && cpuExpertsEnabled.checked) ? 'On' : 'Off') : undefined,
             speculative: !isCloud ? (
                 speculativeSettings.enableMtp
@@ -18946,7 +19264,7 @@ function attachAssistantMessageActions(assistantMsgDiv, rawContent, inferenceMet
     if (meta.thinking !== undefined) paramParts.push(`Thinking: ${meta.thinking}`);
     if (meta.temperature !== undefined) paramParts.push(`Temp: ${meta.temperature}`);
     if (meta.repPenalty !== undefined) paramParts.push(`Rep penalty: ${Number(meta.repPenalty).toFixed(2)}`);
-    if (meta.maxTokens !== undefined) paramParts.push(`Max tokens: ${Number(meta.maxTokens).toLocaleString()}`);
+    if (meta.maxTokens !== undefined) paramParts.push(`Max tokens: ${(typeof meta.maxTokens === 'number' && meta.maxTokens > 0) ? meta.maxTokens.toLocaleString() : (Number(meta.maxTokens) > 0 ? Number(meta.maxTokens).toLocaleString() : 'Auto')}`);
     if (meta.cpuExperts !== undefined) paramParts.push(`CPU experts: ${meta.cpuExperts}`);
     if (meta.speculative !== undefined) paramParts.push(`Speculative: ${meta.speculative}`);
     if (meta.antiLoop !== undefined) paramParts.push(`Anti-loop: ${meta.antiLoop}`);

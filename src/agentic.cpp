@@ -1099,6 +1099,7 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen,
         prompt +=
             "## Agentic Engineering Workflow:\n"
             "- Prefer native in-engine C++ tools (`list_directory`, `search_files`, `read_file`, `write_file`, `edit_file`) over spawning shell commands (`ls`, `grep`, `sed`, `cat`, `python`, `node`).\n"
+            "- Once a substantial file (e.g. >300 lines) exists on disk, NEVER rewrite the whole file with `write_file` just to fix 1–5 errors — always apply targeted patches with `edit_file`.\n"
             "- When asked to build or modify a web page or HTML/WebGL application (e.g. `fluid-simulation.html`), write the complete file with `write_file` (or patch specific lines with `edit_file`). Writing or editing an `.html` file automatically renders it in the Live Browser & WebGL2 Preview and returns real V8 JS & GPU GLSL shader diagnostics directly in the tool result — if it reports 0 errors, summarize immediately without running shell syntax-check scripts! If it reports an error, fix that exact line with `edit_file`.\n\n";
     }
 
@@ -1685,7 +1686,7 @@ void register_agentic_routes(httplib::Server& svr) {
             }
         }
 
-        int timeout_ms = req_data.value("timeout_ms", 60000);
+        int timeout_ms = moecher::tooling::json_get_int(req_data, "timeout_ms", 60000);
         // Security (FINDING-002): Ignore client-supplied workspace_boundary_enforced & authorized_paths
         auto is_path_authorized = [&](const std::string& p) -> bool {
             return moecher::tooling::is_server_authorized_file_path(p);
@@ -1693,6 +1694,8 @@ void register_agentic_routes(httplib::Server& svr) {
 
         json resp_data = json::object();
         std::string output;
+
+        try {
 
         if (!g_enable_tools) {
             resp_data["success"] = false;
@@ -1726,14 +1729,10 @@ void register_agentic_routes(httplib::Server& svr) {
             std::string sid = req_data.value("session_id", "");
             output = moecher::audit::record_ruled_out_tool(args, sid);
         } else if (tool_name == "read_file") {
-            std::string path = args.value("path", "");
-            int start_line = args.value("start_line", 1);
-            int end_line = args.value("end_line", -1);
-            size_t req_max_bytes = 64000;
-            if (args.contains("max_bytes") && args["max_bytes"].is_number_integer()) {
-                int mb = args["max_bytes"].get<int>();
-                req_max_bytes = (size_t)std::clamp(mb, 4000, 65536);
-            }
+            std::string path = moecher::tooling::json_get_string(args, "path", "");
+            int start_line = moecher::tooling::json_get_int(args, "start_line", 1);
+            int end_line = moecher::tooling::json_get_int(args, "end_line", -1);
+            size_t req_max_bytes = (size_t)std::clamp(moecher::tooling::json_get_int(args, "max_bytes", 64000), 4000, 65536);
             if (!path.empty() && !moecher::audit::get_active_audit_session_id().empty()) {
                 std::string active_repo = moecher::audit::get_active_audit_repo_abs();
                 if (!active_repo.empty() && is_path_authorized(active_repo)) {
@@ -1779,10 +1778,10 @@ void register_agentic_routes(httplib::Server& svr) {
                 output = moecher::tooling::read_file(path, start_line, end_line, req_max_bytes, "*");
             }
         } else if (tool_name == "list_directory") {
-            std::string path = args.value("path", ".");
+            std::string path = moecher::tooling::json_get_string(args, "path", ".");
             if (path.empty()) path = ".";
-            bool recursive = args.value("recursive", false);
-            int max_entries = args.value("max_entries", 200);
+            bool recursive = moecher::tooling::json_get_bool(args, "recursive", false);
+            int max_entries = moecher::tooling::json_get_int(args, "max_entries", 200);
             if (!is_path_authorized(path)) {
                 resp_data["authorization_required"] = {
                     {"tool", "list_directory"},
@@ -1793,13 +1792,13 @@ void register_agentic_routes(httplib::Server& svr) {
                 output = moecher::tooling::list_directory(path, recursive, max_entries, "*");
             }
         } else if (tool_name == "search_files") {
-            std::string pattern = args.value("pattern", args.value("query", ""));
-            std::string path = args.value("path", ".");
+            std::string pattern = moecher::tooling::json_get_string(args, "pattern", moecher::tooling::json_get_string(args, "query", ""));
+            std::string path = moecher::tooling::json_get_string(args, "path", ".");
             if (path.empty()) path = ".";
-            bool is_regex = args.value("is_regex", true);
-            bool case_sensitive = args.value("case_sensitive", true);
-            int context_lines = args.value("context_lines", 0);
-            int max_results = args.value("max_results", 80);
+            bool is_regex = moecher::tooling::json_get_bool(args, "is_regex", true);
+            bool case_sensitive = moecher::tooling::json_get_bool(args, "case_sensitive", true);
+            int context_lines = moecher::tooling::json_get_int(args, "context_lines", 0);
+            int max_results = moecher::tooling::json_get_int(args, "max_results", 80);
             if (!is_path_authorized(path)) {
                 resp_data["authorization_required"] = {
                     {"tool", "search_files"},
@@ -1810,23 +1809,28 @@ void register_agentic_routes(httplib::Server& svr) {
                 output = moecher::tooling::search_files(pattern, path, is_regex, case_sensitive, context_lines, max_results, "*");
             }
         } else if (tool_name == "write_file") {
-            std::string path = args.value("path", "");
-            std::string content = args.value("content", "");
-            bool overwrite = args.value("overwrite", true);
-            if (!is_path_authorized(path)) {
+            std::string path = moecher::tooling::json_get_string(args, "path", "");
+            std::string content = moecher::tooling::json_get_string(args, "content", "");
+            bool overwrite = moecher::tooling::json_get_bool(args, "overwrite", true);
+            bool allow_shrink = moecher::tooling::json_get_bool(args, "allow_shrink", false);
+            if (moecher::tooling::json_get_bool(args, "__truncated", false)) {
+                output = "[Error: write_file tool call was cut off mid-stream before closing </tool_call>. Disk file was NOT modified to prevent corruption. Use edit_file for targeted updates.]";
+            } else if (!is_path_authorized(path)) {
                 resp_data["authorization_required"] = {
                     {"tool", "write_file"},
                     {"path", path}
                 };
                 output = "[Authorization Required: The path '" + path + "' is outside the workspace directory (" + moecher::tooling::get_workspace_directory() + "). Action requires explicit user authorization.]";
             } else {
-                output = moecher::tooling::write_file(path, content, overwrite, "*");
+                output = moecher::tooling::write_file(path, content, overwrite, "*", allow_shrink);
             }
         } else if (tool_name == "edit_file") {
-            std::string path = args.value("path", "");
-            std::string target_content = args.value("target_content", "");
-            std::string replacement_content = args.value("replacement_content", "");
-            if (!is_path_authorized(path)) {
+            std::string path = moecher::tooling::json_get_string(args, "path", "");
+            std::string target_content = moecher::tooling::json_get_string(args, "target_content", "");
+            std::string replacement_content = moecher::tooling::json_get_string(args, "replacement_content", "");
+            if (moecher::tooling::json_get_bool(args, "__truncated", false)) {
+                output = "[Error: edit_file tool call was cut off mid-stream before closing </tool_call> because output hit max_tokens / context limit. Disk file was NOT modified. Keep <think> concise (<1,500 tokens) and apply smaller targeted edit_file patches.]";
+            } else if (!is_path_authorized(path)) {
                 resp_data["authorization_required"] = {
                     {"tool", "edit_file"},
                     {"path", path}
@@ -1836,11 +1840,11 @@ void register_agentic_routes(httplib::Server& svr) {
                 output = moecher::tooling::edit_file(path, target_content, replacement_content, "*");
             }
         } else if (tool_name == "execute_command") {
-            std::string cmd = args.value("command", "");
+            std::string cmd = moecher::tooling::json_get_string(args, "command", "");
             output = moecher::tooling::execute_system_command(cmd, timeout_ms, 32768, /*use_workspace_cwd=*/true);
         } else if (tool_name == "minnie_express") {
-            std::string expr = args.value("expression", args.value("emotion", "wink"));
-            int dur = args.value("duration_sec", 6);
+            std::string expr = moecher::tooling::json_get_string(args, "expression", moecher::tooling::json_get_string(args, "emotion", "wink"));
+            int dur = moecher::tooling::json_get_int(args, "duration_sec", 6);
             resp_data["minnie_expression"] = {{"expression", expr}, {"duration_sec", dur}};
             output = "Minnie avatar is now expressing '" + expr + "' in the Web UI.";
         } else if (tool_name == "youtube_search") {
@@ -1903,6 +1907,14 @@ void register_agentic_routes(httplib::Server& svr) {
             output = moecher::mcp::MCPManager::instance().call_tool(tool_name, args, timeout_ms);
         } else {
             output = "[Unknown tool: " + tool_name + "]";
+        }
+
+        } catch (const std::exception& ex) {
+            resp_data["success"] = false;
+            output = std::string("[Error executing tool '") + tool_name + "': " + ex.what() + "]";
+        } catch (...) {
+            resp_data["success"] = false;
+            output = std::string("[Error executing tool '") + tool_name + "': unknown exception]";
         }
 
         resp_data["output"] = output;

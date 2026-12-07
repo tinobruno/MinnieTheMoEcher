@@ -299,7 +299,7 @@ void apply_sampling_defaults_qwen4_family() {
     if (cfg_.default_repetition_penalty < 0.0f) cfg_.default_repetition_penalty = 1.00f;
     if (cfg_.default_presence_penalty < 0.0f)   cfg_.default_presence_penalty   = 0.00f;
     if (cfg_.default_reasoning_effort.empty())  cfg_.default_reasoning_effort   = "high";
-    if (cfg_.default_thinking_budget < 0)       cfg_.default_thinking_budget    = 8192;
+    if (cfg_.default_thinking_budget < 0)       cfg_.default_thinking_budget    = 0;
 }
 
 bool qwen4_family_all_vram() const {

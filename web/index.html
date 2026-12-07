@@ -13,14 +13,10 @@
             } catch (_)  { }
         })();
     </script>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    <link rel="stylesheet" href="vendor/fonts/fonts.css">
     <link rel="stylesheet" href="style.css">
-    <!-- Google Fonts: Inter (UI & Reading Sans) + JetBrains Mono (Code & Telemetry) -->
-    <link
-        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:ital,wght@0,400;0,500;1,400&display=swap"
-        rel="stylesheet">
-    <link rel="stylesheet"
-        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="vendor/marked/marked.min.js"></script>
 </head>
 
 <body>
@@ -1669,9 +1665,9 @@
                                     </div>
                                 </div>
 
-                                <div class="setting-row-inline compact-param-row">
-                                    <label for="tokens-input">Max Tokens</label>
-                                    <input type="number" id="tokens-input" value="20000"
+                                <div class="setting-row-inline compact-param-row" title="0 = Unlimited (Auto, bounded only by model EOS or context window)">
+                                    <label for="tokens-input">Max Tokens <span style="opacity:0.65;font-size:0.85em;">(0 = Auto)</span></label>
+                                    <input type="number" id="tokens-input" value="0" min="0" step="256" placeholder="0 = Auto"
                                         class="num-input compact-num-input">
                                 </div>
 
@@ -1687,10 +1683,10 @@
                                     </select>
                                 </div>
 
-                                <div class="setting-row-inline compact-param-row">
-                                    <label for="thinking-budget">Thinking Budget</label>
-                                    <input type="number" id="thinking-budget" value="4096" min="0" max="32768"
-                                        step="128" class="num-input compact-num-input">
+                                <div class="setting-row-inline compact-param-row" title="0 = Unlimited (Auto, natural </think> with post-think KV reclamation)">
+                                    <label for="thinking-budget">Thinking Budget <span style="opacity:0.65;font-size:0.85em;">(0 = Auto)</span></label>
+                                    <input type="number" id="thinking-budget" value="0" min="0" max="65536"
+                                        step="128" placeholder="0 = Auto" class="num-input compact-num-input">
                                 </div>
                             </div>
 
@@ -2127,15 +2123,15 @@
                             <div class="agentic-control-row">
                                 <div class="slider-container" style="flex:1;">
                                     <input type="range" id="agentic-max-rounds-slider" min="1" max="150" step="1"
-                                        value="10">
+                                        value="25">
                                 </div>
                                 <div class="agentic-num-badge">
-                                    <input type="number" id="agentic-max-rounds-input" min="1" max="200" value="10"
+                                    <input type="number" id="agentic-max-rounds-input" min="1" max="200" value="25"
                                         class="agentic-num-field">
                                     <span>rounds</span>
                                 </div>
                             </div>
-                            <div class="agentic-hint">Default: 10 rounds (auto-raises to 120 rounds on security &amp;
+                            <div class="agentic-hint">Default: 25 rounds (auto-raises to 120 rounds on security &amp;
                                 OPSEC audits). Configurable up to 200 or via CLI (--max-tool-rounds).</div>
                         </div>
 
@@ -3093,22 +3089,22 @@
         </div>
     </div>
 
-    <!-- Three.js and 3D Studio Dependencies -->
+    <!-- Three.js and 3D Studio Dependencies (100% Local Offline Bundle) -->
     <script type="importmap">
     {
         "imports": {
-            "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.module.js",
-            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/",
-            "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/"
+            "three": "./vendor/three/build/three.module.js",
+            "three/addons/": "./vendor/three/examples/jsm/",
+            "three/examples/jsm/": "./vendor/three/examples/jsm/"
         }
     }
     </script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/TransformControls.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/exporters/GLTFExporter.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/exporters/OBJExporter.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/utils/BufferGeometryUtils.js"></script>
+    <script src="vendor/three/three.min.js"></script>
+    <script src="vendor/three/js/controls/OrbitControls.js"></script>
+    <script src="vendor/three/js/controls/TransformControls.js"></script>
+    <script src="vendor/three/js/exporters/GLTFExporter.js"></script>
+    <script src="vendor/three/js/exporters/OBJExporter.js"></script>
+    <script src="vendor/three/js/utils/BufferGeometryUtils.js"></script>
 
     <script src="script.js"></script>
 </body>

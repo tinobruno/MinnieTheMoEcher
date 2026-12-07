@@ -6,7 +6,7 @@
         if (cfg_.default_min_p < 0.0f) cfg_.default_min_p = 0.00f;
         if (cfg_.default_repetition_penalty < 0.0f) cfg_.default_repetition_penalty = 1.00f;
         if (cfg_.default_reasoning_effort.empty()) cfg_.default_reasoning_effort = "medium";
-        if (cfg_.default_thinking_budget < 0) cfg_.default_thinking_budget = 4096;
+        if (cfg_.default_thinking_budget < 0) cfg_.default_thinking_budget = 0;
     }
 
     // ── Forward one layer (Qwen / Llama GQA + SwiGLU) ───────────────────────
@@ -1275,7 +1275,7 @@
             {"temperature", 0.7f},
             {"repetition_penalty", 1.05f},
             {"reasoning_effort", "high"},
-            {"thinking_budget", 4096},
+            {"thinking_budget", 0},
             {"anti_loop", false}
         };
     }

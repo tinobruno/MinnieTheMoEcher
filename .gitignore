@@ -57,6 +57,7 @@ presentations/voice_clips/
 scratch_*
 test_*
 !tests/manual/test_*.py
+!tests/test_fluid_simulation_e2e.py
 !tests/test_metal.cpp
 !tests/test_security_sandboxing.cpp
 !tests/test_nemotron_ssm.cu

@@ -1850,15 +1850,26 @@ public:
 
         if (max_seq_len_override == 0 && gpu_caps_.total_vram_bytes > 0 &&
             gpu_caps_.total_vram_bytes <= 17ULL * 1024 * 1024 * 1024) {
-            // Hybrid Linear-Attention / Sparse-KV models (Qwen DeltaNet+FP8 GQA = 32 KB/tok, Nemotron Mamba+GQA, Qwen4-Exp)
-            // use only ~512 MB for 16K context on a 16GB GPU, whereas full-GQA BF16 models require 8192 to avoid paging.
-            const bool is_sparse_kv_hybrid = (cfg_.is_qwen() || cfg_.is_qwen4_exp() || cfg_.is_qwen4() || cfg_.is_nemotron());
-            const int target_16gb_ctx = is_sparse_kv_hybrid ? 16384 : 8192;
-            if (cfg_.max_seq_len > target_16gb_ctx) {
-                LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to %d (%s KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
-                         gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len, target_16gb_ctx,
-                         is_sparse_kv_hybrid ? "Hybrid Sparse/FP8" : "Standard");
-                cfg_.max_seq_len = target_16gb_ctx;
+            if (cfg_.is_qwen4()) {
+                // Qwen4-35B-A3B has 30 linear GDN layers (0 KV growth) + 11 QSA layers (23.4 KB/tok = 748 MB at 32K)
+                // and dynamically sizes L1 VRAM experts AFTER KV allocation — full 32,768 context runs with 0 paging!
+                const int target_qwen4_16gb_ctx = 32768;
+                if (cfg_.max_seq_len > target_qwen4_16gb_ctx) {
+                    LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning Qwen4 max_seq_len from %d to %d (Hybrid GDN+QSA KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
+                             gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len, target_qwen4_16gb_ctx);
+                    cfg_.max_seq_len = target_qwen4_16gb_ctx;
+                }
+            } else {
+                // Hybrid Linear-Attention / Sparse-KV models (Qwen DeltaNet+FP8 GQA = 32 KB/tok, Nemotron Mamba+GQA, Qwen4-Exp)
+                // use only ~512 MB for 16K context on a 16GB GPU, whereas full-GQA BF16 models require 8192 to avoid paging.
+                const bool is_sparse_kv_hybrid = (cfg_.is_qwen() || cfg_.is_qwen4_exp() || cfg_.is_nemotron());
+                const int target_16gb_ctx = is_sparse_kv_hybrid ? 16384 : 8192;
+                if (cfg_.max_seq_len > target_16gb_ctx) {
+                    LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to %d (%s KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
+                             gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len, target_16gb_ctx,
+                             is_sparse_kv_hybrid ? "Hybrid Sparse/FP8" : "Standard");
+                    cfg_.max_seq_len = target_16gb_ctx;
+                }
             }
         }
 
@@ -3074,6 +3085,7 @@ public:
     KVSnapshot system_kv_snapshot_;
     KVSnapshot system_kv_snapshot_nothink_;
     KVSnapshot turn_kv_snapshot_;
+    KVSnapshot pre_think_kv_snapshot_; // Host-RAM pre-<think> prompt state for zero-VRAM post-</think> KV reclamation
 
     void snapshot_kv(KVSnapshot& snap, const std::vector<int>& tokens) {
         if (tokens.empty()) return;
@@ -3734,14 +3746,380 @@ public:
         return result;
     }
 
+    // Deterministic C++ Symbol Skeleton Extractor for Stage-3 Rolling KV Window:
+    // Scans an evicted middle code slice (<1ms) and extracts exact DOM IDs, GLSL uniforms, function/class signatures,
+    // and top-level const/let/object-key declarations so the model never forgets symbol names or parameter counts across 32K+ rollovers.
+    static std::string extract_compacted_code_skeleton(const std::string& mid) {
+        if (mid.empty()) return "";
+        std::vector<std::string> dom_ids;
+        std::vector<std::string> decls;
+
+        // 1. Collect HTML id="..." attributes
+        for (size_t pos = 0; pos + 5 < mid.size() && dom_ids.size() < 40; ) {
+            size_t hit = mid.find("id=", pos);
+            if (hit == std::string::npos) break;
+            if (hit > 0) {
+                unsigned char prev = (unsigned char)mid[hit - 1];
+                if (std::isalnum(prev) || prev == '_' || prev == '-') { pos = hit + 3; continue; }
+            }
+            size_t q_pos = hit + 3;
+            if (q_pos < mid.size() && (mid[q_pos] == '"' || mid[q_pos] == '\'')) {
+                char qc = mid[q_pos];
+                size_t end_q = mid.find(qc, q_pos + 1);
+                if (end_q != std::string::npos && end_q > q_pos + 1 && end_q - (q_pos + 1) <= 48) {
+                    std::string id_val = "#" + mid.substr(q_pos + 1, end_q - (q_pos + 1));
+                    if (id_val.find(' ') == std::string::npos &&
+                        std::find(dom_ids.begin(), dom_ids.end(), id_val) == dom_ids.end()) {
+                        dom_ids.push_back(std::move(id_val));
+                    }
+                    pos = end_q + 1;
+                    continue;
+                }
+            }
+            pos = hit + 3;
+        }
+
+        // 2. Split lines & collect declarations
+        std::vector<std::string> lines;
+        lines.reserve(512);
+        for (size_t ls = 0; ls < mid.size(); ) {
+            size_t le = mid.find('\n', ls);
+            std::string ln = (le == std::string::npos) ? mid.substr(ls) : mid.substr(ls, le - ls);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(std::move(ln));
+            if (le == std::string::npos) break;
+            ls = le + 1;
+        }
+
+        auto starts_with = [](const std::string& s, const char* pfx) -> bool {
+            size_t n = std::strlen(pfx);
+            return s.size() >= n && s.compare(0, n, pfx) == 0;
+        };
+
+        size_t total_decl_chars = 0;
+        for (size_t li = 0; li < lines.size() && total_decl_chars < 2200; ++li) {
+            const std::string& raw = lines[li];
+            size_t indent = 0;
+            size_t b = 0;
+            while (b < raw.size() && (raw[b] == ' ' || raw[b] == '\t')) {
+                indent += (raw[b] == '\t') ? 2 : 1;
+                ++b;
+            }
+            if (b >= raw.size()) continue;
+            size_t e = raw.size();
+            while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+            std::string t = raw.substr(b, e - b);
+            if (starts_with(t, "//") || starts_with(t, "/*") || starts_with(t, "*") || starts_with(t, "<!--")) continue;
+
+            bool is_fn_or_type =
+                starts_with(t, "function ") || starts_with(t, "async function ") ||
+                starts_with(t, "export function ") || starts_with(t, "export async function ") ||
+                starts_with(t, "class ") || starts_with(t, "export class ") ||
+                starts_with(t, "def ") || starts_with(t, "async def ") ||
+                starts_with(t, "struct ") || starts_with(t, "interface ") ||
+                starts_with(t, "uniform ") || starts_with(t, "#define ");
+
+            if (is_fn_or_type) {
+                size_t brace = t.find('{');
+                std::string sig = (brace != std::string::npos) ? t.substr(0, brace) : t;
+                while (!sig.empty() && (sig.back() == ' ' || sig.back() == '\t' || sig.back() == ';')) sig.pop_back();
+                if (sig.size() > 110) sig = sig.substr(0, 110);
+                if (!sig.empty() && std::find(decls.begin(), decls.end(), sig) == decls.end()) {
+                    total_decl_chars += sig.size() + 2;
+                    decls.push_back(std::move(sig));
+                }
+                continue;
+            }
+
+            if (indent <= 4 && (starts_with(t, "const ") || starts_with(t, "let ") || starts_with(t, "var "))) {
+                size_t eq = t.find('=');
+                if (eq != std::string::npos) {
+                    std::string lhs = t.substr(0, eq);
+                    while (!lhs.empty() && (lhs.back() == ' ' || lhs.back() == '\t')) lhs.pop_back();
+                    std::string rhs = t.substr(eq + 1);
+                    size_t rb = 0;
+                    while (rb < rhs.size() && (rhs[rb] == ' ' || rhs[rb] == '\t')) ++rb;
+                    rhs = rhs.substr(rb);
+
+                    std::string entry;
+                    if (!rhs.empty() && rhs[0] == '{' && rhs.find('}') == std::string::npos) {
+                        // Multi-line object literal (e.g. `const settings = { ... }`): extract exact property keys!
+                        std::vector<std::string> keys;
+                        for (size_t k_li = li + 1; k_li < lines.size() && k_li <= li + 18 && keys.size() < 16; ++k_li) {
+                            std::string kl = lines[k_li];
+                            size_t kb = 0;
+                            while (kb < kl.size() && (kl[kb] == ' ' || kl[kb] == '\t')) ++kb;
+                            kl = kl.substr(kb);
+                            if (starts_with(kl, "}")) break;
+                            size_t col = kl.find(':');
+                            if (col != std::string::npos && col > 0 && col <= 32) {
+                                std::string kname = kl.substr(0, col);
+                                if (!kname.empty() && (kname.front() == '\'' || kname.front() == '"')) kname.erase(0, 1);
+                                if (!kname.empty() && (kname.back() == '\'' || kname.back() == '"')) kname.pop_back();
+                                bool valid_k = !kname.empty();
+                                for (unsigned char ch : kname) {
+                                    if (!(std::isalnum(ch) || ch == '_' || ch == '-')) { valid_k = false; break; }
+                                }
+                                if (valid_k) keys.push_back(std::move(kname));
+                            }
+                        }
+                        if (!keys.empty()) {
+                            entry = lhs + " = { ";
+                            for (size_t ki = 0; ki < keys.size(); ++ki) {
+                                if (ki > 0) entry += ", ";
+                                entry += keys[ki];
+                            }
+                            entry += " }";
+                        } else {
+                            entry = lhs + " = {...}";
+                        }
+                    } else {
+                        std::string short_rhs = rhs;
+                        size_t bt = short_rhs.find('`');
+                        if (bt != std::string::npos) short_rhs = short_rhs.substr(0, bt) + "`...`";
+                        if (short_rhs.size() > 42) short_rhs = short_rhs.substr(0, 42) + "...";
+                        while (!short_rhs.empty() && short_rhs.back() == ';') short_rhs.pop_back();
+                        entry = lhs + " = " + short_rhs;
+                    }
+                    if (!entry.empty() && std::find(decls.begin(), decls.end(), entry) == decls.end()) {
+                        total_decl_chars += entry.size() + 2;
+                        decls.push_back(std::move(entry));
+                    }
+                }
+            }
+        }
+
+        if (dom_ids.empty() && decls.empty()) return "";
+        std::string out = "\n/* [Compacted middle declarations — keep these exact names & parameter signatures]:\n";
+        if (!dom_ids.empty()) {
+            out += "   DOM IDs: ";
+            for (size_t i = 0; i < dom_ids.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += dom_ids[i];
+            }
+            out += "\n";
+        }
+        for (const auto& d : decls) {
+            out += "   " + d + ";\n";
+        }
+        out += "*/\n";
+        return out;
+    }
+
+    // Extracts all structured specifications from an evicted middle slice of `<think>` (<1ms on CPU):
+    // preserves fenced code/math/schema blocks (plus their preceding 1-line title/label), headings,
+    // numbered/bulleted spec items, and standalone declarations/formulas while collapsing repetitive
+    // self-doubt prose ("Hmm...", "Wait...", duplicate rumination lines) so mid-<think> designs are never lost.
+    static std::string extract_structured_thinking_blueprint(const std::string& mid, size_t max_chars) {
+        if (mid.empty() || max_chars < 64) return "";
+
+        std::vector<std::string> lines;
+        lines.reserve(1024);
+        for (size_t ls = 0; ls < mid.size(); ) {
+            size_t le = mid.find('\n', ls);
+            std::string ln = (le == std::string::npos) ? mid.substr(ls) : mid.substr(ls, le - ls);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(std::move(ln));
+            if (le == std::string::npos) break;
+            ls = le + 1;
+        }
+
+        auto trim_ws = [](const std::string& s) -> std::string {
+            size_t b = 0;
+            while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+            size_t e = s.size();
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+            return s.substr(b, e - b);
+        };
+
+        auto norm_ws = [](const std::string& s) -> std::string {
+            std::string r;
+            r.reserve(s.size());
+            bool prev_sp = false;
+            for (unsigned char c : s) {
+                if (c == ' ' || c == '\t') {
+                    if (!prev_sp && !r.empty()) { r.push_back(' '); prev_sp = true; }
+                } else {
+                    r.push_back((char)c);
+                    prev_sp = false;
+                }
+            }
+            if (!r.empty() && r.back() == ' ') r.pop_back();
+            return r;
+        };
+
+        auto starts_with_ci = [](const std::string& s, const char* pfx) -> bool {
+            size_t n = std::strlen(pfx);
+            if (s.size() < n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)pfx[i])) return false;
+            }
+            return true;
+        };
+
+        auto is_rumination_chatter = [&](const std::string& t) -> bool {
+            return starts_with_ci(t, "hmm") || starts_with_ci(t, "wait,") || starts_with_ci(t, "wait ") ||
+                   starts_with_ci(t, "wait:") || starts_with_ci(t, "wait—") || starts_with_ci(t, "actually,") ||
+                   starts_with_ci(t, "let me ") || starts_with_ci(t, "let's see") || starts_with_ci(t, "let's check") ||
+                   starts_with_ci(t, "maybe ") || starts_with_ci(t, "hold on") || starts_with_ci(t, "oh,") ||
+                   starts_with_ci(t, "no, ") || starts_with_ci(t, "no —") || starts_with_ci(t, "i think ");
+        };
+
+        std::vector<std::string> kept;
+        kept.reserve(512);
+        std::unordered_map<std::string, int> outer_seen;
+        std::unordered_map<std::string, int> fence_seen;
+        std::unordered_set<std::string> whole_blocks_seen;
+
+        bool in_code_fence = false;
+        bool in_math_fence = false;
+        std::vector<std::string> cur_fence_lines;
+        std::string pending_label;
+        bool last_was_kept = false;
+
+        auto flush_fence_block = [&](bool force_close_marker, const char* close_str) {
+            if (cur_fence_lines.empty()) return;
+            if (force_close_marker) cur_fence_lines.push_back(close_str);
+            std::string joined;
+            for (const auto& fl : cur_fence_lines) { joined += fl; joined.push_back('\n'); }
+            std::string block_key = norm_ws(joined);
+            if (block_key.size() < 32 || whole_blocks_seen.insert(block_key).second) {
+                if (!pending_label.empty()) {
+                    kept.push_back(pending_label);
+                }
+                for (auto& fl : cur_fence_lines) kept.push_back(std::move(fl));
+            }
+            cur_fence_lines.clear();
+            pending_label.clear();
+            fence_seen.clear();
+        };
+
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string& raw = lines[i];
+            std::string t = trim_ws(raw);
+
+            if (!in_math_fence && t.size() >= 3 && t.compare(0, 3, "```") == 0) {
+                if (!in_code_fence) {
+                    in_code_fence = true;
+                    cur_fence_lines.clear();
+                    fence_seen.clear();
+                    cur_fence_lines.push_back(raw);
+                } else {
+                    cur_fence_lines.push_back(raw);
+                    in_code_fence = false;
+                    flush_fence_block(false, "```");
+                    last_was_kept = true;
+                }
+                continue;
+            }
+            if (!in_code_fence && t == "$$") {
+                if (!in_math_fence) {
+                    in_math_fence = true;
+                    cur_fence_lines.clear();
+                    fence_seen.clear();
+                    cur_fence_lines.push_back(raw);
+                } else {
+                    cur_fence_lines.push_back(raw);
+                    in_math_fence = false;
+                    flush_fence_block(false, "$$");
+                    last_was_kept = true;
+                }
+                continue;
+            }
+            if (in_code_fence || in_math_fence) {
+                std::string nw = norm_ws(t);
+                if (nw.size() >= 20) {
+                    if (++fence_seen[nw] > 2) continue; // collapse stuck repetition inside a single block
+                }
+                cur_fence_lines.push_back(raw);
+                continue;
+            }
+
+            if (t.empty()) {
+                pending_label.clear();
+                last_was_kept = false;
+                continue;
+            }
+            if (is_rumination_chatter(t)) {
+                pending_label.clear();
+                last_was_kept = false;
+                continue;
+            }
+
+            bool is_heading_or_list = (t[0] == '#') ||
+                (t.size() >= 2 && (t[0] == '-' || t[0] == '*') && (t[1] == ' ' || t[1] == '\t')) ||
+                (t.size() >= 4 && t.compare(0, 3, "\xE2\x80\xA2") == 0); // UTF-8 '•'
+            if (!is_heading_or_list && std::isdigit((unsigned char)t[0])) {
+                size_t di = 1;
+                while (di < t.size() && di < 4 && std::isdigit((unsigned char)t[di])) ++di;
+                if (di + 1 < t.size() && (t[di] == '.' || t[di] == ')') && (t[di + 1] == ' ' || t[di + 1] == '\t')) {
+                    is_heading_or_list = true;
+                }
+            }
+
+            bool is_decl_or_stmt =
+                starts_with_ci(t, "uniform ") || starts_with_ci(t, "const ") || starts_with_ci(t, "let ") ||
+                starts_with_ci(t, "var ") || starts_with_ci(t, "function ") || starts_with_ci(t, "async function ") ||
+                starts_with_ci(t, "class ") || starts_with_ci(t, "struct ") || starts_with_ci(t, "interface ") ||
+                starts_with_ci(t, "enum ") || starts_with_ci(t, "def ") || starts_with_ci(t, "async def ") ||
+                starts_with_ci(t, "type ") || starts_with_ci(t, "in ") || starts_with_ci(t, "out ") ||
+                starts_with_ci(t, "layout(") || starts_with_ci(t, "layout (") || starts_with_ci(t, "#define ") ||
+                starts_with_ci(t, "#version ") || starts_with_ci(t, "export ") || starts_with_ci(t, "import ") ||
+                (t.back() == ';' && t.size() <= 160);
+
+            bool is_short_section_label = (t.back() == ':' && t.size() <= 84);
+
+            if (is_heading_or_list || is_decl_or_stmt || is_short_section_label) {
+                std::string nw = norm_ws(t);
+                if (nw.size() >= 16 && ++outer_seen[nw] > 2) {
+                    last_was_kept = false;
+                    continue;
+                }
+                kept.push_back(raw);
+                pending_label.clear();
+                last_was_kept = true;
+            } else {
+                // Remember short single-line title right before an upcoming ``` fence even if it had no trailing ':'
+                if (!last_was_kept && t.size() <= 96) {
+                    pending_label = raw;
+                } else {
+                    pending_label.clear();
+                }
+                last_was_kept = false;
+            }
+        }
+
+        if (in_code_fence) flush_fence_block(true, "```");
+        if (in_math_fence) flush_fence_block(true, "$$");
+        if (kept.empty()) return "";
+
+        std::string out = "\n";
+        out.reserve(std::min<size_t>(max_chars + 256, mid.size()));
+        for (const auto& k : kept) {
+            out += k;
+            out.push_back('\n');
+        }
+        if (out.size() > max_chars) {
+            size_t head_c = (max_chars * 45) / 100;
+            size_t tail_c = max_chars - head_c - 8;
+            size_t h_nl = out.rfind('\n', head_c);
+            if (h_nl != std::string::npos && h_nl > 32) head_c = h_nl + 1;
+            size_t t_start = out.size() - tail_c;
+            size_t t_nl = out.find('\n', t_start);
+            if (t_nl != std::string::npos && t_nl + 1 < out.size()) t_start = t_nl + 1;
+            out = out.substr(0, head_c) + "...\n" + out.substr(t_start);
+        }
+        return out;
+    }
+
     // ── Generate tokens ─────────────────────────────────────────────────────
 
-    std::string generate(const std::vector<int>& prompt_in, int max_tokens = 20000,
+    std::string generate(const std::vector<int>& prompt_in, int max_tokens = 0,
                          float temperature = 1.0f,
                          std::function<bool(const std::string&,bool)> on_token = nullptr,
                          float repetition_penalty = 1.0f,
                          bool enable_thinking = true,
-                         int max_thinking_tokens = 2048,
+                         int max_thinking_tokens = 0,
                          float top_p = 0.95f,
                          float min_p = 0.0f,
                          int top_k = 1024,
@@ -3769,7 +4147,7 @@ public:
             prompt.erase(prompt.begin(), prompt.begin() + excess);
         }
 
-        // Clamp requested max_tokens to physical context window headroom
+        // Check physical context window headroom
         int max_available = cfg_.max_seq_len - (int)prompt.size() - 1;
         if (max_available <= 0) {
             LOG_WARN("[Engine] No context headroom left for generation (prompt=%zu, max_seq_len=%d)",
@@ -3777,7 +4155,10 @@ public:
             last_finish_reason_ = "length";
             return "";
         }
-        if (max_tokens > max_available) {
+        // Treat max_tokens <= 0 as Unlimited (bounded only by EOS or physical KV ceiling after post-</think> KV reclamation)
+        if (max_tokens <= 0) {
+            max_tokens = INT_MAX / 2;
+        } else if (max_tokens > max_available) {
             LOG_INFO("[Engine] Clamping requested max_tokens (%d) to available context budget (%d)",
                      max_tokens, max_available);
             max_tokens = max_available;
@@ -3941,10 +4322,11 @@ public:
 
         auto prefill_start_time = std::chrono::steady_clock::now();
 
-        if (prefix_len < prompt.size()) {
-            ensure_prefill_host_capacity(prompt.size());
-            for (size_t i = prefix_len; i < prompt.size(); i++) {
-                h_prefill_tok_[i] = prompt[i];
+        auto run_prefill_sequence = [&](const std::vector<int>& seq, size_t start_idx, bool in_think_mode_for_greedy) {
+            if (start_idx >= seq.size()) return;
+            ensure_prefill_host_capacity(seq.size());
+            for (size_t i = start_idx; i < seq.size(); i++) {
+                h_prefill_tok_[i] = seq[i];
                 h_prefill_pos_[i] = (int32_t)i;
             }
 
@@ -3953,10 +4335,10 @@ public:
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
             if (cfg_.is_qwen()) {
-                size_t curr = prefix_len;
-                // Prefill intermediate prompt tokens in chunks of up to 8 (skipping intermediate LM-head computation)
-                while (curr + 1 < prompt.size()) {
-                    size_t remaining = (prompt.size() - 1) - curr;
+                size_t curr = start_idx;
+                // Prefill intermediate prompt tokens in chunks (skipping intermediate LM-head computation)
+                while (curr + 1 < seq.size()) {
+                    size_t remaining = (seq.size() - 1) - curr;
                     int chunk_m = (remaining >= 512) ? 512 : (int)remaining;
                     CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_batch_.i32(), &h_prefill_pos_[curr],
                                                chunk_m * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
@@ -3974,14 +4356,14 @@ public:
                 }
 
                 // Forward the very last token individually so buf_logits_ and buf_hidden2_ (for MTP) are populated
-                if (curr < prompt.size()) {
+                if (curr < seq.size()) {
                     if (graph_captured_) {
                         CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
                     } else {
-                        forward_token_eager(prompt[curr], (int)curr);
+                        forward_token_eager(seq[curr], (int)curr);
                     }
                     if (draft_model_active) {
                         qwen_draft_.forward_token_async_pinned(&h_prefill_tok_[curr],
@@ -3990,7 +4372,7 @@ public:
                     }
                 }
             } else if (cfg_.is_nemotron()) {
-                prefill_prompt_batched_nemotron(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                prefill_prompt_batched_nemotron(seq, (int)start_idx, /*compute_last_logits=*/true);
             } else if (cfg_.is_qwen4_exp()) {
                 if (qwen4_state_) {
                     int ts_id = tokenizer_.get_token_id("<think>");
@@ -3999,49 +4381,49 @@ public:
                     qwen4_state_->greedy_mask_id1 = (te_id >= 0) ? te_id : 128822;
                     float eff_rep = (repetition_penalty > 0.0f) ? repetition_penalty :
                         (cfg_.default_repetition_penalty > 0.0f ? cfg_.default_repetition_penalty : 1.0f);
-                    qwen4_state_->fast_greedy = (!enable_thinking && !had_multimodal && (temperature <= 0.0f) && (eff_rep <= 1.0f));
+                    qwen4_state_->fast_greedy = (!in_think_mode_for_greedy && !had_multimodal && (temperature <= 0.0f) && (eff_rep <= 1.0f));
                     qwen4_state_->argmax_ready = false;
                 }
-                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
-                    prefill_prompt_batched_qwen4_exp(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                    prefill_prompt_batched_qwen4_exp(seq, (int)start_idx, /*compute_last_logits=*/true);
                 } else {
-                    for (size_t i = prefix_len; i < prompt.size(); i++) {
-                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    for (size_t i = start_idx; i < seq.size(); i++) {
+                        forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
                     }
                 }
             } else if (cfg_.is_qwen4()) {
-                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
-                    prefill_prompt_batched_qwen4_family(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                    prefill_prompt_batched_qwen4_family(seq, (int)start_idx, /*compute_last_logits=*/true);
                 } else {
-                    for (size_t i = prefix_len; i < prompt.size(); i++) {
-                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    for (size_t i = start_idx; i < seq.size(); i++) {
+                        forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
                     }
                 }
             } else if (cfg_.is_deepseek_v41()) {
-                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
-                    prefill_prompt_batched_deepseek_v41(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                    prefill_prompt_batched_deepseek_v41(seq, (int)start_idx, /*compute_last_logits=*/true);
                 } else {
-                    for (size_t i = prefix_len; i < prompt.size(); i++) {
-                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    for (size_t i = start_idx; i < seq.size(); i++) {
+                        forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
                     }
                 }
             } else {
                 // ModelArch::DEEPSEEK_V4
-                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
                 if (!cfg_.is_nemotron() && !cfg_.is_deepseek_v41() && enable_batched_prefill_ && remaining > 1) {
-                    prefill_prompt_batched_deepseek(prompt, (int)prefix_len);
+                    prefill_prompt_batched_deepseek(seq, (int)start_idx);
                 } else {
-                    for (size_t i = prefix_len; i < prompt.size(); i++) {
+                    for (size_t i = start_idx; i < seq.size(); i++) {
                         if (graph_captured_) {
                             CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
                         } else {
-                            forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                            forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
                         }
                     }
                 }
@@ -4049,6 +4431,10 @@ public:
 
             // Synchronize main_stream_ ONCE at the end of the entire prefill pipeline
             CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        };
+
+        if (prefix_len < prompt.size()) {
+            run_prefill_sequence(prompt, prefix_len, enable_thinking);
         }
 
         // Visual tokens are fully prefilled into KV cache; disable active override for generation
@@ -4073,8 +4459,20 @@ public:
         last_prefill_sec_ = prefill_sec;
         last_prefill_tps_ = prefill_tps;
 
+        // Snapshot pre-generation prompt state in Host RAM (0 B extra VRAM) on Qwen4/Qwen4-Exp so post-</think>
+        // reclamation & rolling mid-file KV compaction can restore `prompt` in <0.5ms if output nears max_seq_len!
+        pre_think_kv_snapshot_.valid = false;
+        if (!had_multimodal && (cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && !prompt.empty()) {
+            snapshot_kv(pre_think_kv_snapshot_, prompt);
+        }
+
         // Token generation loop
         std::vector<int> output_ids;
+        std::vector<int> think_ids;
+        std::vector<int> post_think_ids;
+        bool reclaimed_think_kv = false;
+        int rolling_kv_compactions = 0;
+        constexpr int MAX_ROLLING_KV_COMPACTIONS = 8;
         std::vector<int> history(prompt.begin(), prompt.end());
         int position = (int)prompt.size();
         prompt_token_count_ = (int)prompt.size();
@@ -4107,11 +4505,13 @@ public:
         if (enable_thinking && (!had_multimodal || cfg_.is_qwen4())) {
             int remaining_ctx = (int)cfg_.max_seq_len - (int)prompt.size() - 32;
             if (remaining_ctx < 128) remaining_ctx = 128;
-            // Allow up to 65% of remaining KV headroom for <think> so reasoning completes naturally before </think>,
-            // while still guaranteeing >= 35% headroom for tool calls / visible response (plus seamless Context Auto-Continuation).
-            int max_safe_think = (std::max)(128, (remaining_ctx * 65) / 100);
-            if (max_thinking_tokens <= 0 || max_thinking_tokens > max_safe_think) {
-                LOG_INFO("[Engine] Clamping thinking budget from %d to %d tokens (remaining KV headroom: %d) to guarantee space for visible response.",
+            // Only guard against physical KV exhaustion inside <think> itself (leaving 256 tokens to close </think>
+            // cleanly, after which on-the-fly post-</think> KV reclamation evicts <think> and restores full KV headroom!).
+            int max_safe_think = (std::max)(128, remaining_ctx - 256);
+            if (max_thinking_tokens <= 0) {
+                max_thinking_tokens = max_safe_think;
+            } else if (max_thinking_tokens > max_safe_think) {
+                LOG_INFO("[Engine] Clamping explicit thinking budget (%d) to physical KV ceiling (%d tokens; remaining KV headroom: %d).",
                          max_thinking_tokens, max_safe_think, remaining_ctx);
                 max_thinking_tokens = max_safe_think;
             }
@@ -4129,6 +4529,7 @@ public:
             max_thinking_tokens = 0;
             in_think_block = false;
         }
+        const bool started_in_think = in_think_block;
         bool think_block_ended = !in_think_block;
         int content_start_history_idx = in_think_block ? -1 : (int)history.size();
         std::string finish_reason = "length";
@@ -4235,8 +4636,10 @@ public:
 
             if (in_think_block) {
                 thinking_tokens_generated++;
+                think_ids.push_back(next_token);
             } else {
                 content_tokens_generated++;
+                post_think_ids.push_back(next_token);
             }
 
             std::string token_text = tokenizer_.decode({next_token});
@@ -4400,6 +4803,7 @@ public:
                     position++;
                     output_ids.push_back(tok_id);
                     history.push_back(tok_id);
+                    post_think_ids.push_back(tok_id);
                     content_tokens_generated++;
                     std::string tok_str = tokenizer_.decode({tok_id});
                     generated_text += tok_str;
@@ -4426,6 +4830,260 @@ public:
                 break;
             }
 
+            // 4-Stage Virtual Context Architecture Beyond max_seq_len (32,768+):
+            // - Standard 32K parity: While >= min_post_think_runway (13.8K on 32K) KV slots remain at </think>, keep 100% of <think>
+            //   completely uncompacted in GPU KV + GDN state so generation matches reference 32K runtimes token-for-token!
+            // - Stage 2: Blueprint-preserving <think> compaction. When <think> exceeds ~18K tokens and leaves < 13.8K slots at </think>,
+            //   compact ONCE cleanly at the </think> boundary right down to `max_seq_len - min_post_think_runway` (retaining ~15,000+
+            //   tokens = 70%-95% of <think> while guaranteeing 13.8K unbroken KV slots so ZERO mid-code GDN/KV jump occurs!).
+            // - Stage 3: Symbol-pinned rolling KV window when post_think_ids ITSELF exceeds max_seq_len.
+            const int min_post_think_runway = std::clamp((cfg_.max_seq_len * 42) / 100, 2048, 13824);
+            const bool want_think_end_compact =
+                !in_think_block && !had_multimodal && !reclaimed_think_kv &&
+                post_think_ids.size() <= 32 && (int)think_ids.size() > 6144 &&
+                (cfg_.max_seq_len - position) < min_post_think_runway;
+            const bool compact_at_think_end = want_think_end_compact && next_token < 0;
+            if (!in_think_block && !had_multimodal && next_token < 0 &&
+                (compact_at_think_end || position + 24 >= cfg_.max_seq_len) &&
+                (rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS)) {
+                const int avail_after_prompt = std::max(512, cfg_.max_seq_len - (int)prompt.size() - 64);
+
+                auto build_blueprint_base = [&](bool tighter_for_rolling) -> std::vector<int> {
+                    std::vector<int> base;
+                    base.reserve(prompt.size() + 16384);
+                    base.insert(base.end(), prompt.begin(), prompt.end());
+                    if (started_in_think) {
+                        if (!think_ids.empty()) {
+                            const size_t max_stage2_bp = (avail_after_prompt > min_post_think_runway + 512)
+                                ? (size_t)(avail_after_prompt - min_post_think_runway)
+                                : std::clamp<size_t>((size_t)avail_after_prompt / 3, 512, 10240);
+                            const size_t bp_budget = tighter_for_rolling
+                                ? std::clamp<size_t>((size_t)avail_after_prompt / 8, 384, 2048)
+                                : std::clamp<size_t>(max_stage2_bp, 512, 16384);
+                            if (think_ids.size() <= bp_budget) {
+                                base.insert(base.end(), think_ids.begin(), think_ids.end());
+                            } else {
+                                auto snap_nl_bwd = [&](size_t idx) -> size_t {
+                                    for (size_t back = 0; back < 48 && idx > 64; ++back) {
+                                        if (tokenizer_.decode({think_ids[idx - 1]}).find('\n') != std::string::npos) break;
+                                        --idx;
+                                    }
+                                    return idx;
+                                };
+                                auto snap_nl_fwd = [&](size_t idx) -> size_t {
+                                    for (size_t fwd = 0; fwd < 48 && idx + 64 < think_ids.size(); ++fwd) {
+                                        if (idx > 0 && tokenizer_.decode({think_ids[idx - 1]}).find('\n') != std::string::npos) break;
+                                        ++idx;
+                                    }
+                                    return idx;
+                                };
+
+                                size_t bp_head = snap_nl_bwd(std::clamp<size_t>(bp_budget / 8, 96, tighter_for_rolling ? 320 : 1800));
+                                size_t prelim_tail = std::clamp<size_t>((bp_budget * 55) / 100, 192, bp_budget > bp_head + 64 ? bp_budget - bp_head - 64 : bp_budget / 2);
+                                size_t tail_start = snap_nl_fwd(think_ids.size() > prelim_tail ? think_ids.size() - prelim_tail : bp_head);
+                                if (tail_start < bp_head) tail_start = bp_head;
+
+                                size_t max_mid_toks = (bp_budget > bp_head + (think_ids.size() - tail_start) + 8)
+                                    ? (bp_budget - bp_head - (think_ids.size() - tail_start) - 8)
+                                    : 0;
+                                std::vector<int> mid_struct_ids;
+                                if (tail_start > bp_head && max_mid_toks >= 64) {
+                                    std::vector<int> mid_raw(think_ids.begin() + bp_head, think_ids.begin() + tail_start);
+                                    std::string mid_struct = extract_structured_thinking_blueprint(tokenizer_.decode(mid_raw), max_mid_toks * 4);
+                                    if (!mid_struct.empty()) {
+                                        mid_struct_ids = tokenizer_.encode_ordinary(mid_struct);
+                                        if (mid_struct_ids.size() > max_mid_toks) mid_struct_ids.resize(max_mid_toks);
+                                    }
+                                }
+
+                                // Reclaim any unused middle budget directly into the verbatim finalization tail (without overlap)
+                                const size_t used_non_tail = bp_head + mid_struct_ids.size() + 8;
+                                if (bp_budget > used_non_tail) {
+                                    const size_t expanded_tail = bp_budget - used_non_tail;
+                                    const size_t cur_tail = think_ids.size() - tail_start;
+                                    if (expanded_tail > cur_tail + 128) {
+                                        size_t new_tail_start = snap_nl_fwd(think_ids.size() > expanded_tail ? think_ids.size() - expanded_tail : bp_head);
+                                        if (new_tail_start < bp_head) new_tail_start = bp_head;
+                                        if (new_tail_start < tail_start) {
+                                            tail_start = new_tail_start;
+                                            mid_struct_ids.clear();
+                                            if (tail_start > bp_head && max_mid_toks >= 64) {
+                                                std::vector<int> mid_raw2(think_ids.begin() + bp_head, think_ids.begin() + tail_start);
+                                                std::string mid_struct2 = extract_structured_thinking_blueprint(tokenizer_.decode(mid_raw2), max_mid_toks * 4);
+                                                if (!mid_struct2.empty()) {
+                                                    mid_struct_ids = tokenizer_.encode_ordinary(mid_struct2);
+                                                    size_t rem = (bp_budget > bp_head + (think_ids.size() - tail_start) + 4)
+                                                        ? (bp_budget - bp_head - (think_ids.size() - tail_start) - 4)
+                                                        : 0;
+                                                    if (mid_struct_ids.size() > rem) mid_struct_ids.resize(rem);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                base.insert(base.end(), think_ids.begin(), think_ids.begin() + bp_head);
+                                if (!mid_struct_ids.empty()) {
+                                    base.insert(base.end(), mid_struct_ids.begin(), mid_struct_ids.end());
+                                } else {
+                                    auto sep_enc = tokenizer_.encode_ordinary("\n...\n");
+                                    base.insert(base.end(), sep_enc.begin(), sep_enc.end());
+                                }
+                                base.insert(base.end(), think_ids.begin() + tail_start, think_ids.end());
+                            }
+                        }
+                        if (think_end_id >= 0) {
+                            base.push_back(think_end_id);
+                        } else {
+                            auto te_enc = tokenizer_.encode("</think>");
+                            base.insert(base.end(), te_enc.begin(), te_enc.end());
+                        }
+                    }
+                    return base;
+                };
+
+                std::vector<int> reclaim_tokens;
+                int new_content_start_idx = (int)prompt.size();
+                bool do_reclaim = false;
+                bool is_rolling_pass = false;
+                size_t injected_sym_toks = 0;
+
+                std::vector<int> stage2_base = build_blueprint_base(/*tighter_for_rolling=*/false);
+                const size_t full_post_len = stage2_base.size() + post_think_ids.size();
+                if (!reclaimed_think_kv &&
+                    (position - (int)full_post_len) >= 1024 &&
+                    (full_post_len + 2048 <= (size_t)cfg_.max_seq_len)) {
+                    // Stage 2: Blueprint-preserving <think> compaction frees >= 1,024 tokens and leaves >= 2,048 tokens of runway
+                    new_content_start_idx = (int)stage2_base.size();
+                    reclaim_tokens = std::move(stage2_base);
+                    reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin(), post_think_ids.end());
+                    do_reclaim = true;
+                } else {
+                    // Stage 3: Symbol-pinned rolling KV window when post_think_ids itself exceeds max_seq_len
+                    std::vector<int> stage3_base = build_blueprint_base(/*tighter_for_rolling=*/true);
+                    new_content_start_idx = (int)stage3_base.size();
+                    const int avail_post = cfg_.max_seq_len - (int)stage3_base.size() - 96;
+                    if (avail_post >= 1200 && (int)post_think_ids.size() >= 1200) {
+                        const int keep_total = std::clamp(avail_post / 2, 896, 14336);
+                        if ((int)post_think_ids.size() - keep_total >= 512) {
+                            size_t head_keep = (size_t)(keep_total / 3);
+                            size_t tail_keep = (size_t)(keep_total - (int)head_keep);
+                            for (size_t back = 0; back < 64 && head_keep > 128; ++back) {
+                                std::string ts = tokenizer_.decode({post_think_ids[head_keep - 1]});
+                                if (ts.find('\n') != std::string::npos) break;
+                                --head_keep;
+                            }
+                            size_t tail_start = post_think_ids.size() - tail_keep;
+                            for (size_t fwd = 0; fwd < 64 && tail_start + 128 < post_think_ids.size(); ++fwd) {
+                                if (tail_start > 0) {
+                                    std::string ts = tokenizer_.decode({post_think_ids[tail_start - 1]});
+                                    if (ts.find('\n') != std::string::npos) break;
+                                }
+                                ++tail_start;
+                            }
+                            if (tail_start > head_keep) {
+                                std::vector<int> mid_slice(post_think_ids.begin() + head_keep, post_think_ids.begin() + tail_start);
+                                std::string mid_text = tokenizer_.decode(mid_slice);
+                                std::string sym_skel = extract_compacted_code_skeleton(mid_text);
+                                std::vector<int> sym_ids = sym_skel.empty() ? std::vector<int>{} : tokenizer_.encode_ordinary(sym_skel);
+                                if ((int)(head_keep + sym_ids.size() + (post_think_ids.size() - tail_start)) >= avail_post - 256) {
+                                    sym_ids.clear();
+                                }
+                                injected_sym_toks = sym_ids.size();
+
+                                reclaim_tokens = std::move(stage3_base);
+                                reclaim_tokens.reserve(reclaim_tokens.size() + head_keep + sym_ids.size() + (post_think_ids.size() - tail_start));
+                                reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin(), post_think_ids.begin() + head_keep);
+                                reclaim_tokens.insert(reclaim_tokens.end(), sym_ids.begin(), sym_ids.end());
+                                reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin() + tail_start, post_think_ids.end());
+                                do_reclaim = (position - (int)reclaim_tokens.size() >= 512) &&
+                                             (reclaim_tokens.size() + 128 < (size_t)cfg_.max_seq_len);
+                                is_rolling_pass = true;
+                            }
+                        }
+                    }
+                }
+
+                if (do_reclaim) {
+                    const int freed_tokens = position - (int)reclaim_tokens.size();
+                    auto reclaim_t0 = std::chrono::steady_clock::now();
+                    CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                    if (prev_slot >= 0 && prev_tracked_token >= 0 && track_expert_freq_ && step_topk_host_) {
+                        int32_t* src_ptr = step_topk_host_ + prev_slot * (n_layers * moe_top_k);
+                        std::vector<int32_t> topk_copy(src_ptr, src_ptr + (n_layers * moe_top_k));
+                        per_token_topk.push_back({prev_tracked_token, std::move(topk_copy)});
+                    }
+                    prev_tracked_token = -1;
+                    prev_slot = -1;
+                    draft_streak = 0;
+                    track_current_token_ = false;
+
+                    size_t reclaim_prefix = 0;
+                    if ((cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && pre_think_kv_snapshot_.valid &&
+                        pre_think_kv_snapshot_.tokens.size() == prompt.size()) {
+                        restore_kv(pre_think_kv_snapshot_);
+                        reclaim_prefix = prompt.size();
+                    } else if (system_kv_snapshot_.valid && !system_kv_snapshot_.tokens.empty() &&
+                               reclaim_tokens.size() > system_kv_snapshot_.tokens.size() &&
+                               std::equal(system_kv_snapshot_.tokens.begin(), system_kv_snapshot_.tokens.end(), reclaim_tokens.begin())) {
+                        restore_system_kv();
+                        reclaim_prefix = system_kv_snapshot_.tokens.size();
+                    } else {
+                        reset_all_kv_caches();
+                        reclaim_prefix = 0;
+                    }
+                    if (reclaim_prefix >= reclaim_tokens.size() && !reclaim_tokens.empty()) {
+                        reclaim_prefix = reclaim_tokens.size() - 1;
+                    }
+
+                    const size_t reclaim_eval = reclaim_tokens.size() - reclaim_prefix;
+                    run_prefill_sequence(reclaim_tokens, reclaim_prefix, /*in_think_mode_for_greedy=*/false);
+                    if (think_start_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    }
+                    if (think_end_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    }
+                    if (cfg_.is_qwen4_exp() && qwen4_state_) {
+                        qwen4_state_->greedy_mask_id0 = think_start_id;
+                        qwen4_state_->greedy_mask_id1 = think_end_id;
+                        qwen4_state_->fast_greedy = (!in_think_block && !had_multimodal && (temperature <= 0.0f) && (current_rep_penalty_ <= 1.0f));
+                        qwen4_state_->argmax_ready = false;
+                    }
+
+                    int old_pos = position;
+                    history = std::move(reclaim_tokens);
+                    position = (int)history.size();
+                    content_start_history_idx = std::min(new_content_start_idx, position);
+                    live_context_tokens_.store(history.size(), std::memory_order_relaxed);
+                    argmax_cache_valid_ = false;
+                    reclaimed_think_kv = true;
+                    if (is_rolling_pass) {
+                        rolling_kv_compactions++;
+                    }
+
+                    auto reclaim_t1 = std::chrono::steady_clock::now();
+                    double reclaim_sec = std::chrono::duration<double>(reclaim_t1 - reclaim_t0).count();
+                    last_prefill_tokens_ += reclaim_eval;
+                    last_prefill_sec_ += reclaim_sec;
+                    if (last_prefill_sec_ > 0.0) {
+                        last_prefill_tps_ = (double)last_prefill_tokens_ / last_prefill_sec_;
+                    }
+                    gen_start_time += (reclaim_t1 - reclaim_t0);
+
+                    if (is_rolling_pass) {
+                        LOG_INFO("[KV Symbol-Pinned Rollover #%d] Compacted middle of post-think stream (%zu total content tokens intact, %zu symbol-skeleton tokens pinned), freeing %d KV slots in %.3fs (KV position %d -> %d / %d).",
+                                 rolling_kv_compactions, post_think_ids.size(), injected_sym_toks, freed_tokens, reclaim_sec, old_pos, position, cfg_.max_seq_len);
+                    } else {
+                        LOG_INFO("[KV Blueprint Compaction] Condensed <think> to finalized blueprint (%zu -> %d tokens) in %.3fs, freeing %d KV slots (KV position %d -> %d / %d).",
+                                 think_ids.size(), new_content_start_idx - (int)prompt.size(), reclaim_sec, freed_tokens, old_pos, position, cfg_.max_seq_len);
+                    }
+                } else {
+                    reclaimed_think_kv = true;
+                    rolling_kv_compactions = MAX_ROLLING_KV_COMPACTIONS;
+                }
+            }
+
             // Hard context limit check: ensure position NEVER reaches or exceeds cfg_.max_seq_len.
             // IMPORTANT: Do NOT inject closing "\n```\n" fences here! Leaving open code blocks untouched
             // allows Seamless Context-Limit Auto-Continuation ("prefix": true) to resume mid-line/mid-code!
@@ -4440,6 +5098,29 @@ public:
 
             // N-Gram Repetition Loop Detector & Breaker (breaks attractor loops in reasoning & content)
             int loop_len = 0;
+            // Always guard `<think>` against strict verbatim multi-cycle token collapse (>=48 consecutive cyclic tokens)
+            // even when general anti-loop is disabled, so quantized sampling at temp=1.0 cannot spin in an infinite loop.
+            if (!enable_anti_loop_ && in_think_block && think_ids.size() >= 512) {
+                const int n_th = (int)think_ids.size();
+                for (int L = 1; L <= 256; ++L) {
+                    const int min_cyc = (L == 1) ? 48 : ((L <= 4) ? 12 : ((L <= 12) ? 6 : 4));
+                    if (min_cyc * L < 48 || min_cyc * L > n_th) continue;
+                    bool exact_match = true;
+                    const int* p_last = think_ids.data() + (n_th - L);
+                    for (int c = 1; c < min_cyc; ++c) {
+                        const int* p_prev = think_ids.data() + (n_th - (c + 1) * L);
+                        for (int i = 0; i < L; ++i) {
+                            if (p_last[i] != p_prev[i]) { exact_match = false; break; }
+                        }
+                        if (!exact_match) break;
+                    }
+                    if (exact_match) { loop_len = L; break; }
+                }
+                if (loop_len > 0) {
+                    transition_out_of_think("Exact verbatim token repetition loop in <think>");
+                    continue;
+                }
+            }
             if (enable_anti_loop_) {
                 int n_out = (int)output_ids.size();
                 if (in_think_block) {
@@ -4715,11 +5396,12 @@ public:
             const bool qwen4_mtp_budget_ok = in_think_block
                 ? (max_thinking_tokens <= 0 || thinking_tokens_generated + eff_qwen4_k + 2 < max_thinking_tokens)
                 : (content_tokens_generated + eff_qwen4_k + 2 < max_tokens);
+            const int qwen4_mtp_ctx_margin = (!in_think_block && !had_multimodal && rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS) ? 24 : (eff_qwen4_k + 3);
             const bool allow_qwen4_mtp = cfg_.is_qwen4() && enable_spec_ && enable_mtp_ &&
                                          qwen4_family_state_ && qwen4_family_state_->has_mtp && qwen4_family_state_->mtp_R_valid &&
-                                         !in_tool_call && stop_words.empty() &&
+                                         !in_tool_call && !want_think_end_compact && stop_words.empty() &&
                                          qwen4_mtp_budget_ok &&
-                                         (position + eff_qwen4_k + 3 < cfg_.max_seq_len) && !g_stop_requested.load();
+                                         (position + qwen4_mtp_ctx_margin < cfg_.max_seq_len) && !g_stop_requested.load();
             if (allow_qwen4_mtp) {
                 if (!emit_token_cpu(next_token, t)) {
                     finish_reason = "stop";
@@ -4777,8 +5459,9 @@ public:
 
             // 2. Speculative Decoding Verification Loop (MTP Self-Drafter + PLD + 2B Neural Drafter fallback)
             // Speculative drafting is explicitly disabled inside tool calls to prevent repetitive loops
+            const int draft_ctx_margin = (!in_think_block && !had_multimodal && rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS) ? 24 : 8;
             bool allow_draft = !in_tool_call && (cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron()) && enable_spec_ && (draft_streak >= 0) && !in_think_block &&
-                               (content_tokens_generated + 4 < max_tokens) && (position + 8 < cfg_.max_seq_len) && !g_stop_requested.load();
+                               (content_tokens_generated + 4 < max_tokens) && (position + draft_ctx_margin < cfg_.max_seq_len) && !g_stop_requested.load();
 
             if (allow_draft) {
                 if (!emit_token_cpu(next_token, t)) {

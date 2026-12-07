@@ -39,6 +39,8 @@ if (-not (Test-Path "moecher.exe") -and (Test-Path "build\moecher.exe")) {
 $RequiredFiles = @(
     "moecher.exe",
     "installer\Moecher_Setup.iss",
+    "installer\start_qwen4_16g_server.bat",
+    "installer\start_qwen4_q4_server.bat",
     "installer\start_qwen_13g_server.bat",
     "installer\start_qwen_server.bat",
     "installer\start_nemotron_server.bat",

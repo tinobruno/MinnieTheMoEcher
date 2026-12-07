@@ -331,7 +331,7 @@ inline MultimodalPrompt format_chat_prompt_qwen4_family(
     const nlohmann::json& tools = nlohmann::json(),
     bool model_has_vision = false,
     int vision_num_tokens = 576,
-    bool preserve_thinking = true)
+    bool preserve_thinking = false)
 {
     MultimodalPrompt out;
     const std::string eff_level = normalize_qwen4_reasoning_effort(enable_thinking, reasoning_effort);
@@ -513,7 +513,7 @@ inline nlohmann::json get_recommended_sampling_qwen4_family() {
         {"non_thinking_top_p", 0.80f},
         {"non_thinking_presence_penalty", 1.5f},
         {"reasoning_effort", "high"},
-        {"thinking_budget", 8192},
+        {"thinking_budget", 0},
         {"anti_loop", false}
     };
 }

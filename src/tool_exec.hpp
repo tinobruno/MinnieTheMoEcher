@@ -1897,7 +1897,7 @@ inline std::string search_files(
     }
 }
 
-inline std::string write_file(const std::string& path, const std::string& content, bool overwrite = true, const std::string& override_workspace_root = "") {
+inline std::string write_file(const std::string& path, const std::string& content, bool overwrite = true, const std::string& override_workspace_root = "", bool allow_shrink = false) {
     if (path.empty()) return "[Error: Empty file path]";
     fs::path safe_p;
     std::string err_msg;
@@ -1906,8 +1906,19 @@ inline std::string write_file(const std::string& path, const std::string& conten
     }
 
     try {
-        if (fs::exists(safe_p) && !overwrite) {
-            return "[Error: File already exists and overwrite is false: " + path + "]";
+        if (fs::exists(safe_p)) {
+            if (!overwrite) {
+                return "[Error: File already exists and overwrite is false: " + path + "]";
+            }
+            if (!allow_shrink) {
+                std::error_code sz_ec;
+                auto existing_sz = fs::file_size(safe_p, sz_ec);
+                if (!sz_ec && existing_sz >= 16000 && content.size() * 100 < existing_sz * 62) {
+                    return "[Error: Refusing destructive write_file overwrite of '" + path + "' because new content (" +
+                           std::to_string(content.size()) + " bytes) is less than 62% of the existing file on disk (" +
+                           std::to_string(existing_sz) + " bytes) and would wipe working code. Use edit_file(path, target_content, replacement_content) to patch the specific broken lines instead (or pass \"allow_shrink\": true only if intentionally replacing the whole file with a smaller implementation).]";
+                }
+            }
         }
         if (safe_p.has_parent_path()) {
             std::error_code ec;
@@ -5941,6 +5952,45 @@ inline std::string extract_lenient_json_field(const std::string& str, const std:
 //   <parameter=code>function createModel(...) { ... }</parameter>
 //   </function>
 // Supports both closed and truncated/unclosed <parameter=...> and <function=...> blocks.
+inline std::string to_lower_ascii(const std::string& s);
+
+inline std::string json_get_string(const nlohmann::json& j, const char* key, const std::string& def_val = "") {
+    if (!j.is_object() || !j.contains(key) || j[key].is_null()) return def_val;
+    const auto& v = j[key];
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+    if (v.is_number_integer()) return std::to_string(v.get<long long>());
+    if (v.is_number()) return v.dump();
+    return def_val;
+}
+
+inline bool json_get_bool(const nlohmann::json& j, const char* key, bool def_val = false) {
+    if (!j.is_object() || !j.contains(key) || j[key].is_null()) return def_val;
+    const auto& v = j[key];
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number()) return v.get<double>() != 0.0;
+    if (v.is_string()) {
+        std::string s = v.get<std::string>();
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = c + ('a' - 'A');
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(0, 1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
+        if (s == "false" || s == "0" || s == "no" || s == "off") return false;
+    }
+    return def_val;
+}
+
+inline int json_get_int(const nlohmann::json& j, const char* key, int def_val = 0) {
+    if (!j.is_object() || !j.contains(key) || j[key].is_null()) return def_val;
+    const auto& v = j[key];
+    if (v.is_number_integer()) return v.get<int>();
+    if (v.is_number()) return (int)v.get<double>();
+    if (v.is_string()) {
+        try { return std::stoi(v.get<std::string>()); } catch (...) {}
+    }
+    return def_val;
+}
+
 inline bool try_parse_xml_function_call(const std::string& str, ToolCall& tc, int idx) {
     size_t fn_open = std::string::npos;
     std::string lower = str;
@@ -5979,6 +6029,7 @@ inline bool try_parse_xml_function_call(const std::string& str, ToolCall& tc, in
     nlohmann::json args = nlohmann::json::object();
     size_t p_search = 0;
     bool found_any_param = false;
+    bool any_unclosed_param = false;
     while (p_search < lower_body.size()) {
         size_t p_open = lower_body.find("<parameter", p_search);
         if (p_open == std::string::npos) break;
@@ -6014,6 +6065,7 @@ inline bool try_parse_xml_function_call(const std::string& str, ToolCall& tc, in
             val_end = next_p_open;
             p_search = next_p_open;
         } else {
+            any_unclosed_param = true;
             p_search = fn_body.size();
         }
 
@@ -6033,21 +6085,25 @@ inline bool try_parse_xml_function_call(const std::string& str, ToolCall& tc, in
                                  p_name == "name" || p_name == "expression" || p_name == "mode" || p_name == "pattern");
             if (force_string) {
                 args[p_name] = p_val;
-            } else if (p_val == "true") {
-                args[p_name] = true;
-            } else if (p_val == "false") {
-                args[p_name] = false;
-            } else if (p_val == "null") {
-                args[p_name] = nullptr;
             } else {
-                try {
-                    if (!p_val.empty() && (p_val[0] == '{' || p_val[0] == '[' || std::isdigit((unsigned char)p_val[0]) || (p_val[0] == '-' && p_val.size() > 1 && std::isdigit((unsigned char)p_val[1])))) {
-                        args[p_name] = nlohmann::json::parse(p_val);
-                    } else {
+                std::string p_low = p_val;
+                for (char& c : p_low) if (c >= 'A' && c <= 'Z') c = c + ('a' - 'A');
+                if (p_low == "true") {
+                    args[p_name] = true;
+                } else if (p_low == "false") {
+                    args[p_name] = false;
+                } else if (p_low == "null" || p_low == "none") {
+                    args[p_name] = nullptr;
+                } else {
+                    try {
+                        if (!p_val.empty() && (p_val[0] == '{' || p_val[0] == '[' || std::isdigit((unsigned char)p_val[0]) || (p_val[0] == '-' && p_val.size() > 1 && std::isdigit((unsigned char)p_val[1])))) {
+                            args[p_name] = nlohmann::json::parse(p_val);
+                        } else {
+                            args[p_name] = p_val;
+                        }
+                    } catch (...) {
                         args[p_name] = p_val;
                     }
-                } catch (...) {
-                    args[p_name] = p_val;
                 }
             }
         }
@@ -6062,6 +6118,10 @@ inline bool try_parse_xml_function_call(const std::string& str, ToolCall& tc, in
                 try { args = nlohmann::json::parse(trimmed_body); } catch (...) {}
             }
         }
+    }
+
+    if ((fn_name == "write_file" || fn_name == "edit_file") && (fn_close == std::string::npos || any_unclosed_param)) {
+        args["__truncated"] = true;
     }
 
     tc.name = fn_name;
@@ -6153,25 +6213,32 @@ inline bool try_parse_tool_json(const std::string& str, ToolCall& tc, int idx) {
                 return true;
             }
         }
+        auto is_json_unclosed = [](const std::string& raw) -> bool {
+            size_t l = raw.find_last_not_of(" \t\r\n");
+            return l == std::string::npos || raw[l] != '}';
+        };
         if (fn_name == "write_file" || str.find("\"write_file\"") != std::string::npos || str.find("'write_file'") != std::string::npos) {
             tc.name = "write_file";
             tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
             tc.type = "function";
             std::string p = extract_lenient_json_field(str, "path", 0, false);
             std::string c = extract_lenient_json_field(str, "content", 0, true);
-            if (!p.empty() || !c.empty()) {
-                nlohmann::json args = {{"path", p}, {"content", c}};
-                tc.arguments = args.dump();
-            } else {
-                tc.arguments = str;
-            }
+            nlohmann::json args = {{"path", p}, {"content", c}};
+            if (is_json_unclosed(str)) args["__truncated"] = true;
+            tc.arguments = args.dump();
             return true;
         }
         if (fn_name == "edit_file" || str.find("\"edit_file\"") != std::string::npos || str.find("'edit_file'") != std::string::npos) {
             tc.name = "edit_file";
             tc.id = "call_" + std::to_string(idx) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
             tc.type = "function";
-            tc.arguments = str;
+            if (is_json_unclosed(str)) {
+                std::string p = extract_lenient_json_field(str, "path", 0, false);
+                nlohmann::json args = {{"path", p}, {"__truncated", true}};
+                tc.arguments = args.dump();
+            } else {
+                tc.arguments = str;
+            }
             return true;
         }
         if (!fn_name.empty()) {

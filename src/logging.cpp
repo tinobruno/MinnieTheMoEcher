@@ -18,7 +18,7 @@ bool g_server_exec = false;
 bool g_allow_file_write = false;
 std::string g_workspace_root = "./workspace";
 bool g_headless_browsing = false;
-int g_max_tool_rounds = 10;
+int g_max_tool_rounds = 25;
 bool g_intent_gating = true;
 bool g_intent_gating_cli_explicit = false;
 std::atomic<bool> g_stop_requested{false};

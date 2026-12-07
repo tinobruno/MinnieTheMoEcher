@@ -8,7 +8,7 @@
         if (cfg_.default_min_p < 0.0f) cfg_.default_min_p = 0.02f;
         if (cfg_.default_repetition_penalty < 0.0f) cfg_.default_repetition_penalty = 1.00f;
         if (cfg_.default_reasoning_effort.empty()) cfg_.default_reasoning_effort = "medium";
-        if (cfg_.default_thinking_budget < 0) cfg_.default_thinking_budget = 2048;
+        if (cfg_.default_thinking_budget < 0) cfg_.default_thinking_budget = 0;
     }
 
     // ── Forward one layer (Nemotron 3.5 Lightning Hybrid Mamba-2 SSM + MoE) ─
@@ -1498,7 +1498,7 @@
             {"min_p", 0.02f},
             {"repetition_penalty", 1.00f},
             {"reasoning_effort", "medium"},
-            {"thinking_budget", 2048},
+            {"thinking_budget", 0},
             {"thinking_enabled", true},
             {"anti_loop", false}
         };
