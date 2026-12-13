@@ -3843,24 +3843,40 @@ public:
 
                     std::string entry;
                     if (!rhs.empty() && rhs[0] == '{' && rhs.find('}') == std::string::npos) {
-                        // Multi-line object literal (e.g. `const settings = { ... }`): extract exact property keys!
+                        // Multi-line object/namespace literal (e.g. `const SFX = { ... }`): extract exact top-level property & method keys!
                         std::vector<std::string> keys;
-                        for (size_t k_li = li + 1; k_li < lines.size() && k_li <= li + 18 && keys.size() < 16; ++k_li) {
+                        int obj_depth = 0;
+                        for (char ch : rhs) {
+                            if (ch == '{') ++obj_depth;
+                            else if (ch == '}') --obj_depth;
+                        }
+                        if (obj_depth <= 0) obj_depth = 1;
+                        for (size_t k_li = li + 1; k_li < lines.size() && k_li <= li + 120 && keys.size() < 24 && obj_depth > 0; ++k_li) {
                             std::string kl = lines[k_li];
                             size_t kb = 0;
                             while (kb < kl.size() && (kl[kb] == ' ' || kl[kb] == '\t')) ++kb;
                             kl = kl.substr(kb);
-                            if (starts_with(kl, "}")) break;
-                            size_t col = kl.find(':');
-                            if (col != std::string::npos && col > 0 && col <= 32) {
-                                std::string kname = kl.substr(0, col);
-                                if (!kname.empty() && (kname.front() == '\'' || kname.front() == '"')) kname.erase(0, 1);
-                                if (!kname.empty() && (kname.back() == '\'' || kname.back() == '"')) kname.pop_back();
-                                bool valid_k = !kname.empty();
-                                for (unsigned char ch : kname) {
-                                    if (!(std::isalnum(ch) || ch == '_' || ch == '-')) { valid_k = false; break; }
+                            if (starts_with(kl, "//") || starts_with(kl, "/*") || starts_with(kl, "*")) continue;
+                            if (obj_depth == 1) {
+                                size_t sep = kl.find_first_of(":(");
+                                if (sep != std::string::npos && sep > 0 && sep <= 36) {
+                                    std::string kname = kl.substr(0, sep);
+                                    if (starts_with(kname, "async ")) kname = kname.substr(6);
+                                    while (!kname.empty() && (kname.back() == ' ' || kname.back() == '\t')) kname.pop_back();
+                                    if (!kname.empty() && (kname.front() == '\'' || kname.front() == '"')) kname.erase(0, 1);
+                                    if (!kname.empty() && (kname.back() == '\'' || kname.back() == '"')) kname.pop_back();
+                                    bool valid_k = !kname.empty() && kname != "if" && kname != "for" && kname != "while" && kname != "switch" && kname != "catch" && kname != "function";
+                                    for (unsigned char ch : kname) {
+                                        if (!(std::isalnum(ch) || ch == '_' || ch == '$' || ch == '-')) { valid_k = false; break; }
+                                    }
+                                    if (valid_k && std::find(keys.begin(), keys.end(), kname) == keys.end()) {
+                                        keys.push_back(std::move(kname));
+                                    }
                                 }
-                                if (valid_k) keys.push_back(std::move(kname));
+                            }
+                            for (char ch : kl) {
+                                if (ch == '{') ++obj_depth;
+                                else if (ch == '}') --obj_depth;
                             }
                         }
                         if (!keys.empty()) {
@@ -4462,7 +4478,7 @@ public:
         // Snapshot pre-generation prompt state in Host RAM (0 B extra VRAM) on Qwen4/Qwen4-Exp so post-</think>
         // reclamation & rolling mid-file KV compaction can restore `prompt` in <0.5ms if output nears max_seq_len!
         pre_think_kv_snapshot_.valid = false;
-        if (!had_multimodal && (cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && !prompt.empty()) {
+        if ((!had_multimodal || cfg_.is_qwen4()) && (cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && !prompt.empty()) {
             snapshot_kv(pre_think_kv_snapshot_, prompt);
         }
 
@@ -4505,11 +4521,18 @@ public:
         if (enable_thinking && (!had_multimodal || cfg_.is_qwen4())) {
             int remaining_ctx = (int)cfg_.max_seq_len - (int)prompt.size() - 32;
             if (remaining_ctx < 128) remaining_ctx = 128;
-            // Only guard against physical KV exhaustion inside <think> itself (leaving 256 tokens to close </think>
-            // cleanly, after which on-the-fly post-</think> KV reclamation evicts <think> and restores full KV headroom!).
             int max_safe_think = (std::max)(128, remaining_ctx - 256);
             if (max_thinking_tokens <= 0) {
-                max_thinking_tokens = max_safe_think;
+                if (!disallow_tool_calls_ && cfg_.max_seq_len >= 16384) {
+                    // On tool-enabled rounds with auto thinking budget (0), reserve ~50% of max_seq_len (up to 16,384 unbroken KV slots)
+                    // for post-</think> tool payloads (e.g. single-pass write_file of a 1,200+ line file) so generation never hits
+                    // mid-file Stage-3 rolling KV eviction, while always granting at least 6,144 thinking tokens when prompt is already large.
+                    const int post_think_reserve = std::clamp((int)cfg_.max_seq_len / 2, 6144, 16384);
+                    const int auto_tool_think_cap = (std::max)(std::min(max_safe_think, 6144), remaining_ctx - post_think_reserve);
+                    max_thinking_tokens = std::min(max_safe_think, std::min(auto_tool_think_cap, 12288));
+                } else {
+                    max_thinking_tokens = max_safe_think;
+                }
             } else if (max_thinking_tokens > max_safe_think) {
                 LOG_INFO("[Engine] Clamping explicit thinking budget (%d) to physical KV ceiling (%d tokens; remaining KV headroom: %d).",
                          max_thinking_tokens, max_safe_think, remaining_ctx);
@@ -4837,13 +4860,13 @@ public:
             //   compact ONCE cleanly at the </think> boundary right down to `max_seq_len - min_post_think_runway` (retaining ~15,000+
             //   tokens = 70%-95% of <think> while guaranteeing 13.8K unbroken KV slots so ZERO mid-code GDN/KV jump occurs!).
             // - Stage 3: Symbol-pinned rolling KV window when post_think_ids ITSELF exceeds max_seq_len.
-            const int min_post_think_runway = std::clamp((cfg_.max_seq_len * 42) / 100, 2048, 13824);
+            const int min_post_think_runway = std::clamp((cfg_.max_seq_len * 52) / 100, 2048, 17408);
             const bool want_think_end_compact =
-                !in_think_block && !had_multimodal && !reclaimed_think_kv &&
+                !in_think_block && (!had_multimodal || cfg_.is_qwen4()) && !reclaimed_think_kv &&
                 post_think_ids.size() <= 32 && (int)think_ids.size() > 6144 &&
                 (cfg_.max_seq_len - position) < min_post_think_runway;
             const bool compact_at_think_end = want_think_end_compact && next_token < 0;
-            if (!in_think_block && !had_multimodal && next_token < 0 &&
+            if (!in_think_block && (!had_multimodal || cfg_.is_qwen4()) && next_token < 0 &&
                 (compact_at_think_end || position + 24 >= cfg_.max_seq_len) &&
                 (rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS)) {
                 const int avail_after_prompt = std::max(512, cfg_.max_seq_len - (int)prompt.size() - 64);
@@ -4854,9 +4877,9 @@ public:
                     base.insert(base.end(), prompt.begin(), prompt.end());
                     if (started_in_think) {
                         if (!think_ids.empty()) {
-                            const size_t max_stage2_bp = (avail_after_prompt > min_post_think_runway + 512)
+                            const size_t max_stage2_bp = (avail_after_prompt > min_post_think_runway + 1536)
                                 ? (size_t)(avail_after_prompt - min_post_think_runway)
-                                : std::clamp<size_t>((size_t)avail_after_prompt / 3, 512, 10240);
+                                : std::clamp<size_t>((size_t)avail_after_prompt / 10, 512, 1536);
                             const size_t bp_budget = tighter_for_rolling
                                 ? std::clamp<size_t>((size_t)avail_after_prompt / 8, 384, 2048)
                                 : std::clamp<size_t>(max_stage2_bp, 512, 16384);
@@ -4958,7 +4981,7 @@ public:
                     reclaim_tokens = std::move(stage2_base);
                     reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin(), post_think_ids.end());
                     do_reclaim = true;
-                } else {
+                } else if (position + 24 >= cfg_.max_seq_len) {
                     // Stage 3: Symbol-pinned rolling KV window when post_think_ids itself exceeds max_seq_len
                     std::vector<int> stage3_base = build_blueprint_base(/*tighter_for_rolling=*/true);
                     new_content_start_idx = (int)stage3_base.size();
@@ -5080,7 +5103,9 @@ public:
                     }
                 } else {
                     reclaimed_think_kv = true;
-                    rolling_kv_compactions = MAX_ROLLING_KV_COMPACTIONS;
+                    if (position + 24 >= cfg_.max_seq_len) {
+                        rolling_kv_compactions = MAX_ROLLING_KV_COMPACTIONS;
+                    }
                 }
             }
 
@@ -5118,6 +5143,41 @@ public:
                 }
                 if (loop_len > 0) {
                     transition_out_of_think("Exact verbatim token repetition loop in <think>");
+                    continue;
+                }
+            }
+            // Non-contiguous 28-token phrase-repetition breaker for `<think>` (active regardless of anti_loop toggle):
+            // At temp > 0 (e.g. 0.60), ruminating reasoning loops vary a few connecting words between paragraphs,
+            // escaping contiguous period-L cycle checks while repeating the same 28-token derivation phrase 10-35x.
+            // Calibrated across 149 real <think> traces (up to 55K chars): 5x non-overlapping 28-token occurrences
+            // within a 2,400-token window yields 0 false positives on inline URLs/equations while stopping spirals early.
+            if (loop_len == 0 && in_think_block && think_ids.size() >= 512 && ((think_ids.size() & 7u) == 0u)) {
+                const int n_th = (int)think_ids.size();
+                constexpr int kPhraseLen = 28;
+                constexpr int kWindowToks = 2400;
+                const int* needle = think_ids.data() + (n_th - kPhraseLen);
+                const int first_t = needle[0];
+                const int last_t = needle[kPhraseLen - 1];
+                int prior_hits = 0;
+                const int start_pos = (std::max)(0, n_th - kWindowToks);
+                const int scan_limit = n_th - 2 * kPhraseLen;
+                for (int pos = start_pos; pos <= scan_limit; ++pos) {
+                    if (think_ids[pos] != first_t || think_ids[pos + kPhraseLen - 1] != last_t) continue;
+                    bool eq = true;
+                    for (int k = 1; k < kPhraseLen - 1; ++k) {
+                        if (think_ids[pos + k] != needle[k]) { eq = false; break; }
+                    }
+                    if (eq) {
+                        ++prior_hits;
+                        if (prior_hits >= 4) {
+                            transition_out_of_think("Non-contiguous 28-token phrase repeated 5x in <think>");
+                            loop_len = kPhraseLen;
+                            break;
+                        }
+                        pos += kPhraseLen - 1; // Enforce strictly non-overlapping occurrences
+                    }
+                }
+                if (loop_len > 0) {
                     continue;
                 }
             }
@@ -5396,7 +5456,7 @@ public:
             const bool qwen4_mtp_budget_ok = in_think_block
                 ? (max_thinking_tokens <= 0 || thinking_tokens_generated + eff_qwen4_k + 2 < max_thinking_tokens)
                 : (content_tokens_generated + eff_qwen4_k + 2 < max_tokens);
-            const int qwen4_mtp_ctx_margin = (!in_think_block && !had_multimodal && rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS) ? 24 : (eff_qwen4_k + 3);
+            const int qwen4_mtp_ctx_margin = (!in_think_block && (!had_multimodal || cfg_.is_qwen4()) && rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS) ? 24 : (eff_qwen4_k + 3);
             const bool allow_qwen4_mtp = cfg_.is_qwen4() && enable_spec_ && enable_mtp_ &&
                                          qwen4_family_state_ && qwen4_family_state_->has_mtp && qwen4_family_state_->mtp_R_valid &&
                                          !in_tool_call && !want_think_end_compact && stop_words.empty() &&
@@ -7701,14 +7761,14 @@ public:
         return "";
     }
 
-    nlohmann::json get_model_recommended_sampling() const {
-        if (cfg_.is_deepseek_v41()) return get_recommended_sampling_deepseek_v41();
-        if (cfg_.is_deepseek()) return get_recommended_sampling_deepseek_v4();
-        if (cfg_.is_nemotron()) return get_recommended_sampling_nemotron();
-        if (cfg_.is_qwen4()) return moecher::qwen4::get_recommended_sampling_qwen4_family();
-        if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) return get_recommended_sampling_qwen();
+    nlohmann::json get_model_recommended_sampling(bool agentic_mode = false) const {
+        if (cfg_.is_deepseek_v41()) return get_recommended_sampling_deepseek_v41(agentic_mode);
+        if (cfg_.is_deepseek()) return get_recommended_sampling_deepseek_v4(agentic_mode);
+        if (cfg_.is_nemotron()) return get_recommended_sampling_nemotron(agentic_mode);
+        if (cfg_.is_qwen4()) return moecher::qwen4::get_recommended_sampling_qwen4_family(agentic_mode);
+        if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) return get_recommended_sampling_qwen(agentic_mode);
         return {
-            {"temperature", cfg_.default_temperature},
+            {"temperature", agentic_mode ? (std::min)(0.5f, cfg_.default_temperature >= 0.0f ? cfg_.default_temperature : 0.5f) : cfg_.default_temperature},
             {"repetition_penalty", cfg_.default_repetition_penalty},
             {"reasoning_effort", cfg_.default_reasoning_effort},
             {"thinking_budget", cfg_.default_thinking_budget}

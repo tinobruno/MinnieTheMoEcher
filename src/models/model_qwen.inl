@@ -1270,12 +1270,29 @@
         return "You are a helpful assistant.";
     }
 
-    nlohmann::json get_recommended_sampling_qwen() const {
+    nlohmann::json get_recommended_sampling_qwen(bool agentic_mode = false) const {
+        if (agentic_mode) {
+            return {
+                {"temperature", 0.35f},
+                {"top_p", 0.90f},
+                {"top_k", 20},
+                {"min_p", 0.05f},
+                {"repetition_penalty", 1.02f},
+                {"reasoning_effort", "high"},
+                {"thinking_budget", 0},
+                {"thinking_enabled", true},
+                {"anti_loop", false}
+            };
+        }
         return {
             {"temperature", 0.7f},
+            {"top_p", 0.90f},
+            {"top_k", 20},
+            {"min_p", 0.00f},
             {"repetition_penalty", 1.05f},
             {"reasoning_effort", "high"},
             {"thinking_budget", 0},
+            {"thinking_enabled", true},
             {"anti_loop", false}
         };
     }

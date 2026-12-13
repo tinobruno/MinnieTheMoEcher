@@ -378,6 +378,15 @@ inline MultimodalPrompt format_chat_prompt_qwen4_family(
     std::vector<Qwen4Segment> segs;
     segs.reserve(msgs.size() * 6 + 8);
 
+    int last_image_msg_idx = -1;
+    if (model_has_vision) {
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            if (msgs[i].value("role", "user") == "user" && message_has_image(msgs[i])) {
+                last_image_msg_idx = static_cast<int>(i);
+            }
+        }
+    }
+
     for (size_t i = 0; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         const std::string role = m.value("role", "user");
@@ -397,17 +406,21 @@ inline MultimodalPrompt format_chat_prompt_qwen4_family(
             segs.push_back({"<|im_end|>\n", true});
         } else if (role == "user") {
             segs.push_back({"<|im_start|>user\n", true});
-            if (model_has_vision && message_has_image(m)) {
-                out.image_b64 = extract_image_b64_from_message(m);
-                segs.push_back({"<|vision_start|>", true});
-                Qwen4Segment vpad;
-                vpad.allow_special = true;
-                vpad.is_vision_pad = true;
-                vpad.vision_pad_count = vision_num_tokens;
-                segs.push_back(std::move(vpad));
-                segs.push_back({"<|vision_end|>", true});
-            }
             std::string content = get_message_content_string(m);
+            if (model_has_vision && message_has_image(m)) {
+                if (static_cast<int>(i) == last_image_msg_idx) {
+                    out.image_b64 = extract_image_b64_from_message(m);
+                    segs.push_back({"<|vision_start|>", true});
+                    Qwen4Segment vpad;
+                    vpad.allow_special = true;
+                    vpad.is_vision_pad = true;
+                    vpad.vision_pad_count = vision_num_tokens;
+                    segs.push_back(std::move(vpad));
+                    segs.push_back({"<|vision_end|>", true});
+                } else if (content.find("[User attached an image") == std::string::npos) {
+                    content = "[User attached an image in prior turn]\n" + content;
+                }
+            }
             if (!content.empty()) {
                 segs.push_back({content, false});
             }
@@ -498,10 +511,28 @@ inline std::string get_default_system_prompt_qwen4_family() {
     return "";
 }
 
-// Producer-recommended sampling defaults per Qwen/Qwen4-35B-A3B README & generation_config.json:
-// - Thinking Mode (default, reasoning_effort="high"): temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, rep_penalty=1.0
-// - Non-Thinking Mode (reasoning_effort="off"):       temp=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5, rep_penalty=1.0
-inline nlohmann::json get_recommended_sampling_qwen4_family() {
+// Mode-specific recommended sampling profiles for Qwen4 Family:
+// - Chat Mode (conversational / general Q&A): temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, rep_penalty=1.0
+// - Agentic / Coding Mode (tool calls & large codebases): temp=0.60, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, rep_penalty=1.0
+// - Non-Thinking Mode (reasoning_effort="off"): temp=0.7 (chat) / 0.45 (agentic), top_p=0.80, top_k=20
+inline nlohmann::json get_recommended_sampling_qwen4_family(bool agentic_mode = false) {
+    if (agentic_mode) {
+        return {
+            {"temperature", 0.60f},
+            {"top_p", 0.95f},
+            {"top_k", 20},
+            {"min_p", 0.0f},
+            {"repetition_penalty", 1.0f},
+            {"presence_penalty", 0.0f},
+            {"non_thinking_temperature", 0.45f},
+            {"non_thinking_top_p", 0.80f},
+            {"non_thinking_presence_penalty", 1.0f},
+            {"reasoning_effort", "high"},
+            {"thinking_budget", 0},
+            {"thinking_enabled", true},
+            {"anti_loop", false}
+        };
+    }
     return {
         {"temperature", 1.0f},
         {"top_p", 0.95f},
@@ -514,6 +545,7 @@ inline nlohmann::json get_recommended_sampling_qwen4_family() {
         {"non_thinking_presence_penalty", 1.5f},
         {"reasoning_effort", "high"},
         {"thinking_budget", 0},
+        {"thinking_enabled", true},
         {"anti_loop", false}
     };
 }

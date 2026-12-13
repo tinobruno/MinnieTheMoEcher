@@ -1490,7 +1490,20 @@
         return "You are a helpful assistant.";
     }
 
-    nlohmann::json get_recommended_sampling_nemotron() const {
+    nlohmann::json get_recommended_sampling_nemotron(bool agentic_mode = false) const {
+        if (agentic_mode) {
+            return {
+                {"temperature", 0.35f},
+                {"top_p", 0.95f},
+                {"top_k", 40},
+                {"min_p", 0.02f},
+                {"repetition_penalty", 1.00f},
+                {"reasoning_effort", "high"},
+                {"thinking_budget", 0},
+                {"thinking_enabled", true},
+                {"anti_loop", false}
+            };
+        }
         return {
             {"temperature", 0.6f},
             {"top_p", 0.95f},

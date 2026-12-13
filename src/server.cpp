@@ -56,6 +56,68 @@ static int g_request_counter = 0;  // for unique request IDs
 static json s_last_conv_messages = json::array();
 
 // ── Persistent Authoritative Server Configuration ───────────────────────────
+struct ModeSamplingProfile {
+    float temperature = -1.0f;
+    float repetition_penalty = 1.00f;
+    float top_p = 0.95f;
+    int top_k = 0;
+    float min_p = 0.00f;
+    float presence_penalty = -1.0f;
+    std::string reasoning_effort = "high";
+    int thinking_budget = 0;
+    bool thinking_enabled = true;
+    bool anti_loop = false;
+
+    void init_from_recommended(const json& rec, int cli_budget_override = 0, float fallback_temp = 0.6f, float fallback_rep = 1.00f) {
+        temperature = rec.value("temperature", fallback_temp);
+        repetition_penalty = rec.value("repetition_penalty", fallback_rep);
+        top_p = rec.value("top_p", 0.95f);
+        top_k = rec.value("top_k", 0);
+        min_p = rec.value("min_p", 0.00f);
+        presence_penalty = rec.contains("presence_penalty") && rec["presence_penalty"].is_number()
+            ? rec["presence_penalty"].get<float>()
+            : -1.0f;
+        reasoning_effort = rec.value("reasoning_effort", std::string("high"));
+        thinking_budget = (cli_budget_override > 0) ? cli_budget_override : rec.value("thinking_budget", 0);
+        if (thinking_budget < 0) thinking_budget = 0;
+        thinking_enabled = rec.contains("thinking_enabled") && rec["thinking_enabled"].is_boolean()
+            ? rec["thinking_enabled"].get<bool>()
+            : (reasoning_effort != "none" && reasoning_effort != "off");
+        anti_loop = rec.value("anti_loop", false);
+    }
+
+    json to_json() const {
+        json j = {
+            {"temperature", temperature},
+            {"repetition_penalty", repetition_penalty},
+            {"top_p", top_p},
+            {"top_k", top_k},
+            {"min_p", min_p},
+            {"reasoning_effort", reasoning_effort},
+            {"thinking_budget", thinking_budget},
+            {"thinking_enabled", thinking_enabled},
+            {"anti_loop", anti_loop}
+        };
+        if (presence_penalty >= 0.0f) {
+            j["presence_penalty"] = presence_penalty;
+        }
+        return j;
+    }
+
+    void from_json(const json& j) {
+        if (j.contains("temperature") && j["temperature"].is_number()) temperature = j["temperature"].get<float>();
+        if (j.contains("repetition_penalty") && j["repetition_penalty"].is_number()) repetition_penalty = j["repetition_penalty"].get<float>();
+        if (j.contains("top_p") && j["top_p"].is_number()) top_p = j["top_p"].get<float>();
+        if (j.contains("top_k") && j["top_k"].is_number_integer()) top_k = j["top_k"].get<int>();
+        if (j.contains("min_p") && j["min_p"].is_number()) min_p = j["min_p"].get<float>();
+        if (j.contains("presence_penalty") && j["presence_penalty"].is_number()) presence_penalty = j["presence_penalty"].get<float>();
+        if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) reasoning_effort = j["reasoning_effort"].get<std::string>();
+        if (j.contains("thinking_budget") && j["thinking_budget"].is_number_integer()) thinking_budget = j["thinking_budget"].get<int>();
+        if (j.contains("thinking_enabled") && j["thinking_enabled"].is_boolean()) thinking_enabled = j["thinking_enabled"].get<bool>();
+        if (j.contains("anti_loop") && j["anti_loop"].is_boolean()) anti_loop = j["anti_loop"].get<bool>();
+    }
+};
+
 struct ServerConfigState {
     bool zdb_enabled = false;
     std::vector<std::string> zdb_choices = {"APPROVED", "REJECTED"};
@@ -74,10 +136,30 @@ struct ServerConfigState {
     bool cpu_experts = true;
     int max_tokens = 0;
 
+    ModeSamplingProfile chat_profile;
+    ModeSamplingProfile agentic_profile;
+
     std::vector<std::string> active_tools = {
         "web_search", "youtube_search", "google_search", "fetch_url",
-        "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "execute_command"
+        "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"
     };
+
+    ModeSamplingProfile& active_profile() {
+        return (operational_mode == "agentic") ? agentic_profile : chat_profile;
+    }
+
+    const ModeSamplingProfile& active_profile() const {
+        return (operational_mode == "agentic") ? agentic_profile : chat_profile;
+    }
+
+    void apply_active_mode_profile() {
+        const auto& prof = active_profile();
+        if (prof.temperature >= 0.0f) temperature = prof.temperature;
+        if (prof.repetition_penalty > 0.0f) repetition_penalty = prof.repetition_penalty;
+        if (!prof.reasoning_effort.empty()) reasoning_effort = prof.reasoning_effort;
+        thinking_budget = prof.thinking_budget >= 0 ? prof.thinking_budget : 0;
+        thinking_enabled = prof.thinking_enabled;
+    }
 
     json to_json() const {
         return json{
@@ -95,6 +177,8 @@ struct ServerConfigState {
             {"thinking_enabled", thinking_enabled},
             {"cpu_experts", cpu_experts},
             {"max_tokens", max_tokens},
+            {"chat_profile", chat_profile.to_json()},
+            {"agentic_profile", agentic_profile.to_json()},
             {"active_tools", active_tools}
         };
     }
@@ -111,22 +195,46 @@ struct ServerConfigState {
         if (j.contains("zdb_auto_fallback") && j["zdb_auto_fallback"].is_boolean()) zdb_auto_fallback = j["zdb_auto_fallback"].get<bool>();
         if (j.contains("zdb_min_confidence") && j["zdb_min_confidence"].is_number()) zdb_min_confidence = j["zdb_min_confidence"].get<float>();
         if (j.contains("zdb_max_top1_gap") && j["zdb_max_top1_gap"].is_number()) zdb_max_top1_gap = j["zdb_max_top1_gap"].get<float>();
+        if (j.contains("chat_profile") && j["chat_profile"].is_object()) chat_profile.from_json(j["chat_profile"]);
+        if (j.contains("agentic_profile") && j["agentic_profile"].is_object()) agentic_profile.from_json(j["agentic_profile"]);
+
+        const std::string prev_mode = operational_mode;
         if (j.contains("operational_mode") && j["operational_mode"].is_string()) {
-            operational_mode = j["operational_mode"].get<std::string>();
+            operational_mode = (j["operational_mode"].get<std::string>() == "agentic") ? "agentic" : "chat";
             intent_gating = (operational_mode == "chat");
         } else if (j.contains("mode") && j["mode"].is_string()) {
-            operational_mode = j["mode"].get<std::string>();
+            operational_mode = (j["mode"].get<std::string>() == "agentic") ? "agentic" : "chat";
             intent_gating = (operational_mode == "chat");
         }
         if (j.contains("intent_gating") && j["intent_gating"].is_boolean()) {
             intent_gating = j["intent_gating"].get<bool>();
             operational_mode = intent_gating ? "chat" : "agentic";
         }
-        if (j.contains("temperature") && j["temperature"].is_number()) temperature = j["temperature"].get<float>();
-        if (j.contains("repetition_penalty") && j["repetition_penalty"].is_number()) repetition_penalty = j["repetition_penalty"].get<float>();
-        if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) reasoning_effort = j["reasoning_effort"].get<std::string>();
-        if (j.contains("thinking_budget") && j["thinking_budget"].is_number_integer()) thinking_budget = j["thinking_budget"].get<int>();
-        if (j.contains("thinking_enabled") && j["thinking_enabled"].is_boolean()) thinking_enabled = j["thinking_enabled"].is_boolean() ? j["thinking_enabled"].get<bool>() : true;
+        if (operational_mode != prev_mode) {
+            apply_active_mode_profile();
+        }
+
+        auto& prof = active_profile();
+        if (j.contains("temperature") && j["temperature"].is_number()) {
+            temperature = j["temperature"].get<float>();
+            prof.temperature = temperature;
+        }
+        if (j.contains("repetition_penalty") && j["repetition_penalty"].is_number()) {
+            repetition_penalty = j["repetition_penalty"].get<float>();
+            prof.repetition_penalty = repetition_penalty;
+        }
+        if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
+            reasoning_effort = j["reasoning_effort"].get<std::string>();
+            prof.reasoning_effort = reasoning_effort;
+        }
+        if (j.contains("thinking_budget") && j["thinking_budget"].is_number_integer()) {
+            thinking_budget = j["thinking_budget"].get<int>();
+            prof.thinking_budget = thinking_budget;
+        }
+        if (j.contains("thinking_enabled") && j["thinking_enabled"].is_boolean()) {
+            thinking_enabled = j["thinking_enabled"].get<bool>();
+            prof.thinking_enabled = thinking_enabled;
+        }
         if (j.contains("cpu_experts") && j["cpu_experts"].is_boolean()) cpu_experts = j["cpu_experts"].get<bool>();
         if (j.contains("enable_cpu_experts") && j["enable_cpu_experts"].is_boolean()) cpu_experts = j["enable_cpu_experts"].get<bool>();
         if (j.contains("max_tokens") && j["max_tokens"].is_number_integer()) max_tokens = j["max_tokens"].get<int>();
@@ -229,10 +337,17 @@ void rebuild_system_prefix(
         return;
     }
 
-    // Idempotency guard: if the system prompt and tools have not changed and snapshot is valid, skip redundant rebuild
+    static std::string s_current_system_effort = "high";
+    std::string active_effort = g_server_config.reasoning_effort;
+    if (active_effort.empty() || active_effort == "none" || active_effort == "off") {
+        active_effort = "high";
+    }
+
+    // Idempotency guard: if the system prompt, effort, and tools have not changed and snapshot is valid, skip redundant rebuild
     if (engine.system_kv_snapshot_.valid &&
         g_base_system_prompt == base_prompt &&
         g_current_system_prompt == full_prompt_text &&
+        s_current_system_effort == active_effort &&
         g_current_active_tools == resolved_tools) {
         LOG_INFO("System KV Cache snapshot already up-to-date (%zu tokens, %zu active tools). Skipping redundant rebuild.",
                  engine.system_kv_snapshot_.tokens.size(), resolved_tools.size());
@@ -246,13 +361,14 @@ void rebuild_system_prefix(
     g_base_system_prompt = base_prompt;
     g_current_system_prompt = full_prompt_text;
     g_current_active_tools = resolved_tools;
+    s_current_system_effort = active_effort;
 
     json default_messages = json::array({
         {{"role", "system"}, {"content", full_prompt_text}},
         {{"role", "user"}, {"content", ""}}
     });
 
-    std::vector<int> prompt = engine.apply_chat_template(default_messages, true, "high", resolved_tools);
+    std::vector<int> prompt = engine.apply_chat_template(default_messages, true, active_effort, resolved_tools);
 
     bool is_chatml = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.architecture == ModelArch::QWEN2 || engine.cfg_.is_qwen4_exp() || engine.cfg_.is_qwen4() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
     int user_start = is_chatml
@@ -415,6 +531,47 @@ static std::vector<int> build_continuation_prompt(
     return result;
 }
 
+static bool messages_match_for_kv_continuation(const json& cur_msg, const json& last_msg) {
+    std::string cur_role = cur_msg.value("role", "");
+    std::string last_role = last_msg.value("role", "");
+    if (cur_role != last_role) return false;
+
+    std::string cur_content = get_message_content_string(cur_msg);
+    std::string last_content = get_message_content_string(last_msg);
+
+    if (cur_role == "system" || cur_role == "user") {
+        return (cur_content == last_content) && (message_has_image(cur_msg) == message_has_image(last_msg));
+    }
+    if (cur_role == "assistant") {
+        const bool cur_has_tc = cur_msg.contains("tool_calls") && cur_msg["tool_calls"].is_array() && !cur_msg["tool_calls"].empty();
+        const bool last_has_tc = last_msg.contains("tool_calls") && last_msg["tool_calls"].is_array() && !last_msg["tool_calls"].empty();
+        if (cur_has_tc && last_has_tc) {
+            const auto& ct = cur_msg["tool_calls"];
+            const auto& lt = last_msg["tool_calls"];
+            if (ct.size() != lt.size()) return false;
+            for (size_t k = 0; k < ct.size(); ++k) {
+                std::string cid = ct[k].value("id", "");
+                std::string lid = lt[k].value("id", "");
+                if (!cid.empty() && !lid.empty() && cid != lid) return false;
+            }
+        }
+        if (cur_content == last_content) return true;
+        std::string clean_last;
+        std::vector<moecher::tooling::ToolCall> dummy_tcs;
+        moecher::tooling::extract_tool_calls(last_content, clean_last, dummy_tcs);
+        return (cur_content == clean_last);
+    }
+    if (cur_role == "tool" || cur_role == "function") {
+        if (cur_content == last_content) return true;
+        // When server-side prune_messages_to_fit condensed an older historical tool output in s_last_conv_messages,
+        // its KV tokens are already baked into turn_kv_snapshot_; match by unique tool_call_id.
+        std::string cid = cur_msg.value("tool_call_id", "");
+        std::string lid = last_msg.value("tool_call_id", "");
+        return (!cid.empty() && cid == lid);
+    }
+    return cur_content == last_content;
+}
+
 static bool check_and_build_continuation(
     const MoecherEngine& engine,
     const json& current_messages,
@@ -422,9 +579,10 @@ static bool check_and_build_continuation(
     bool enable_thinking,
     const std::string& reasoning_effort,
     std::vector<int>& out_prompt,
-    bool had_image_originally = false)
+    bool had_image_originally = false,
+    json* out_aligned_messages = nullptr)
 {
-    if (had_image_originally) {
+    if (had_image_originally && !engine.cfg_.is_qwen4()) {
         return false;
     }
     if (!engine.turn_kv_snapshot_.valid || engine.turn_kv_snapshot_.tokens.empty()) {
@@ -442,57 +600,233 @@ static bool check_and_build_continuation(
                 return false;
             }
         }
+    } else if (enable_thinking) {
+        // Prevent `turn_kv_snapshot_` from locking in either a 0-token `<think></think>` reflex collapse
+        // or verbatim-cloned `<think>` prefixes across active-turn rounds!
+        int think_id = engine.tokenizer_.get_token_id("<think>");
+        int think_end_id = engine.tokenizer_.get_token_id("</think>");
+        int im_start_id = engine.tokenizer_.get_token_id("<|im_start|>");
+        int user_role_tok = -1;
+        auto u_enc = engine.tokenizer_.encode_ordinary("user\n");
+        if (!u_enc.empty()) user_role_tok = u_enc[0];
+        const auto& snap_toks = engine.turn_kv_snapshot_.tokens;
+        if (think_id >= 0 && think_end_id >= 0 && snap_toks.size() > 4) {
+            size_t active_tok_start = 0;
+            if (im_start_id >= 0 && user_role_tok >= 0) {
+                for (size_t i = 0; i + 1 < snap_toks.size(); ++i) {
+                    if (snap_toks[i] == im_start_id && snap_toks[i + 1] == user_role_tok) {
+                        active_tok_start = i;
+                    }
+                }
+            }
+            std::vector<std::pair<size_t, size_t>> think_spans;
+            for (size_t i = active_tok_start; i < snap_toks.size(); ++i) {
+                if (snap_toks[i] == think_id) {
+                    size_t j = i + 1;
+                    while (j < snap_toks.size() && snap_toks[j] != think_end_id) ++j;
+                    if (j < snap_toks.size()) {
+                        think_spans.push_back({i + 1, j});
+                        i = j;
+                    }
+                }
+            }
+            if (!think_spans.empty()) {
+                // 1) Keep `turn_kv_snapshot_` valid across single fast 0-think tool rounds!
+                //    Only invalidate for empty `<think></think>` when 2+ consecutive active-turn rounds emitted
+                //    0 thinking tokens AND `current_messages` provides a non-empty `reasoning_content` recovery anchor
+                //    on the latest assistant message (avoiding pointless full re-prefills of identical `<think></think>` prompts).
+                const auto& last_sp = think_spans.back();
+                if (think_spans.size() >= 2 && last_sp.second <= last_sp.first) {
+                    const auto& prev_sp = think_spans[think_spans.size() - 2];
+                    if (prev_sp.second <= prev_sp.first) {
+                        bool latest_asst_has_reasoning = false;
+                        for (size_t mi = current_messages.size(); mi > 0; --mi) {
+                            const auto& cm = current_messages[mi - 1];
+                            if (cm.value("role", "") == "assistant") {
+                                latest_asst_has_reasoning = cm.contains("reasoning_content") &&
+                                                            cm["reasoning_content"].is_string() &&
+                                                            !cm["reasoning_content"].get<std::string>().empty();
+                                break;
+                            }
+                        }
+                        if (latest_asst_has_reasoning) {
+                            return false;
+                        }
+                    }
+                }
+                // 2) If the most recent `<think>` shares an identical 16-token opening prefix with an earlier active-turn `<think>`,
+                //    invalidate continuation so Step 0 deduplication breaks the KV self-imitation lock!
+                constexpr size_t kClonePrefixToks = 16;
+                if (last_sp.second - last_sp.first >= kClonePrefixToks && think_spans.size() >= 2) {
+                    for (size_t s = 0; s + 1 < think_spans.size(); ++s) {
+                        if (think_spans[s].second - think_spans[s].first < kClonePrefixToks) continue;
+                        bool same = true;
+                        for (size_t k = 0; k < kClonePrefixToks; ++k) {
+                            if (snap_toks[think_spans[s].first + k] != snap_toks[last_sp.first + k]) {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if (same) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (last_conv_messages.empty() || current_messages.size() <= last_conv_messages.size()) {
         return false;
     }
 
-    size_t prev_len = last_conv_messages.size();
-    // Check if ALL previous messages match strictly in role AND content
-    for (size_t i = 0; i < prev_len; i++) {
-        std::string cur_role = current_messages[i].value("role", "");
-        std::string last_role = last_conv_messages[i].value("role", "");
-        if (cur_role != last_role) {
-            return false;
+    const size_t prev_len = last_conv_messages.size();
+    const size_t cur_len = current_messages.size();
+    const size_t sys_prefix = (last_conv_messages[0].value("role", "") == "system") ? 1 : 0;
+    if (sys_prefix == 1 && !messages_match_for_kv_continuation(current_messages[0], last_conv_messages[0])) {
+        return false;
+    }
+
+    // Support both unpruned prefixes and server-pruned prefixes (where prune_messages_to_fit evicted the oldest
+    // non-system turns and/or inserted a synthetic `[Earlier inspected files/commands...]` or `[Initial Project Goal...]`
+    // summary header right after `[system]` / pinned Turn-1 user prompt in `last_conv_messages`).
+    size_t last_start = sys_prefix;
+    size_t min_cur_start = sys_prefix;
+    if (last_start < prev_len && last_conv_messages[last_start].value("role", "") == "user") {
+        std::string lc1 = get_message_content_string(last_conv_messages[last_start]);
+        const bool is_init_goal_hdr = (lc1.rfind("[Initial Project Goal", 0) == 0);
+        const bool matches_cur_first_user = (min_cur_start < cur_len &&
+            messages_match_for_kv_continuation(current_messages[min_cur_start], last_conv_messages[last_start]));
+        bool followed_by_synth_hdr = false;
+        if (last_start + 1 < prev_len) {
+            std::string lc2 = get_message_content_string(last_conv_messages[last_start + 1]);
+            followed_by_synth_hdr = (lc2.rfind("[Earlier inspected files/commands", 0) == 0 ||
+                                     lc2.rfind("[Session Fact Ledger", 0) == 0);
         }
-        std::string cur_content = get_message_content_string(current_messages[i]);
-        std::string last_content = get_message_content_string(last_conv_messages[i]);
-        if (cur_content != last_content) {
-            if (cur_role == "assistant") {
-                std::string clean_last;
-                std::vector<moecher::tooling::ToolCall> dummy_tcs;
-                moecher::tooling::extract_tool_calls(last_content, clean_last, dummy_tcs);
-                if (cur_content == clean_last) {
+        if (is_init_goal_hdr || (matches_cur_first_user && followed_by_synth_hdr)) {
+            last_start++;
+            if (min_cur_start < cur_len && current_messages[min_cur_start].value("role", "") == "user") {
+                min_cur_start++;
+            }
+        }
+    }
+    while (last_start < prev_len) {
+        std::string lc = get_message_content_string(last_conv_messages[last_start]);
+        if (lc.rfind("[Session Fact Ledger", 0) == 0) {
+            if (min_cur_start < cur_len &&
+                get_message_content_string(current_messages[min_cur_start]).rfind("[Session Fact Ledger", 0) == 0) {
+                min_cur_start++;
+            }
+            last_start++;
+            continue;
+        }
+        if (lc.rfind("[Earlier inspected files/commands", 0) == 0 ||
+            lc.rfind("[Initial Project Goal", 0) == 0) {
+            if (min_cur_start < cur_len && get_message_content_string(current_messages[min_cur_start]) == lc) {
+                min_cur_start++;
+            }
+            last_start++;
+            continue;
+        }
+        break;
+    }
+
+    if (last_start >= prev_len) return false;
+    const size_t n_retained = prev_len - last_start;
+    if (cur_len < min_cur_start + n_retained + 1) return false;
+
+    const size_t max_cur_start = cur_len - n_retained - 1;
+    size_t matched_cur_start = (size_t)-1;
+    std::vector<json> new_msgs;
+
+    auto collect_valid_new_tail = [&](size_t tail_begin, std::vector<json>& out_tail) -> bool {
+        out_tail.clear();
+        for (size_t i = tail_begin; i < cur_len; ++i) {
+            std::string role = current_messages[i].value("role", "");
+            if (role != "user" && role != "tool" && role != "function") {
+                return false;
+            }
+            // If any incoming delta message carries a NEW multimodal image or visual perception block,
+            // bypass text-only continuation so the Vision Tower evaluates the new attachment cleanly.
+            std::string content = get_message_content_string(current_messages[i]);
+            if (content.find("<visual_perception>") != std::string::npos || message_has_image(current_messages[i])) {
+                return false;
+            }
+            out_tail.push_back(current_messages[i]);
+        }
+        return !out_tail.empty();
+    };
+
+    for (size_t cur_start = min_cur_start; cur_start <= max_cur_start; ++cur_start) {
+        bool prefix_ok = true;
+        for (size_t off = 0; off < n_retained; ++off) {
+            if (!messages_match_for_kv_continuation(current_messages[cur_start + off], last_conv_messages[last_start + off])) {
+                prefix_ok = false;
+                break;
+            }
+        }
+        if (!prefix_ok) continue;
+
+        std::vector<json> cand_new;
+        if (collect_valid_new_tail(cur_start + n_retained, cand_new)) {
+            matched_cur_start = cur_start;
+            new_msgs = std::move(cand_new);
+            break;
+        }
+    }
+
+    // Also support active-turn intermediate round eviction where `last_conv_messages[last_start]` is the pinned
+    // active `user` message (e.g. with an attached image) and older intermediate tool rounds right after it were
+    // evicted before the retained active-turn tail `last_conv_messages[tail_last .. prev_len - 1]`.
+    if (matched_cur_start == (size_t)-1 && last_conv_messages[last_start].value("role", "") == "user") {
+        size_t tail_last = last_start + 1;
+        while (tail_last < prev_len &&
+               get_message_content_string(last_conv_messages[tail_last]).rfind("[Session Fact Ledger", 0) == 0) {
+            tail_last++;
+        }
+        if (tail_last < prev_len) {
+            const size_t n_tail = prev_len - tail_last;
+            for (size_t cur_u = min_cur_start; cur_u + n_tail + 1 <= cur_len; ++cur_u) {
+                if (!messages_match_for_kv_continuation(current_messages[cur_u], last_conv_messages[last_start])) {
                     continue;
                 }
+                const size_t max_tail_cur = cur_len - n_tail - 1;
+                for (size_t cur_t = cur_u + 1; cur_t <= max_tail_cur; ++cur_t) {
+                    bool tail_match = true;
+                    for (size_t off = 0; off < n_tail; ++off) {
+                        if (!messages_match_for_kv_continuation(current_messages[cur_t + off], last_conv_messages[tail_last + off])) {
+                            tail_match = false;
+                            break;
+                        }
+                    }
+                    if (!tail_match) continue;
+                    std::vector<json> cand_new;
+                    if (collect_valid_new_tail(cur_t + n_tail, cand_new)) {
+                        matched_cur_start = cur_u;
+                        new_msgs = std::move(cand_new);
+                        break;
+                    }
+                }
+                if (matched_cur_start != (size_t)-1) break;
             }
-            return false;
         }
     }
 
-    // Collect new messages (user / tool)
-    std::vector<json> new_msgs;
-    for (size_t i = prev_len; i < current_messages.size(); i++) {
-        std::string role = current_messages[i].value("role", "");
-        if (role != "user" && role != "tool" && role != "function") {
-            return false;
-        }
-        // If any incoming message has multimodal image content or visual perception analysis,
-        // bypass text-only continuation so that the visual observation is evaluated cleanly.
-        std::string content = get_message_content_string(current_messages[i]);
-        if (content.find("<visual_perception>") != std::string::npos || message_has_image(current_messages[i])) {
-            return false;
-        }
-        new_msgs.push_back(current_messages[i]);
-    }
+    if (matched_cur_start == (size_t)-1 || new_msgs.empty()) return false;
 
-    if (new_msgs.empty()) return false;
     // On Qwen4, a new `user` turn advances `last_query_index` (stripping prior `<think>` blocks per encoding_qwen4.py),
     // so only use raw turn-snapshot continuation when continuing tool responses within the same turn or when thinking is off.
     if (engine.cfg_.is_qwen4() && enable_thinking) {
         for (const auto& nm : new_msgs) {
             if (nm.value("role", "") == "user") return false;
         }
+    }
+
+    if (out_aligned_messages) {
+        json aligned = last_conv_messages;
+        for (const auto& nm : new_msgs) {
+            aligned.push_back(nm);
+        }
+        *out_aligned_messages = std::move(aligned);
     }
 
     out_prompt = build_continuation_prompt(engine, new_msgs, enable_thinking, reasoning_effort);
@@ -513,7 +847,11 @@ static json prune_messages_to_fit(
     json pruned = messages;
     if (pruned.empty()) return pruned;
 
-    std::vector<int> test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+    auto measure_prompt = [&](const json& arr) -> std::vector<int> {
+        return engine.format_chat_prompt(arr, enable_thinking, reasoning_effort, tools, engine.has_vision()).prompt;
+    };
+
+    std::vector<int> test_prompt = measure_prompt(pruned);
     if (test_prompt.size() <= (size_t)max_allowed_tokens) {
         return pruned;
     }
@@ -523,16 +861,38 @@ static json prune_messages_to_fit(
 
     // Identify pinned header messages that must NEVER be evicted:
     // Pinned: System prompt (if present) AND the initial User instruction.
-    size_t preserve_count = 0;
-    if (pruned.size() > 0 && pruned[0].value("role", "") == "system") preserve_count++;
+    const size_t sys_preserve = (pruned.size() > 0 && pruned[0].value("role", "") == "system") ? 1 : 0;
+    size_t preserve_count = sys_preserve;
     if (pruned.size() > preserve_count && pruned[preserve_count].value("role", "") == "user") preserve_count++;
 
     // High-hysteresis target (~52% of max_allowed_tokens on >=24K windows, ~65% on smaller windows) so once pruning triggers,
     // the next 15-20 tool rounds hit instant (<0.2s) `turn_kv_snapshot_` prefix continuation without re-pruning every round!
     const size_t target_tokens = (size_t)std::max(1024, (max_allowed_tokens * (max_allowed_tokens >= 20000 ? 52 : 65)) / 100);
 
+    // Preserve any multimodal `image_url` entries inside array-valued `content` whenever text content is condensed.
+    auto set_message_text_preserving_images = [](json& m, const std::string& new_text) {
+        if (m.contains("content") && m["content"].is_array()) {
+            bool updated_text = false;
+            for (auto& part : m["content"]) {
+                if (part.is_object() && part.value("type", "") == "text") {
+                    if (!updated_text) {
+                        part["text"] = new_text;
+                        updated_text = true;
+                    } else {
+                        part["text"] = "";
+                    }
+                }
+            }
+            if (!updated_text) {
+                m["content"].insert(m["content"].begin(), json{{"type", "text"}, {"text", new_text}});
+            }
+        } else {
+            m["content"] = new_text;
+        }
+    };
+
     // Compute the start index of the active conversational turn (latest real user message + any active-turn tool rounds / assistant prefix)
-    // so pruning NEVER shreds or evicts the active turn while older completed turns still exist!
+    // so pruning NEVER shreds or evicts the active turn (or its attached multimodal image) while older completed turns or intermediate rounds exist!
     auto is_synthetic_cont_user_msg = [](const std::string& s) -> bool {
         return s.rfind("Continue writing your response directly", 0) == 0 ||
                s.rfind("Please synthesize and provide your comprehensive findings", 0) == 0 ||
@@ -542,7 +902,8 @@ static json prune_messages_to_fit(
                s.rfind("[Audit Continuation", 0) == 0 ||
                s.rfind("[System Tool Reminder", 0) == 0 ||
                s.rfind("Please provide the answer directly", 0) == 0 ||
-               s.rfind("Please provide the complete answer", 0) == 0;
+               s.rfind("Please provide the complete answer", 0) == 0 ||
+               s.rfind("Please provide your clear, user-facing final answer", 0) == 0;
     };
 
     auto calc_active_turn_start = [&](const json& arr) -> size_t {
@@ -553,7 +914,9 @@ static json prune_messages_to_fit(
                 std::string c = get_message_content_string(m);
                 if (!is_synthetic_cont_user_msg(c) &&
                     c.rfind("[Earlier inspected files/commands", 0) != 0 &&
-                    c.rfind("[Workspace & Tool Activity", 0) != 0) {
+                    c.rfind("[Workspace & Tool Activity", 0) != 0 &&
+                    c.rfind("[Session Fact Ledger", 0) != 0 &&
+                    c.rfind("[Initial Project Goal", 0) != 0) {
                     return i - 1;
                 }
             }
@@ -642,22 +1005,110 @@ static json prune_messages_to_fit(
         return std::max(preserve_count, eff_start);
     };
 
-    // Step 0: Strip finished `reasoning_content` scratchpads from historical turns (and completed prior tool rounds
-    // when over budget) so 12K-token <think> monologues never bloat token counts or force eviction of recent code!
+    // Step 0: Strip finished `reasoning_content` scratchpads from historical turns and older tool rounds so multi-thousand-token
+    // <think> monologues never bloat token counts or force eviction of recent code — while preserving a compact finalized tail
+    // (~720 chars) on the newest 3 active-turn assistant rounds so thinking models (e.g. Qwen4) never see consecutive empty
+    // `<think></think>` blocks in the active turn and collapse into 0-token reflex mode!
     {
+        const size_t active_turn_start_idx = calc_active_turn_start(pruned);
         size_t strip_limit = (pruned.size() > 0) ? (pruned.size() - 1) : 0;
+        std::vector<size_t> active_reasoning_idxs;
+        std::vector<size_t> active_asst_tool_idxs;
+        if (enable_thinking && !engine.cfg_.is_nemotron()) {
+            for (size_t i = active_turn_start_idx + 1; i < strip_limit; ++i) {
+                if (pruned[i].value("role", "") == "assistant") {
+                    if (pruned[i].contains("tool_calls") && pruned[i]["tool_calls"].is_array() && !pruned[i]["tool_calls"].empty()) {
+                        active_asst_tool_idxs.push_back(i);
+                    }
+                    if (pruned[i].contains("reasoning_content") && pruned[i]["reasoning_content"].is_string() &&
+                        !pruned[i]["reasoning_content"].get<std::string>().empty()) {
+                        active_reasoning_idxs.push_back(i);
+                    }
+                }
+            }
+            // If 2+ active-turn assistant tool rounds in a cold/rebuilt prompt have zero reasoning_content,
+            // seed a brief neutral reasoning anchor on the latest active assistant round so thinking models
+            // (e.g. Qwen4) do not few-shot imitate a wall of `<think></think>` blocks into permanent 0-think mode.
+            if (active_reasoning_idxs.empty() && active_asst_tool_idxs.size() >= 2) {
+                const size_t anchor_idx = active_asst_tool_idxs.back();
+                pruned[anchor_idx]["reasoning_content"] =
+                    "Reviewing the latest tool output and proceeding with the next concrete implementation or verification step.";
+                active_reasoning_idxs.push_back(anchor_idx);
+            }
+        }
+        // Normalize a <think> block's opening signature so verbatim/near-verbatim cloned <think> blocks across
+        // active-turn rounds are detected and purged before they can form a 2-shot/3-shot self-imitation lock!
+        auto make_think_dedup_sig = [](const std::string& raw) -> std::string {
+            std::string norm;
+            norm.reserve(160);
+            size_t idx = 0;
+            while (idx < raw.size() && (raw[idx] == '.' || std::isspace(static_cast<unsigned char>(raw[idx])))) ++idx;
+            bool prev_sp = false;
+            for (; idx < raw.size() && norm.size() < 140; ++idx) {
+                unsigned char ch = static_cast<unsigned char>(raw[idx]);
+                if (std::isspace(ch)) {
+                    if (!prev_sp) { norm.push_back(' '); prev_sp = true; }
+                } else {
+                    norm.push_back(static_cast<char>(std::tolower(ch)));
+                    prev_sp = false;
+                }
+            }
+            return norm;
+        };
+
+        std::unordered_map<std::string, size_t> active_sig_counts;
+        if (enable_thinking && !engine.cfg_.is_nemotron()) {
+            for (size_t ai : active_reasoning_idxs) {
+                std::string sig = make_think_dedup_sig(pruned[ai]["reasoning_content"].get_ref<const std::string&>());
+                if (sig.size() >= 24) {
+                    active_sig_counts[sig]++;
+                }
+            }
+        }
+
+        const size_t keep_tail_from = (active_reasoning_idxs.size() > 2)
+            ? active_reasoning_idxs[active_reasoning_idxs.size() - 2]
+            : (active_turn_start_idx + 1);
+
         bool stripped_hist_reasoning = false;
         for (size_t i = 0; i < strip_limit; ++i) {
             if (pruned[i].contains("reasoning_content") && pruned[i]["reasoning_content"].is_string() &&
                 !pruned[i]["reasoning_content"].get<std::string>().empty()) {
-                pruned[i].erase("reasoning_content");
-                stripped_hist_reasoning = true;
+                const std::string& rc_ref = pruned[i]["reasoning_content"].get_ref<const std::string&>();
+                const std::string sig = (enable_thinking && i > active_turn_start_idx) ? make_think_dedup_sig(rc_ref) : "";
+                const bool is_cloned_think = (sig.size() >= 24 && active_sig_counts[sig] >= 2);
+                const bool is_latest_active_think = (!active_reasoning_idxs.empty() && i == active_reasoning_idxs.back());
+                if (!is_cloned_think && enable_thinking && !engine.cfg_.is_nemotron() &&
+                    i > active_turn_start_idx && i >= keep_tail_from &&
+                    pruned[i].value("role", "") == "assistant") {
+                    constexpr size_t kMaxRecentThinkTailChars = 560;
+                    if (rc_ref.size() > kMaxRecentThinkTailChars + 64) {
+                        size_t cut = rc_ref.size() - kMaxRecentThinkTailChars;
+                        while (cut < rc_ref.size() && (static_cast<unsigned char>(rc_ref[cut]) & 0xC0) == 0x80) {
+                            ++cut; // Advance to valid UTF-8 codepoint start
+                        }
+                        size_t nl = rc_ref.find('\n', cut);
+                        if (nl != std::string::npos && nl + 80 < rc_ref.size()) {
+                            cut = nl + 1;
+                        }
+                        pruned[i]["reasoning_content"] = "... " + rc_ref.substr(cut);
+                        stripped_hist_reasoning = true;
+                    }
+                } else if (is_cloned_think && is_latest_active_think && enable_thinking && !engine.cfg_.is_nemotron()) {
+                    // Keep a non-empty, non-cloned summary on the latest active assistant round so thinking models
+                    // never see consecutive empty `<think></think>` blocks and collapse into 0-token reflex mode!
+                    pruned[i]["reasoning_content"] = "Proceeding with the next verification or edit step based on the latest tool result.";
+                    stripped_hist_reasoning = true;
+                } else {
+                    pruned[i].erase("reasoning_content");
+                    stripped_hist_reasoning = true;
+                }
             }
         }
         if (stripped_hist_reasoning) {
-            test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+            test_prompt = measure_prompt(pruned);
             if (test_prompt.size() <= (size_t)max_allowed_tokens) {
-                LOG_INFO("[Context] Pruning complete by stripping finished reasoning_content: retained %zu messages, prompt length %zu / %d",
+                LOG_INFO("[Context] Pruning complete by condensing finished reasoning_content: retained %zu messages, prompt length %zu / %d",
                          pruned.size(), test_prompt.size(), max_allowed_tokens);
                 return pruned;
             }
@@ -673,7 +1124,33 @@ static json prune_messages_to_fit(
         if (r != "assistant" && r != "user" && r != "system") return false;
         std::string c = get_message_content_string(m);
         return c.rfind("[Earlier inspected files/commands", 0) == 0 ||
-               c.rfind("[Session Fact Ledger", 0) == 0;
+               c.rfind("[Session Fact Ledger", 0) == 0 ||
+               c.rfind("[Initial Project Goal", 0) == 0;
+    };
+
+    // When all intermediate assistant responses between Turn-1 (`pruned[sys_preserve]`) and a follow-up active user turn
+    // (`active_start > sys_preserve`) have been evicted, label and condense the Turn-1 prompt so the model retains
+    // overall project context while unambiguously prioritizing the active user turn (`pruned[active_start]`).
+    auto condense_orphaned_initial_goal_if_needed = [&]() {
+        const size_t active_start = calc_active_turn_start(pruned);
+        if (active_start <= sys_preserve || sys_preserve >= pruned.size()) return;
+        if (pruned[sys_preserve].value("role", "") != "user") return;
+        for (size_t i = sys_preserve + 1; i < active_start && i < pruned.size(); ++i) {
+            if (pruned[i].value("role", "") == "assistant" && !is_protected_summary_msg(pruned[i])) {
+                return; // Still has its own prior assistant reply
+            }
+        }
+        std::string init_c = get_message_content_string(pruned[sys_preserve]);
+        if (init_c.rfind("[Initial Project Goal", 0) == 0 ||
+            init_c.find("<security_audit_protocol>") != std::string::npos ||
+            init_c.rfind("[Earlier inspected files/commands", 0) == 0 ||
+            init_c.rfind("[Session Fact Ledger", 0) == 0) {
+            return;
+        }
+        std::string snippet = init_c.size() > 520 ? (init_c.substr(0, 500) + "...") : init_c;
+        set_message_text_preserving_images(
+            pruned[sys_preserve],
+            "[Initial Project Goal (completed in earlier turn — prioritize the user's latest request below)]: " + snippet);
     };
 
     // Cap protected summary / Fact Ledger blocks tightly on <=20K context windows (~600 tokens) so they never starve recent read_file tool outputs!
@@ -854,9 +1331,10 @@ static json prune_messages_to_fit(
     size_t cur_chars = compute_total_chars(pruned);
     if (cur_chars > fast_char_ceiling) {
         while (cur_chars > fast_char_ceiling && recent_protect_start > preserve_count) {
+            const size_t active_start = calc_active_turn_start(pruned);
             size_t evict_idx = std::string::npos;
             for (size_t i = preserve_count; i < recent_protect_start; i++) {
-                if (is_protected_summary_msg(pruned[i])) continue;
+                if (i == active_start || is_protected_summary_msg(pruned[i])) continue;
                 std::string r = pruned[i].value("role", "");
                 if (r == "tool" || r == "function" || (r == "assistant" && pruned[i].contains("tool_calls"))) {
                     evict_idx = i;
@@ -871,8 +1349,9 @@ static json prune_messages_to_fit(
             recent_protect_start = calc_recent_protect_start(pruned);
         }
         inject_breadcrumbs_if_any();
+        condense_orphaned_initial_goal_if_needed();
         recent_protect_start = calc_recent_protect_start(pruned);
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
         if (test_prompt.size() <= target_tokens) {
             LOG_INFO("[Context] Fast pre-pruning complete: retained %zu messages, prompt length %zu / %d (target %zu)",
                      pruned.size(), test_prompt.size(), max_allowed_tokens, target_tokens);
@@ -880,18 +1359,31 @@ static json prune_messages_to_fit(
         }
     }
 
-    // Step 1a: Compact oversized OLDER tool/function messages first (preserve_count .. recent_protect_start - 1)
+    // Step 1a: Compact oversized OLDER tool/function messages first (prior turns < active_start before older active-turn rounds)
     // without touching conversational user/assistant messages so prior turn summaries/reports stay intact!
     while (test_prompt.size() > target_tokens) {
+        const size_t active_start = calc_active_turn_start(pruned);
         size_t largest_idx = 0;
         size_t largest_len = 0;
-        for (size_t i = preserve_count; i < recent_protect_start; i++) {
+        const size_t prior_bound = std::min(active_start, recent_protect_start);
+        for (size_t i = preserve_count; i < prior_bound; i++) {
             std::string r = pruned[i].value("role", "");
             if (r != "tool" && r != "function") continue;
             std::string content = get_message_content_string(pruned[i]);
             if (content.size() > largest_len) {
                 largest_len = content.size();
                 largest_idx = i;
+            }
+        }
+        if (largest_len < 400) {
+            for (size_t i = std::max(preserve_count, active_start + 1); i < recent_protect_start; i++) {
+                std::string r = pruned[i].value("role", "");
+                if (r != "tool" && r != "function") continue;
+                std::string content = get_message_content_string(pruned[i]);
+                if (content.size() > largest_len) {
+                    largest_len = content.size();
+                    largest_idx = i;
+                }
             }
         }
         if (largest_len < 400) break;
@@ -904,7 +1396,7 @@ static json prune_messages_to_fit(
         } else {
             pruned[largest_idx]["content"] = notice;
         }
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
     }
 
     if (test_prompt.size() <= target_tokens) {
@@ -915,9 +1407,10 @@ static json prune_messages_to_fit(
 
     // Step 1b: Evict oldest intermediate tool/tool-call messages BEFORE evicting substantive user/assistant turns
     while (test_prompt.size() > target_tokens && recent_protect_start > preserve_count) {
+        const size_t active_start = calc_active_turn_start(pruned);
         size_t evict_idx = std::string::npos;
         for (size_t i = preserve_count; i < recent_protect_start; i++) {
-            if (is_protected_summary_msg(pruned[i])) continue;
+            if (i == active_start || is_protected_summary_msg(pruned[i])) continue;
             std::string r = pruned[i].value("role", "");
             if (r == "tool" || r == "function" || (r == "assistant" && pruned[i].contains("tool_calls"))) {
                 evict_idx = i;
@@ -928,12 +1421,13 @@ static json prune_messages_to_fit(
         record_tool_breadcrumbs(pruned[evict_idx]);
         pruned.erase(evict_idx);
         recent_protect_start = calc_recent_protect_start(pruned);
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
     }
     if (!evicted_breadcrumbs.empty() || !evicted_finding_notes.empty()) {
         inject_breadcrumbs_if_any();
+        condense_orphaned_initial_goal_if_needed();
         recent_protect_start = calc_recent_protect_start(pruned);
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
     }
 
     if (test_prompt.size() <= target_tokens) {
@@ -967,7 +1461,7 @@ static json prune_messages_to_fit(
         } else {
             pruned[largest_idx]["content"] = content.substr(0, keep_len);
         }
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
     }
 
     if (test_prompt.size() <= target_tokens) {
@@ -976,11 +1470,13 @@ static json prune_messages_to_fit(
         return pruned;
     }
 
-    // Step 1d: Evict oldest intermediate turns if still over budget (NEVER evict <security_audit_protocol> or the protected summary block; harvest assistant notes first!)
+    // Step 1d: Evict oldest intermediate turns if still over budget (NEVER evict the active user turn + its multimodal attachments,
+    // <security_audit_protocol>, or the protected summary block; harvest assistant notes first!)
     while (recent_protect_start > preserve_count && pruned.size() > preserve_count + 2) {
+        const size_t active_start = calc_active_turn_start(pruned);
         size_t evict_pos = std::string::npos;
         for (size_t i = preserve_count; i < recent_protect_start; ++i) {
-            if (is_protected_summary_msg(pruned[i])) continue;
+            if (i == active_start || is_protected_summary_msg(pruned[i])) continue;
             if (pruned[i].value("role", "") == "user" &&
                 get_message_content_string(pruned[i]).find("<security_audit_protocol>") != std::string::npos) {
                 continue;
@@ -991,11 +1487,13 @@ static json prune_messages_to_fit(
         if (evict_pos == std::string::npos) break;
         record_tool_breadcrumbs(pruned[evict_pos]);
         pruned.erase(evict_pos);
+        condense_orphaned_initial_goal_if_needed();
         recent_protect_start = calc_recent_protect_start(pruned);
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
         if (test_prompt.size() <= target_tokens) {
             inject_breadcrumbs_if_any();
-            test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+            condense_orphaned_initial_goal_if_needed();
+            test_prompt = measure_prompt(pruned);
             if (test_prompt.size() <= target_tokens) {
                 LOG_INFO("[Context] Pruning complete via old-turn eviction (notes preserved): retained %zu messages, prompt length %zu / %d (target %zu)",
                          pruned.size(), test_prompt.size(), max_allowed_tokens, target_tokens);
@@ -1005,8 +1503,9 @@ static json prune_messages_to_fit(
     }
     if (!evicted_breadcrumbs.empty() || !evicted_finding_notes.empty()) {
         inject_breadcrumbs_if_any();
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
     }
+    condense_orphaned_initial_goal_if_needed();
+    test_prompt = measure_prompt(pruned);
     if (test_prompt.size() <= (size_t)max_allowed_tokens) {
         LOG_INFO("[Context] Pruning complete via old-turn eviction (notes preserved): retained %zu messages, prompt length %zu / %d",
                  pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1043,12 +1542,13 @@ static json prune_messages_to_fit(
         return std::max(preserve_count, active_start);
     };
 
-    // Step 1e-A: Evict older recent rounds (between preserve_count and newest_round_start) BEFORE ever truncating the brand-new tool output!
+    // Step 1e-A: Evict older recent rounds (between preserve_count and newest_round_start, NEVER evicting active_start) BEFORE ever truncating the brand-new tool output!
     while (test_prompt.size() > (size_t)max_allowed_tokens) {
+        const size_t active_start = calc_active_turn_start(pruned);
         size_t newest_start = calc_newest_single_round_start(pruned);
         size_t evict_pos = std::string::npos;
         for (size_t i = preserve_count; i < newest_start; ++i) {
-            if (is_protected_summary_msg(pruned[i])) continue;
+            if (i == active_start || is_protected_summary_msg(pruned[i])) continue;
             if (pruned[i].value("role", "") == "user" &&
                 get_message_content_string(pruned[i]).find("<security_audit_protocol>") != std::string::npos) {
                 continue;
@@ -1060,7 +1560,8 @@ static json prune_messages_to_fit(
         record_tool_breadcrumbs(pruned[evict_pos]);
         pruned.erase(evict_pos);
         inject_breadcrumbs_if_any();
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        condense_orphaned_initial_goal_if_needed();
+        test_prompt = measure_prompt(pruned);
         if (test_prompt.size() <= (size_t)max_allowed_tokens) {
             LOG_INFO("[Context] Pruning complete by preserving newest round verbatim: retained %zu messages, prompt length %zu / %d",
                      pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1114,7 +1615,7 @@ static json prune_messages_to_fit(
         } else {
             pruned[largest_idx]["content"] = kept + "\n[... Tool content truncated to fit context window ...]\n";
         }
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
     }
 
     if (test_prompt.size() <= (size_t)max_allowed_tokens) {
@@ -1123,18 +1624,41 @@ static json prune_messages_to_fit(
         return pruned;
     }
 
-    // Step 2a: Strip any remaining `reasoning_content` scratchpads BEFORE evicting the latest assistant code or initial goal!
+    // Step 2a: Strip older remaining `reasoning_content` scratchpads BEFORE evicting the latest assistant code or initial goal,
+    // while keeping a compact <=260-char tail on the single latest active-turn assistant round for thinking models so pruning
+    // never turns every active-turn round into `<think></think>`.
     if (test_prompt.size() > (size_t)max_allowed_tokens) {
+        const size_t active_start_2a = calc_active_turn_start(pruned);
+        size_t latest_active_rc_idx = std::string::npos;
+        if (enable_thinking && !engine.cfg_.is_nemotron()) {
+            for (size_t i = active_start_2a + 1; i < pruned.size(); ++i) {
+                if (pruned[i].value("role", "") == "assistant" &&
+                    pruned[i].contains("reasoning_content") && pruned[i]["reasoning_content"].is_string() &&
+                    !pruned[i]["reasoning_content"].get<std::string>().empty()) {
+                    latest_active_rc_idx = i;
+                }
+            }
+        }
         bool stripped_any_reasoning = false;
         for (size_t i = 0; i < pruned.size(); ++i) {
             if (pruned[i].contains("reasoning_content") && pruned[i]["reasoning_content"].is_string() &&
                 !pruned[i]["reasoning_content"].get<std::string>().empty()) {
-                pruned[i].erase("reasoning_content");
-                stripped_any_reasoning = true;
+                if (i == latest_active_rc_idx) {
+                    const std::string& rc_s = pruned[i]["reasoning_content"].get_ref<const std::string&>();
+                    if (rc_s.size() > 260) {
+                        size_t cut = rc_s.size() - 240;
+                        while (cut < rc_s.size() && (static_cast<unsigned char>(rc_s[cut]) & 0xC0) == 0x80) ++cut;
+                        pruned[i]["reasoning_content"] = "... " + rc_s.substr(cut);
+                        stripped_any_reasoning = true;
+                    }
+                } else {
+                    pruned[i].erase("reasoning_content");
+                    stripped_any_reasoning = true;
+                }
             }
         }
         if (stripped_any_reasoning) {
-            test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+            test_prompt = measure_prompt(pruned);
             if (test_prompt.size() <= (size_t)max_allowed_tokens) {
                 LOG_INFO("[Context] Pruning complete (stripped finished reasoning_content): retained %zu messages, prompt length %zu / %d",
                          pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1208,7 +1732,7 @@ static json prune_messages_to_fit(
         if (has_fn_obj) tc_obj["function"]["arguments"] = compacted_args;
         else tc_obj["arguments"] = compacted_args;
 
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
         if (test_prompt.size() <= (size_t)max_allowed_tokens) {
             LOG_INFO("[Context] Pruning complete via bulky tool_calls argument compaction: retained %zu messages, prompt length %zu / %d",
                      pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1216,8 +1740,18 @@ static json prune_messages_to_fit(
         }
     }
     while (pruned.size() > preserve_count + 2 && calc_newest_single_round_start(pruned) > preserve_count) {
-        pruned.erase(preserve_count);
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        const size_t active_start = calc_active_turn_start(pruned);
+        const size_t newest_start = calc_newest_single_round_start(pruned);
+        size_t evict_pos = std::string::npos;
+        for (size_t i = preserve_count; i < newest_start; ++i) {
+            if (i == active_start) continue;
+            evict_pos = i;
+            break;
+        }
+        if (evict_pos == std::string::npos) break;
+        pruned.erase(evict_pos);
+        condense_orphaned_initial_goal_if_needed();
+        test_prompt = measure_prompt(pruned);
         if (test_prompt.size() <= (size_t)max_allowed_tokens) {
             LOG_INFO("[Context] Pruning complete: retained %zu messages, prompt length %zu / %d",
                      pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1226,15 +1760,15 @@ static json prune_messages_to_fit(
     }
 
     // Step 2c: If still over budget (e.g. initial_user + 11.5K-token prev_assistant + latest_user slightly exceeds 12,288),
-    // first compact a lengthy initial_user header to a short [Project Context] summary so user/assistant alternation stays valid
-    // AND the latest assistant code stays intact!
-    const size_t sys_preserve = (pruned.size() > 0 && pruned[0].value("role", "") == "system") ? 1 : 0;
+    // first compact a lengthy PRIOR initial_user header to a short [Initial Project Goal] summary so user/assistant alternation stays valid
+    // AND the active user prompt + latest assistant code stay intact!
     if (test_prompt.size() > (size_t)max_allowed_tokens && pruned.size() > sys_preserve + 2 &&
+        calc_active_turn_start(pruned) > sys_preserve &&
         pruned[sys_preserve].value("role", "") == "user") {
         std::string init_c = get_message_content_string(pruned[sys_preserve]);
-        if (init_c.size() > 360) {
-            pruned[sys_preserve]["content"] = "[Initial Project Goal]: " + init_c.substr(0, 320) + "...";
-            test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        if (init_c.size() > 360 && init_c.rfind("[Initial Project Goal", 0) != 0) {
+            set_message_text_preserving_images(pruned[sys_preserve], "[Initial Project Goal]: " + init_c.substr(0, 320) + "...");
+            test_prompt = measure_prompt(pruned);
             if (test_prompt.size() <= (size_t)max_allowed_tokens) {
                 LOG_INFO("[Context] Pruning complete (compacted initial user goal): retained %zu messages, prompt length %zu / %d",
                          pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1260,7 +1794,7 @@ static json prune_messages_to_fit(
         } else {
             pruned.erase(sys_preserve);
         }
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
         if (test_prompt.size() <= (size_t)max_allowed_tokens) {
             LOG_INFO("[Context] Pruning complete (evicted old turn pair): retained %zu messages, prompt length %zu / %d",
                      pruned.size(), test_prompt.size(), max_allowed_tokens);
@@ -1291,20 +1825,23 @@ static json prune_messages_to_fit(
             const size_t head_keep = std::min<size_t>(1200, keep_len / 5);
             if (keep_len > head_keep + mid_notice.size() + 200) {
                 size_t tail_keep = keep_len - head_keep - mid_notice.size();
-                pruned[largest_idx]["content"] =
-                    content.substr(0, head_keep) + mid_notice + content.substr(content.size() - tail_keep);
+                set_message_text_preserving_images(
+                    pruned[largest_idx],
+                    content.substr(0, head_keep) + mid_notice + content.substr(content.size() - tail_keep));
             } else {
-                pruned[largest_idx]["content"] = content.substr(content.size() - std::min(content.size(), keep_len));
+                set_message_text_preserving_images(
+                    pruned[largest_idx],
+                    content.substr(content.size() - std::min(content.size(), keep_len)));
             }
         } else {
             std::string notice = "\n[... Content truncated to fit context window ...]\n";
             if (keep_len > notice.size()) {
-                pruned[largest_idx]["content"] = content.substr(0, keep_len - notice.size()) + notice;
+                set_message_text_preserving_images(pruned[largest_idx], content.substr(0, keep_len - notice.size()) + notice);
             } else {
-                pruned[largest_idx]["content"] = notice;
+                set_message_text_preserving_images(pruned[largest_idx], notice);
             }
         }
-        test_prompt = engine.apply_chat_template(pruned, enable_thinking, reasoning_effort, tools);
+        test_prompt = measure_prompt(pruned);
     }
 
     LOG_INFO("[Context] Pruning finished: final prompt length %zu / %d",
@@ -1595,6 +2132,9 @@ private:
             "tool_call",
             "tool_calls",
             "function_call",
+            "function=",
+            "function name=",
+            "function>",
             "\xef\xbd\x9ctool call begin\xef\xbd\x9c",
             "\xef\xbd\x9ctool call end\xef\xbd\x9c",
             "\xef\xbd\x9ctool sep\xef\xbd\x9c",
@@ -1646,6 +2186,8 @@ private:
         if (lower.find("tool call begin") != std::string::npos) return true;
         if (lower.find("dsml") != std::string::npos) return true;
         if (lower.find("function_call") != std::string::npos) return true;
+        if (lower.find("function=") != std::string::npos) return true;
+        if (lower.find("function name=") != std::string::npos) return true;
 
         return false;
     }
@@ -1666,6 +2208,7 @@ private:
         if (lower.find("</|dsml") != std::string::npos) return true;
         if (lower.find("</call>") != std::string::npos) return true;
         if (lower.find("</function_call>") != std::string::npos) return true;
+        if (lower.find("</function>") != std::string::npos) return true;
         return false;
     }
 
@@ -1699,6 +2242,7 @@ private:
             "</tools>",
             "</tool>",
             "</function_call>",
+            "</function>",
             "</call>",
             "<\xef\xbd\x9ctool call end\xef\xbd\x9c>",
             "<|tool call end|>",
@@ -1851,32 +2395,30 @@ static std::string salvage_truncated_write_tool_call_to_markdown(const std::stri
 
 void run_server(MoecherEngine& engine, int port, int default_thinking_budget, int proxy_port, bool enable_forward_proxy, bool enable_system_proxy) {
     load_server_config("server_config.json");
-    // Whenever the server is started, reset temp, repetition penalty, and anti-loop to proper model defaults
-    nlohmann::json rec_sampling = engine.get_model_recommended_sampling();
-    float model_default_temp = rec_sampling.value("temperature", engine.cfg_.default_temperature >= 0.0f ? engine.cfg_.default_temperature : 0.0f);
-    float model_default_rep = rec_sampling.value("repetition_penalty", engine.cfg_.default_repetition_penalty > 0.0f ? engine.cfg_.default_repetition_penalty : 1.00f);
-    std::string model_default_effort = rec_sampling.value("reasoning_effort", !engine.cfg_.default_reasoning_effort.empty() ? engine.cfg_.default_reasoning_effort : std::string("high"));
-    int model_default_budget = (default_thinking_budget > 0)
-        ? default_thinking_budget
-        : rec_sampling.value("thinking_budget", engine.cfg_.default_thinking_budget >= 0 ? engine.cfg_.default_thinking_budget : 0);
-    bool model_thinking_enabled = (model_default_effort != "none" && model_default_effort != "off");
-    bool model_anti_loop = rec_sampling.value("anti_loop", false);
-    g_server_config.temperature = model_default_temp;
-    g_server_config.repetition_penalty = model_default_rep;
-    g_server_config.reasoning_effort = model_default_effort;
-    g_server_config.thinking_budget = model_default_budget >= 0 ? model_default_budget : 0;
-    g_server_config.thinking_enabled = model_thinking_enabled;
+    // Whenever the server is started, initialize dedicated Chat and Agentic sampling profiles from model recommendations
+    const float fb_temp = engine.cfg_.default_temperature >= 0.0f ? engine.cfg_.default_temperature : 0.6f;
+    const float fb_rep = engine.cfg_.default_repetition_penalty > 0.0f ? engine.cfg_.default_repetition_penalty : 1.00f;
+    nlohmann::json rec_chat_sampling = engine.get_model_recommended_sampling(/*agentic_mode=*/false);
+    nlohmann::json rec_agentic_sampling = engine.get_model_recommended_sampling(/*agentic_mode=*/true);
+    g_server_config.chat_profile.init_from_recommended(rec_chat_sampling, default_thinking_budget, fb_temp, fb_rep);
+    g_server_config.agentic_profile.init_from_recommended(rec_agentic_sampling, default_thinking_budget, fb_temp, fb_rep);
+    g_server_config.operational_mode = g_intent_gating ? "chat" : "agentic";
+    g_server_config.intent_gating = g_intent_gating;
+    g_server_config.apply_active_mode_profile();
     g_server_config.max_tokens = 0;
     const bool supports_cpu_exp = engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram());
     g_server_config.cpu_experts = supports_cpu_exp ? engine.default_enable_cpu_experts_ : false;
     engine.enable_cpu_experts_ = g_server_config.cpu_experts;
     engine.default_enable_cpu_experts_ = g_server_config.cpu_experts;
+    const bool model_anti_loop = g_server_config.active_profile().anti_loop;
     engine.enable_anti_loop_ = model_anti_loop;
     engine.default_enable_anti_loop_ = model_anti_loop;
     save_server_config("server_config.json");
-    LOG_INFO("[Config] Reset server parameters on startup to model defaults: temp=%.2f, rep_penalty=%.2f, effort=%s, budget=%d, anti_loop=%s",
-             g_server_config.temperature, g_server_config.repetition_penalty,
-             g_server_config.reasoning_effort.c_str(), g_server_config.thinking_budget,
+    LOG_INFO("[Config] Initialized mode-specific model profiles (active=%s): chat[temp=%.2f, rep=%.2f, effort=%s] | agentic[temp=%.2f, rep=%.2f, effort=%s], budget=%d, anti_loop=%s",
+             g_server_config.operational_mode.c_str(),
+             g_server_config.chat_profile.temperature, g_server_config.chat_profile.repetition_penalty, g_server_config.chat_profile.reasoning_effort.c_str(),
+             g_server_config.agentic_profile.temperature, g_server_config.agentic_profile.repetition_penalty, g_server_config.agentic_profile.reasoning_effort.c_str(),
+             g_server_config.thinking_budget,
              model_anti_loop ? "enabled" : "disabled");
     httplib::Server svr;
     svr.new_task_queue = [] { return new httplib::ThreadPool(32); };
@@ -2117,7 +2659,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
     // ── System Prompt & Tool Configuration Endpoints ────────────────────────
     svr.Get("/api/system/prompt", [&engine](const httplib::Request&, httplib::Response& res) {
-        nlohmann::json rec = engine.get_model_recommended_sampling();
+        nlohmann::json rec_chat = engine.get_model_recommended_sampling(/*agentic_mode=*/false);
+        nlohmann::json rec_agentic = engine.get_model_recommended_sampling(/*agentic_mode=*/true);
+        nlohmann::json rec = g_intent_gating ? rec_chat : rec_agentic;
         json body = {
             {"status", "ok"},
             {"server_instance_id", g_server_instance_id},
@@ -2129,15 +2673,20 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"base_prompt", g_base_system_prompt},
             {"system_prompt", g_current_system_prompt},
             {"active_tools", g_enable_tools ? g_current_active_tools : json::array()},
-            {"temperature", g_server_config.temperature >= 0.0f ? g_server_config.temperature : 1.00f},
-            {"repetition_penalty", g_server_config.repetition_penalty > 0.0f ? g_server_config.repetition_penalty : 1.00f},
-            {"top_p", engine.cfg_.default_top_p > 0.0f ? engine.cfg_.default_top_p : rec.value("top_p", 0.95f)},
-            {"top_k", engine.cfg_.default_top_k > 0 ? engine.cfg_.default_top_k : rec.value("top_k", 1024)},
-            {"min_p", engine.cfg_.default_min_p >= 0.0f ? engine.cfg_.default_min_p : rec.value("min_p", 0.0f)},
+            {"temperature", g_server_config.temperature >= 0.0f ? g_server_config.temperature : rec.value("temperature", 0.6f)},
+            {"repetition_penalty", g_server_config.repetition_penalty > 0.0f ? g_server_config.repetition_penalty : rec.value("repetition_penalty", 1.00f)},
+            {"top_p", rec.value("top_p", engine.cfg_.default_top_p > 0.0f ? engine.cfg_.default_top_p : 0.95f)},
+            {"top_k", rec.value("top_k", engine.cfg_.default_top_k > 0 ? engine.cfg_.default_top_k : 1024)},
+            {"min_p", rec.value("min_p", engine.cfg_.default_min_p >= 0.0f ? engine.cfg_.default_min_p : 0.0f)},
             {"reasoning_effort", g_server_config.reasoning_effort},
             {"thinking_budget", g_server_config.thinking_budget},
             {"thinking_enabled", g_server_config.thinking_enabled},
             {"max_tokens", g_server_config.max_tokens},
+            {"recommended_sampling", rec},
+            {"recommended_sampling_chat", rec_chat},
+            {"recommended_sampling_agentic", rec_agentic},
+            {"chat_profile", g_server_config.chat_profile.to_json()},
+            {"agentic_profile", g_server_config.agentic_profile.to_json()},
             {"anti_loop", engine.default_enable_anti_loop_},
             {"supports_cpu_experts", engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())},
             {"cpu_experts", (engine.cfg_.is_qwen4_exp() || (engine.cfg_.is_qwen4() && !engine.qwen4_family_all_vram())) ? engine.default_enable_cpu_experts_ : false},
@@ -2242,11 +2791,12 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
             if (j.contains("operational_mode") || j.contains("mode") || j.contains("intent_gating")) {
                 std::lock_guard<std::mutex> lock(g_server_config_mutex);
+                const std::string prev_mode = g_server_config.operational_mode;
                 if (j.contains("operational_mode") && j["operational_mode"].is_string()) {
-                    g_server_config.operational_mode = j["operational_mode"].get<std::string>();
+                    g_server_config.operational_mode = (j["operational_mode"].get<std::string>() == "agentic") ? "agentic" : "chat";
                     g_server_config.intent_gating = (g_server_config.operational_mode == "chat");
                 } else if (j.contains("mode") && j["mode"].is_string()) {
-                    g_server_config.operational_mode = j["mode"].get<std::string>();
+                    g_server_config.operational_mode = (j["mode"].get<std::string>() == "agentic") ? "agentic" : "chat";
                     g_server_config.intent_gating = (g_server_config.operational_mode == "chat");
                 }
                 if (j.contains("intent_gating") && j["intent_gating"].is_boolean()) {
@@ -2254,6 +2804,34 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     g_server_config.operational_mode = g_server_config.intent_gating ? "chat" : "agentic";
                 }
                 g_intent_gating = g_server_config.intent_gating;
+                if (g_server_config.operational_mode != prev_mode) {
+                    g_server_config.apply_active_mode_profile();
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_server_config_mutex);
+                auto& prof = g_server_config.active_profile();
+                if (j.contains("temperature") && j["temperature"].is_number()) {
+                    g_server_config.temperature = j["temperature"].get<float>();
+                    prof.temperature = g_server_config.temperature;
+                }
+                if (j.contains("repetition_penalty") && j["repetition_penalty"].is_number()) {
+                    g_server_config.repetition_penalty = j["repetition_penalty"].get<float>();
+                    prof.repetition_penalty = g_server_config.repetition_penalty;
+                }
+                if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
+                    g_server_config.reasoning_effort = j["reasoning_effort"].get<std::string>();
+                    prof.reasoning_effort = g_server_config.reasoning_effort;
+                }
+                if (j.contains("thinking_budget") && j["thinking_budget"].is_number_integer()) {
+                    g_server_config.thinking_budget = j["thinking_budget"].get<int>();
+                    prof.thinking_budget = g_server_config.thinking_budget;
+                }
+                if (j.contains("thinking_enabled") && j["thinking_enabled"].is_boolean()) {
+                    g_server_config.thinking_enabled = j["thinking_enabled"].get<bool>();
+                    prof.thinking_enabled = g_server_config.thinking_enabled;
+                }
             }
 
             json active_tools = json::array();
@@ -2286,9 +2864,6 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
 
             {
                 std::lock_guard<std::mutex> lock(g_server_config_mutex);
-                if (j.contains("repetition_penalty") && j["repetition_penalty"].is_number()) {
-                    g_server_config.repetition_penalty = j["repetition_penalty"].get<float>();
-                }
                 if (g_enable_tools && active_tools.is_array()) {
                     g_server_config.active_tools.clear();
                     for (const auto& t : active_tools) {
@@ -2309,7 +2884,15 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 {"base_prompt", g_base_system_prompt},
                 {"system_prompt", g_current_system_prompt},
                 {"active_tools", g_enable_tools ? g_current_active_tools : json::array()},
+                {"temperature", g_server_config.temperature},
                 {"repetition_penalty", g_server_config.repetition_penalty > 0.0f ? g_server_config.repetition_penalty : 1.00f},
+                {"reasoning_effort", g_server_config.reasoning_effort},
+                {"thinking_budget", g_server_config.thinking_budget},
+                {"thinking_enabled", g_server_config.thinking_enabled},
+                {"chat_profile", g_server_config.chat_profile.to_json()},
+                {"agentic_profile", g_server_config.agentic_profile.to_json()},
+                {"recommended_sampling_chat", engine.get_model_recommended_sampling(false)},
+                {"recommended_sampling_agentic", engine.get_model_recommended_sampling(true)},
                 {"tokens_count", engine.system_kv_snapshot_.valid ? engine.system_kv_snapshot_.tokens.size() : 0}
             };
             res.set_content(body.dump(), "application/json");
@@ -2414,7 +2997,28 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         ? "MoE Coder (64 Experts)"
                         : "Sparse MoE (11,008 Experts) + MLA Latent Attention")))));
         json sys_res = get_system_resource_telemetry();
-        json rec_sampling = engine.get_model_recommended_sampling();
+        json rec_sampling_chat = engine.get_model_recommended_sampling(/*agentic_mode=*/false);
+        json rec_sampling_agentic = engine.get_model_recommended_sampling(/*agentic_mode=*/true);
+        json rec_sampling = g_intent_gating ? rec_sampling_chat : rec_sampling_agentic;
+        json cloud_rec_chat = {
+            {"temperature", 0.70f},
+            {"top_p", 0.95f},
+            {"repetition_penalty", 1.00f},
+            {"reasoning_effort", "medium"},
+            {"thinking_budget", 0},
+            {"thinking_enabled", true},
+            {"anti_loop", false}
+        };
+        json cloud_rec_agentic = {
+            {"temperature", 0.20f},
+            {"top_p", 0.95f},
+            {"repetition_penalty", 1.00f},
+            {"reasoning_effort", "high"},
+            {"thinking_budget", 0},
+            {"thinking_enabled", true},
+            {"anti_loop", false}
+        };
+        json cloud_rec_active = g_intent_gating ? cloud_rec_chat : cloud_rec_agentic;
         json llm_cfg = moecher::tooling::get_llm_provider_settings();
         std::string active_prov = llm_cfg.value("llm_provider", "local");
         std::string default_sys = engine.get_model_default_system_prompt();
@@ -2435,6 +3039,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"has_vision_delegate", engine.has_vision_delegate()},
             {"default_system_prompt", default_sys},
             {"recommended_sampling", rec_sampling},
+            {"recommended_sampling_chat", rec_sampling_chat},
+            {"recommended_sampling_agentic", rec_sampling_agentic},
             {"active", active_prov == "local"},
             {"configured", true},
             {"resources", sys_res}
@@ -2454,7 +3060,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"has_vision", true},
             {"has_vision_delegate", false},
             {"default_system_prompt", default_sys},
-            {"recommended_sampling", rec_sampling},
+            {"recommended_sampling", cloud_rec_active},
+            {"recommended_sampling_chat", cloud_rec_chat},
+            {"recommended_sampling_agentic", cloud_rec_agentic},
             {"active", (active_prov == "google" || active_prov == "gemini")},
             {"configured", llm_cfg.value("gemini_configured", false)},
             {"resources", sys_res}
@@ -2474,7 +3082,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"has_vision", true},
             {"has_vision_delegate", false},
             {"default_system_prompt", default_sys},
-            {"recommended_sampling", rec_sampling},
+            {"recommended_sampling", cloud_rec_active},
+            {"recommended_sampling_chat", cloud_rec_chat},
+            {"recommended_sampling_agentic", cloud_rec_agentic},
             {"active", (active_prov == "claude" || active_prov == "anthropic")},
             {"configured", llm_cfg.value("claude_configured", false)},
             {"resources", sys_res}
@@ -2494,7 +3104,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"has_vision", true},
             {"has_vision_delegate", false},
             {"default_system_prompt", default_sys},
-            {"recommended_sampling", rec_sampling},
+            {"recommended_sampling", cloud_rec_active},
+            {"recommended_sampling_chat", cloud_rec_chat},
+            {"recommended_sampling_agentic", cloud_rec_agentic},
             {"active", active_prov == "openai"},
             {"configured", llm_cfg.value("openai_configured", false)},
             {"resources", sys_res}
@@ -2506,6 +3118,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"local_model", model_entry},
             {"llm_providers", llm_cfg},
             {"recommended_sampling", rec_sampling},
+            {"recommended_sampling_chat", rec_sampling_chat},
+            {"recommended_sampling_agentic", rec_sampling_agentic},
             {"resources", sys_res}
         };
         res.set_content(body.dump(), "application/json");
@@ -2528,7 +3142,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         ? "MoE Coder (64 Experts)"
                         : "Sparse MoE (11,008 Experts) + MLA Latent Attention")))));
         json sys_res = get_system_resource_telemetry();
-        json rec_sampling = engine.get_model_recommended_sampling();
+        json rec_sampling_chat = engine.get_model_recommended_sampling(/*agentic_mode=*/false);
+        json rec_sampling_agentic = engine.get_model_recommended_sampling(/*agentic_mode=*/true);
+        json rec_sampling = g_intent_gating ? rec_sampling_chat : rec_sampling_agentic;
         json llm_cfg = moecher::tooling::get_llm_provider_settings();
         json body = {
             {"id", model_id},
@@ -2542,6 +3158,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"has_vision_delegate", engine.has_vision_delegate()},
             {"default_system_prompt", engine.get_model_default_system_prompt()},
             {"recommended_sampling", rec_sampling},
+            {"recommended_sampling_chat", rec_sampling_chat},
+            {"recommended_sampling_agentic", rec_sampling_agentic},
             {"active", true},
             {"llm_providers", llm_cfg},
             {"resources", sys_res},
@@ -2748,24 +3366,39 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             }
 
             auto& messages = request["messages"];
-            nlohmann::json rec = engine.get_model_recommended_sampling();
-            float default_temp = (engine.cfg_.default_temperature >= 0.0f) ? engine.cfg_.default_temperature : rec.value("temperature", 1.0f);
+            bool prelim_intent_gating = g_intent_gating;
+            if (request.contains("mode") && request["mode"].is_string()) {
+                prelim_intent_gating = (request["mode"].get<std::string>() == "chat");
+            } else if (request.contains("operational_mode") && request["operational_mode"].is_string()) {
+                prelim_intent_gating = (request["operational_mode"].get<std::string>() == "chat");
+            } else if (request.contains("intent_gating") && request["intent_gating"].is_boolean()) {
+                prelim_intent_gating = request["intent_gating"].get<bool>();
+            }
+            const bool req_agentic_profile = !prelim_intent_gating;
+            nlohmann::json rec = engine.get_model_recommended_sampling(req_agentic_profile);
+            const ModeSamplingProfile active_prof = req_agentic_profile ? g_server_config.agentic_profile : g_server_config.chat_profile;
+            float default_temp = (active_prof.temperature >= 0.0f)
+                ? active_prof.temperature
+                : rec.value("temperature", engine.cfg_.default_temperature >= 0.0f ? engine.cfg_.default_temperature : 0.6f);
             float temperature = request.value("temperature", default_temp);
-            float default_top_p = (engine.cfg_.default_top_p > 0.0f) ? engine.cfg_.default_top_p : rec.value("top_p", 0.95f);
+            float default_top_p = rec.value("top_p", (engine.cfg_.default_top_p > 0.0f) ? engine.cfg_.default_top_p : 0.95f);
             float top_p = request.value("top_p", default_top_p);
-            float default_min_p = (engine.cfg_.default_min_p >= 0.0f) ? engine.cfg_.default_min_p : (engine.cfg_.is_deepseek() ? 0.0f : 0.05f);
+            float default_min_p = rec.value("min_p", (engine.cfg_.default_min_p >= 0.0f) ? engine.cfg_.default_min_p : (engine.cfg_.is_deepseek() ? 0.0f : 0.05f));
             float min_p = request.value("min_p", default_min_p);
-            int default_top_k = (engine.cfg_.default_top_k > 0) ? engine.cfg_.default_top_k : rec.value("top_k", 1024);
+            int default_top_k = rec.value("top_k", (engine.cfg_.default_top_k > 0) ? engine.cfg_.default_top_k : 1024);
+            if (default_top_k <= 0) default_top_k = 1024;
             int top_k = request.value("top_k", default_top_k);
+            if (top_k <= 0) top_k = 1024;
             int max_tokens = request.value("max_tokens", 0);
             bool stream = request.value("stream", false);
             float default_rep = (temperature <= 0.0f) ? 1.00f :
-                (g_server_config.repetition_penalty > 0.0f ? g_server_config.repetition_penalty :
-                (engine.cfg_.default_repetition_penalty > 0.0f ? engine.cfg_.default_repetition_penalty :
-                rec.value("repetition_penalty", 1.00f)));
+                (active_prof.repetition_penalty > 0.0f ? active_prof.repetition_penalty :
+                rec.value("repetition_penalty", engine.cfg_.default_repetition_penalty > 0.0f ? engine.cfg_.default_repetition_penalty : 1.00f));
             float repetition_penalty = request.value("repetition_penalty", default_rep);
             const bool has_explicit_presence = request.contains("presence_penalty") && !request["presence_penalty"].is_null();
-            float presence_penalty = has_explicit_presence ? request.value("presence_penalty", 0.0f) : -1.0f;
+            float presence_penalty = has_explicit_presence
+                ? request.value("presence_penalty", 0.0f)
+                : (active_prof.presence_penalty >= 0.0f ? active_prof.presence_penalty : -1.0f);
             float frequency_penalty = request.value("frequency_penalty", 0.0f);
             if (!engine.cfg_.is_qwen4() && repetition_penalty <= 1.0f && ((presence_penalty > 0.0f) || frequency_penalty > 0.0f)) {
                 repetition_penalty = 1.0f + std::max(std::max(0.0f, presence_penalty), frequency_penalty) * 0.1f;
@@ -2790,7 +3423,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     messages.erase(0);
                 }
             }
-            std::string default_effort = !engine.cfg_.default_reasoning_effort.empty() ? engine.cfg_.default_reasoning_effort : rec.value("reasoning_effort", std::string("high"));
+            std::string default_effort = !active_prof.reasoning_effort.empty()
+                ? active_prof.reasoning_effort
+                : rec.value("reasoning_effort", !engine.cfg_.default_reasoning_effort.empty() ? engine.cfg_.default_reasoning_effort : std::string("high"));
             std::string reasoning_effort = request.value("reasoning_effort", default_effort);
             bool enable_thinking = true;
             int max_thinking_tokens = default_thinking_budget;
@@ -2948,9 +3583,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         } else if (t.contains("name")) {
                             tname = t["name"].get<std::string>();
                         }
-                        if (tname == "write_file" || tname == "edit_file") {
+                        if (tname == "write_file" || tname == "edit_file" || tname == "inspect_live_preview") {
                             removed_any = true;
-                            continue; // Withhold filesystem modification tools unless explicitly requested
+                            continue; // Withhold filesystem/preview modification & probe tools unless explicitly requested
                         }
                         filtered_tools.push_back(t);
                     }
@@ -3141,7 +3776,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 }
             }
 
-            if (!is_external_provider && (req_has_image || had_image_originally) && !request.contains("enable_thinking") && !request.contains("thinking") && !request.contains("reasoning_effort")) {
+            if (!is_external_provider && !engine.cfg_.is_qwen4() && (req_has_image || had_image_originally) && !request.contains("enable_thinking") && !request.contains("thinking") && !request.contains("reasoning_effort")) {
                 enable_thinking = false;
                 max_thinking_tokens = 0;
             }
@@ -3177,8 +3812,23 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                          lower_up.find("online") != std::string::npos || lower_up.find("internet") != std::string::npos ||
                          lower_up.find("cerca") != std::string::npos || lower_up.find("price") != std::string::npos ||
                          lower_up.find("prezzo") != std::string::npos || lower_up.find("news") != std::string::npos);
+                    bool has_active_workspace_session = false;
+                    for (const auto& hm : messages) {
+                        if (hm.value("role", "") == "assistant" && hm.contains("tool_calls") && hm["tool_calls"].is_array()) {
+                            for (const auto& htc : hm["tool_calls"]) {
+                                std::string hfn = htc.value("function", json::object()).value("name", "");
+                                if (hfn == "write_file" || hfn == "edit_file" || hfn == "read_file" ||
+                                    hfn == "search_files" || hfn == "list_directory" || hfn == "inspect_live_preview" ||
+                                    hfn == "execute_command") {
+                                    has_active_workspace_session = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (has_active_workspace_session) break;
+                    }
                     bool wants_local_fs =
-                        (explicit_fs_write || lower_up.find("read_file") != std::string::npos ||
+                        (has_active_workspace_session || explicit_fs_write || lower_up.find("read_file") != std::string::npos ||
                          lower_up.find("workspace") != std::string::npos || lower_up.find("repository") != std::string::npos ||
                          lower_up.find("codebase") != std::string::npos || lower_up.find("execute_command") != std::string::npos ||
                          lower_up.find("terminal") != std::string::npos);
@@ -3288,7 +3938,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 const int auto_audit_rounds = (engine.cfg_.max_seq_len <= 8192) ? 45 : ((engine.cfg_.max_seq_len <= 20480) ? 100 : 140);
                 req_max_tool_rounds = std::max(req_max_tool_rounds, auto_audit_rounds);
                 // Keep thinking active across audit exploration rounds (disabled on synthesis_only so final Markdown never leaks <think> monologue)
-                if (!synthesis_only && !req_has_image) {
+                if (!synthesis_only && (!req_has_image || engine.cfg_.is_qwen4())) {
                     enable_thinking = true;
                     if (reasoning_effort == "none" || reasoning_effort.empty()) {
                         reasoning_effort = "high";
@@ -3543,21 +4193,25 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                     is_greeting = is_conversational_greeting(last_m["content"].get<std::string>());
                                 }
                             }
-                            bool req_thinking = enable_thinking && (!conv_has_image || is_external_provider) && !is_greeting;
+                            bool req_thinking = enable_thinking && (!conv_has_image || is_external_provider || engine.cfg_.is_qwen4()) && !is_greeting;
                             int req_thinking_tokens = req_thinking ? max_thinking_tokens : 0;
-                            bool eff_bypass_prefix_cache = bypass_prefix_cache || had_image_originally;
+                            bool eff_bypass_prefix_cache = bypass_prefix_cache || (had_image_originally && !engine.cfg_.is_qwen4());
 
                             std::vector<int> prompt;
                             bool is_continuation = false;
                             MultimodalPrompt mm_prompt;
                             const __nv_bfloat16* d_vis_out = nullptr;
                             if (!is_external_provider) {
-                                if (round == 0) {
-                                    is_continuation = check_and_build_continuation(engine, current_messages, s_last_conv_messages, req_thinking, reasoning_effort, prompt, had_image_originally);
+                                if (round == 0 && !eff_bypass_prefix_cache) {
+                                    json aligned_conv;
+                                    is_continuation = check_and_build_continuation(engine, current_messages, s_last_conv_messages, req_thinking, reasoning_effort, prompt, had_image_originally, &aligned_conv);
                                     if (is_continuation && prompt.size() > (size_t)max_allowed_prompt) {
                                         LOG_WARN("[Context] Continuation prompt length (%zu) exceeds context budget (%d). Forcing sliding-window pruning.",
                                                  prompt.size(), max_allowed_prompt);
                                         is_continuation = false;
+                                    }
+                                    if (is_continuation && !aligned_conv.empty()) {
+                                        current_messages = std::move(aligned_conv);
                                     }
                                 } else if (round > 0 && !round_new_tool_msgs.empty()) {
                                     prompt = build_continuation_prompt(engine, round_new_tool_msgs, req_thinking, reasoning_effort);
@@ -3897,7 +4551,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                 sink.write(sse_intro.data(), sse_intro.size());
                             }
 
-                            if (!do_server_exec) {
+                            const bool has_browser_only_tool = std::any_of(round_tool_calls.begin(), round_tool_calls.end(), [](const auto& tc) {
+                                return tc.name == "inspect_live_preview" || tc.name == "create_3d_model" || tc.name == "model_3d";
+                            });
+                            if (!do_server_exec || has_browser_only_tool) {
                                 final_finish_reason = "tool_calls";
                                 last_completed_content = clean_content;
                                 json tc_arr = json::array();
@@ -4700,9 +5357,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                             is_greeting = is_conversational_greeting(last_m["content"].get<std::string>());
                         }
                     }
-                    bool req_thinking = enable_thinking && (!conv_has_image || is_external_provider) && !is_greeting;
+                    bool req_thinking = enable_thinking && (!conv_has_image || is_external_provider || engine.cfg_.is_qwen4()) && !is_greeting;
                     int req_thinking_tokens = req_thinking ? max_thinking_tokens : 0;
-                    bool eff_bypass_prefix_cache = bypass_prefix_cache || had_image_originally;
+                    bool eff_bypass_prefix_cache = bypass_prefix_cache || (had_image_originally && !engine.cfg_.is_qwen4());
 
                     std::string response_text;
                     if (is_external_provider) {
@@ -4739,13 +5396,17 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     } else {
                         std::vector<int> prompt;
                         bool is_continuation = false;
-                        if (round == 0) {
+                        if (round == 0 && !eff_bypass_prefix_cache) {
                             std::lock_guard<std::mutex> lock(g_engine_mutex);
-                            is_continuation = check_and_build_continuation(engine, current_messages, s_last_conv_messages, req_thinking, reasoning_effort, prompt, had_image_originally);
+                            json aligned_conv;
+                            is_continuation = check_and_build_continuation(engine, current_messages, s_last_conv_messages, req_thinking, reasoning_effort, prompt, had_image_originally, &aligned_conv);
                             if (is_continuation && prompt.size() > (size_t)max_allowed_prompt) {
                                 LOG_WARN("[Context] Continuation prompt length (%zu) exceeds context budget (%d). Forcing sliding-window pruning.",
                                          prompt.size(), max_allowed_prompt);
                                 is_continuation = false;
+                            }
+                            if (is_continuation && !aligned_conv.empty()) {
+                                current_messages = std::move(aligned_conv);
                             }
                         } else if (round > 0 && !round_new_tool_msgs.empty()) {
                             std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -4904,7 +5565,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                     emitted_tool_calls = round_tool_calls;
                     final_response_text = clean_content;
 
-                    if (!do_server_exec) {
+                    const bool has_browser_only_tool = std::any_of(round_tool_calls.begin(), round_tool_calls.end(), [](const auto& tc) {
+                        return tc.name == "inspect_live_preview" || tc.name == "create_3d_model" || tc.name == "model_3d";
+                    });
+                    if (!do_server_exec || has_browser_only_tool) {
                         finish_reason = "tool_calls";
                         json tc_json_arr = json::array();
                         for (const auto& tc : round_tool_calls) {

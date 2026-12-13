@@ -1262,12 +1262,28 @@
         return "";
     }
 
-    nlohmann::json get_recommended_sampling_deepseek_v4() const {
+    nlohmann::json get_recommended_sampling_deepseek_v4(bool agentic_mode = false) const {
+        if (agentic_mode) {
+            return {
+                {"temperature", 0.0f},
+                {"top_p", 1.0f},
+                {"min_p", 0.0f},
+                {"repetition_penalty", 1.0f},
+                {"reasoning_effort", "high"},
+                {"thinking_budget", 0},
+                {"thinking_enabled", true},
+                {"anti_loop", false}
+            };
+        }
         return {
-            {"temperature", 0.0f},
+            {"temperature", 0.30f},
+            {"top_p", 0.95f},
+            {"top_k", 40},
+            {"min_p", 0.0f},
             {"repetition_penalty", 1.0f},
             {"reasoning_effort", "high"},
             {"thinking_budget", 0},
+            {"thinking_enabled", true},
             {"anti_loop", false}
         };
     }

@@ -929,6 +929,25 @@ json resolve_canonical_tools(const json& tools_input) {
                 }}
             }}
         }},
+        {"inspect_live_preview", {
+            {"type", "function"},
+            {"function", {
+                {"name", "inspect_live_preview"},
+                {"description", "Inspect live runtime state, console logs/warnings, DOM elements, and simulate user interactions (click, key press/hold, input, frame wait) inside the Live Browser & WebGL2 Preview iframe. Use this to verify interactive behavior or inspect live JS variables/values when debugging web/HTML/Canvas/WebGL apps."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}, {"description", "Optional workspace .html file path to load into Live Preview if not already active."}}},
+                        {"actions", {
+                            {"type", "array"},
+                            {"description", "Optional ordered UI interactions to perform before evaluating expression, e.g. [{\"type\":\"click\",\"selector\":\"#start\"}, {\"type\":\"key\",\"key\":\"ArrowUp\",\"duration_ms\":250}, {\"type\":\"wait\",\"duration_ms\":200}]."},
+                            {"items", {{"type", "object"}}}
+                        }},
+                        {"expression", {{"type", "string"}, {"description", "Optional JavaScript expression evaluated in the live preview global scope to inspect runtime variables, DOM state, or computed values (NaN/Infinity/undefined are preserved explicitly)."}}}
+                    }}
+                }}
+            }}
+        }},
         {"execute_command", {
             {"type", "function"},
             {"function", {
@@ -988,7 +1007,7 @@ json resolve_canonical_tools(const json& tools_input) {
         std::string s = tools_input.get<std::string>();
         if (s == "default" || s == "all") {
             json arr = json::array();
-            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "execute_command"};
+            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"};
             for (const auto& name : default_order) {
                 if (name == "execute_command" && (!g_server_exec
 #ifndef ENABLE_UNSAFE_HOST_EXEC
@@ -997,7 +1016,7 @@ json resolve_canonical_tools(const json& tools_input) {
                 )) {
                     continue;
                 }
-                if ((name == "write_file" || name == "edit_file") && !g_allow_file_write) {
+                if ((name == "write_file" || name == "edit_file" || name == "inspect_live_preview") && !g_allow_file_write) {
                     continue;
                 }
                 if (CANONICAL_TOOLS.count(name)) arr.push_back(CANONICAL_TOOLS.at(name));
@@ -1096,11 +1115,17 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen,
             "- Only call tools that are listed in the <tools> schema above. Never invoke write_file or edit_file.\n"
             "- When asked to create, write, or generate code, models, HTML, or scripts, output the full code directly in your response inside markdown code blocks (e.g. ```html, ```javascript, ```python).\n\n";
     } else {
+        bool has_inspect_preview = false;
+        for (const auto& item : resolved_tools) {
+            std::string n = item.value("function", json::object()).value("name", "");
+            if (n == "inspect_live_preview") { has_inspect_preview = true; break; }
+        }
         prompt +=
             "## Agentic Engineering Workflow:\n"
-            "- Prefer native in-engine C++ tools (`list_directory`, `search_files`, `read_file`, `write_file`, `edit_file`) over spawning shell commands (`ls`, `grep`, `sed`, `cat`, `python`, `node`).\n"
+            "- Prefer native in-engine tools (`list_directory`, `search_files`, `read_file`, `write_file`, `edit_file`" + std::string(has_inspect_preview ? ", `inspect_live_preview`" : "") + ") over spawning shell commands (`ls`, `grep`, `sed`, `cat`, `python`, `node`).\n"
             "- Once a substantial file (e.g. >300 lines) exists on disk, NEVER rewrite the whole file with `write_file` just to fix 1–5 errors — always apply targeted patches with `edit_file`.\n"
-            "- When asked to build or modify a web page or HTML/WebGL application (e.g. `fluid-simulation.html`), write the complete file with `write_file` (or patch specific lines with `edit_file`). Writing or editing an `.html` file automatically renders it in the Live Browser & WebGL2 Preview and returns real V8 JS & GPU GLSL shader diagnostics directly in the tool result — if it reports 0 errors, summarize immediately without running shell syntax-check scripts! If it reports an error, fix that exact line with `edit_file`.\n\n";
+            "- Writing or editing an `.html` file automatically loads it in the Live Browser & WebGL2 Preview and returns startup JS, console warning/log, & GPU GLSL shader diagnostics (no shell syntax-check scripts needed). Remember that `0 startup exceptions` only means initial load did not throw — when debugging interactive, UI, state, or physics/animation issues" + std::string(has_inspect_preview ? ", use `inspect_live_preview` to simulate user input (`click`, `key`, `wait`) and inspect live runtime variables/DOM state before claiming the bug is fixed" : ", verify the actual runtime behavior") + ".\n"
+            "- Never mask `NaN`, null, or runtime logic errors with silent state-reset sanitizers or empty `catch {}` blocks that hide broken math or state transitions; inspect the actual offending expression and fix the root cause.\n\n";
     }
 
     bool has_fs_or_exec = false;
@@ -1119,7 +1144,7 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen,
         prompt += "## Tool Usage Instructions:\n";
         if (has_fetch_or_search) {
             prompt +=
-                "- When the user shares an `http://` or `https://` URL (including GitHub/GitLab repository links) or asks you to check, open, read, or inspect a link/repo, invoke `fetch_url` immediately on that URL.\n"
+                "- When the user shares an `http://` or `https://` URL (including GitHub/GitLab repository links) or asks you to check, open, read, or inspect a link/repo, invoke `fetch_url` immediately on that URL (do NOT call `fetch_url` on library/CDN `<script src=...>` or `<link href=...>` URLs supplied only as code dependencies to embed in HTML).\n"
                 "- NEVER reply with a text-only promise (such as \"Let me check that repo!\" or \"I'll take a look right now!\") without emitting the `<tool_call>` block in that exact same message.\n";
         }
         if (has_fs_or_exec) {

@@ -1731,13 +1731,27 @@
         return "You are a helpful assistant.";
     }
 
-    nlohmann::json get_recommended_sampling_deepseek_v41() const {
+    nlohmann::json get_recommended_sampling_deepseek_v41(bool agentic_mode = false) const {
+        if (agentic_mode) {
+            return {
+                {"temperature", 0.60f},
+                {"top_p", 0.95f},
+                {"top_k", 40},
+                {"min_p", 0.00f},
+                {"repetition_penalty", 1.0f},
+                {"reasoning_effort", "high"},
+                {"thinking_budget", 0},
+                {"thinking_enabled", true},
+                {"anti_loop", false}
+            };
+        }
         return {
             {"temperature", 1.0f},
             {"top_p", 1.0f},
             {"repetition_penalty", 1.0f},
             {"reasoning_effort", "high"},
             {"thinking_budget", 0},
+            {"thinking_enabled", true},
             {"anti_loop", false}
         };
     }

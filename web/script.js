@@ -23,7 +23,7 @@ function promptForMoecherServerApiKey() {
             );
             const clean = (entered || '').trim();
             if (clean) {
-                try { localStorage.setItem('moecher_server_api_key', clean); } catch (e) {}
+                try { localStorage.setItem('moecher_server_api_key', clean); } catch (e) { }
             }
             _pendingApiKeyPromptPromise = null;
             resolve(clean);
@@ -35,7 +35,7 @@ function promptForMoecherServerApiKey() {
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__moecherFetchWrapped) {
     window.__moecherFetchWrapped = true;
     const _nativeFetch = window.fetch.bind(window);
-    window.fetch = async function(input, init) {
+    window.fetch = async function (input, init) {
         let urlStr = '';
         if (typeof input === 'string') urlStr = input;
         else if (input && typeof input.url === 'string') urlStr = input.url;
@@ -49,7 +49,7 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !wind
             try {
                 const base = getApiBase();
                 if (base && urlStr.startsWith(base)) isBackendReq = true;
-            } catch (e) {}
+            } catch (e) { }
         }
 
         if (!isBackendReq) {
@@ -72,6 +72,28 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !wind
         };
 
         let resp = await _nativeFetch(input, buildInit());
+        if (resp.status === 403 && !(input && input.body && typeof input.body.getReader === 'function')) {
+            // If moecher.exe was restarted while this tab stayed open, refresh the rotated same-origin CSRF meta token once and retry
+            try {
+                const shellResp = await _nativeFetch('/', { method: 'GET', cache: 'no-store', credentials: 'same-origin' });
+                if (shellResp.ok) {
+                    const shellHtml = await shellResp.text();
+                    const m = shellHtml.match(/<meta\s+name=["']moecher-csrf["']\s+content=["']([^"']+)["']/i);
+                    if (m && m[1] && m[1] !== getMoecherCsrfToken()) {
+                        let metaEl = document.querySelector('meta[name="moecher-csrf"]');
+                        if (!metaEl) {
+                            metaEl = document.createElement('meta');
+                            metaEl.setAttribute('name', 'moecher-csrf');
+                            document.head.appendChild(metaEl);
+                        }
+                        metaEl.setAttribute('content', m[1]);
+                        const retryInit = buildInit();
+                        retryInit.headers.set('X-Moecher-CSRF', m[1]);
+                        resp = await _nativeFetch(input, retryInit);
+                    }
+                }
+            } catch (_) { }
+        }
         if (resp.status === 401 && !(input && input.body && typeof input.body.getReader === 'function')) {
             const newKey = await promptForMoecherServerApiKey();
             if (newKey) {
@@ -304,143 +326,264 @@ function stopGeneration() {
     fetch(apiUrl, { method: 'POST' }).catch(() => { });
 }
 
-if (tempSlider && tempVal) {
+// ════════════════════════════════════════════════════════════════════════════════
+//  Mode-Specific (Chat vs. Agentic/Coding) Per-Model Sampling Profiles
+// ════════════════════════════════════════════════════════════════════════════════
+const MODE_SAMPLING_STORAGE_KEY = 'moecher_mode_sampling_v1';
+
+function getActiveSamplingModelKey() {
+    const prov = (typeof currentLlmProvider === 'string' && currentLlmProvider) ? currentLlmProvider : 'local';
+    const mid = (typeof currentModelId === 'string' && currentModelId)
+        ? currentModelId.toLowerCase()
+        : ((typeof currentModelData === 'object' && currentModelData && currentModelData.id)
+            ? String(currentModelData.id).toLowerCase()
+            : 'default');
+    return `${prov}:${mid}`;
+}
+
+function getModelModeSamplingPreset(mode, modelData, provider) {
+    const targetMode = (mode === 'agentic') ? 'agentic' : 'chat';
+    const md = (modelData !== undefined) ? modelData : (typeof currentModelData !== 'undefined' ? currentModelData : null);
+    const prov = String(provider || (md && md.provider) || (typeof currentLlmProvider !== 'undefined' ? currentLlmProvider : 'local')).toLowerCase();
+
+    const serverRec = (targetMode === 'agentic')
+        ? (md && md.recommended_sampling_agentic)
+        : (md && md.recommended_sampling_chat);
+    if (serverRec && typeof serverRec === 'object' && serverRec.temperature !== undefined) {
+        return Object.assign({
+            top_p: 0.95,
+            repetition_penalty: 1.00,
+            reasoning_effort: 'high',
+            thinking_budget: 0,
+            thinking_enabled: true,
+            anti_loop: false
+        }, serverRec);
+    }
+
+    // Cloud hybrid providers (Gemini, Claude, OpenAI)
+    if (prov !== 'local') {
+        return (targetMode === 'agentic')
+            ? { temperature: 0.20, top_p: 0.95, repetition_penalty: 1.00, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false }
+            : { temperature: 0.70, top_p: 0.95, repetition_penalty: 1.00, reasoning_effort: 'medium', thinking_budget: 0, thinking_enabled: true, anti_loop: false };
+    }
+
+    const idStr = String((md && md.id) || (typeof currentModelId !== 'undefined' ? currentModelId : '')).toLowerCase();
+    const archStr = String((md && md.architecture) || '').toLowerCase();
+
+    // 1. Qwen4 Family (35B-A3B, 27B, 122B, 9B, 4B)
+    if (idStr.includes('qwen4') || archStr.includes('nextn mtp') || (archStr.includes('gdn') && archStr.includes('qsa') && !idStr.includes('3.8'))) {
+        return (targetMode === 'agentic')
+            ? { temperature: 0.60, top_p: 0.95, top_k: 20, min_p: 0.00, repetition_penalty: 1.00, presence_penalty: 0.00, non_thinking_temperature: 0.45, non_thinking_top_p: 0.80, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false }
+            : { temperature: 1.00, top_p: 0.95, top_k: 20, min_p: 0.00, repetition_penalty: 1.00, presence_penalty: 0.00, non_thinking_temperature: 0.70, non_thinking_top_p: 0.80, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false };
+    }
+    // 2. Qwen 3.5 / Qwen 3.8 Flash-Next
+    if (idStr.includes('qwen') || archStr.includes('deltanet')) {
+        return (targetMode === 'agentic')
+            ? { temperature: 0.35, top_p: 0.90, top_k: 20, min_p: 0.05, repetition_penalty: 1.02, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false }
+            : { temperature: 0.70, top_p: 0.90, top_k: 20, min_p: 0.00, repetition_penalty: 1.05, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false };
+    }
+    // 3. NVIDIA Nemotron-3 (Super / Ultra)
+    if (idStr.includes('nemotron') || archStr.includes('mamba')) {
+        return (targetMode === 'agentic')
+            ? { temperature: 0.35, top_p: 0.95, top_k: 40, min_p: 0.02, repetition_penalty: 1.00, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false }
+            : { temperature: 0.60, top_p: 0.95, top_k: 64, min_p: 0.02, repetition_penalty: 1.00, reasoning_effort: 'medium', thinking_budget: 0, thinking_enabled: true, anti_loop: false };
+    }
+    // 4. DeepSeek-V4.1
+    if (idStr.includes('v4.1') || idStr.includes('v41') || archStr.includes('15,360') || archStr.includes('mega-mhc')) {
+        return (targetMode === 'agentic')
+            ? { temperature: 0.60, top_p: 0.95, top_k: 40, min_p: 0.00, repetition_penalty: 1.00, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false }
+            : { temperature: 1.00, top_p: 1.00, min_p: 0.00, repetition_penalty: 1.00, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false };
+    }
+    // 5. DeepSeek-V4 / V3 / Coder & general fallback
+    return (targetMode === 'agentic')
+        ? { temperature: 0.00, top_p: 1.00, min_p: 0.00, repetition_penalty: 1.00, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false }
+        : { temperature: 0.30, top_p: 0.95, top_k: 40, min_p: 0.00, repetition_penalty: 1.00, reasoning_effort: 'high', thinking_budget: 0, thinking_enabled: true, anti_loop: false };
+}
+
+function loadModeSamplingOverridesMap() {
     try {
-        const savedTemp = localStorage.getItem('moecher_temperature');
-        if (savedTemp !== null) {
-            tempSlider.value = savedTemp;
-            tempVal.textContent = parseFloat(savedTemp).toFixed(1);
-        } else {
-            tempSlider.value = '1.0';
-            tempVal.textContent = '1.0';
+        const raw = localStorage.getItem(MODE_SAMPLING_STORAGE_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') return parsed;
         }
-    } catch(e) {}
+    } catch (_) { }
+    return {};
+}
+
+function getUserModeSamplingOverrides(mode) {
+    const targetMode = (mode === 'agentic') ? 'agentic' : 'chat';
+    const map = loadModeSamplingOverridesMap();
+    const key = `${getActiveSamplingModelKey()}::${targetMode}`;
+    return (map[key] && typeof map[key] === 'object') ? map[key] : {};
+}
+
+function setUserModeSamplingOverride(field, value, mode) {
+    const targetMode = (mode === 'agentic') ? 'agentic' : ((typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') ? 'agentic' : 'chat');
+    const map = loadModeSamplingOverridesMap();
+    const key = `${getActiveSamplingModelKey()}::${targetMode}`;
+    if (!map[key] || typeof map[key] !== 'object') map[key] = {};
+    map[key][field] = value;
+    try {
+        localStorage.setItem(MODE_SAMPLING_STORAGE_KEY, JSON.stringify(map));
+    } catch (_) { }
+    updateModeSamplingBadgeUI(targetMode);
+}
+
+function clearUserModeSamplingOverrides(mode) {
+    const targetMode = (mode === 'agentic') ? 'agentic' : ((typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') ? 'agentic' : 'chat');
+    const map = loadModeSamplingOverridesMap();
+    const key = `${getActiveSamplingModelKey()}::${targetMode}`;
+    delete map[key];
+    try {
+        localStorage.setItem(MODE_SAMPLING_STORAGE_KEY, JSON.stringify(map));
+    } catch (_) { }
+}
+
+function resolveEffectiveModeSampling(mode) {
+    const targetMode = (mode === 'agentic') ? 'agentic' : 'chat';
+    const preset = getModelModeSamplingPreset(targetMode);
+    const overrides = getUserModeSamplingOverrides(targetMode);
+    const eff = Object.assign({}, preset, overrides);
+    if (eff.thinking_enabled === false && preset.non_thinking_temperature !== undefined && overrides.temperature === undefined) {
+        eff.temperature = preset.non_thinking_temperature;
+        if (preset.non_thinking_top_p !== undefined) eff.top_p = preset.non_thinking_top_p;
+        if (preset.non_thinking_presence_penalty !== undefined) eff.presence_penalty = preset.non_thinking_presence_penalty;
+    }
+    return eff;
+}
+
+function updateModeSamplingBadgeUI(mode) {
+    const badge = document.getElementById('mode-sampling-badge');
+    if (!badge) return;
+    const targetMode = (mode === 'agentic') ? 'agentic' : 'chat';
+    const overrides = getUserModeSamplingOverrides(targetMode);
+    const hasCustom = Object.keys(overrides).length > 0;
+    const label = (targetMode === 'agentic') ? 'Agentic / Coding Profile' : 'Chat Mode Profile';
+    badge.textContent = hasCustom ? `${label} (Custom)` : `${label} (Auto)`;
+}
+
+function applyModeSamplingProfileToUI(mode) {
+    const targetMode = (mode === 'agentic') ? 'agentic' : 'chat';
+    const eff = resolveEffectiveModeSampling(targetMode);
+    if (tempSlider) {
+        tempSlider.value = Number(eff.temperature).toFixed(2);
+        if (tempVal) tempVal.textContent = parseFloat(eff.temperature).toFixed(2).replace(/0$/, '');
+    }
+    if (repPenaltySlider) {
+        repPenaltySlider.value = Number(eff.repetition_penalty).toFixed(2);
+        if (repPenaltyVal) repPenaltyVal.textContent = Number(eff.repetition_penalty).toFixed(2);
+    }
+    const thinkOn = eff.thinking_enabled !== false && eff.reasoning_effort !== 'none';
+    if (thinkingEnabled) {
+        thinkingEnabled.checked = thinkOn;
+    }
+    if (reasoningEffort) {
+        if (!thinkOn) {
+            if (eff.reasoning_effort && eff.reasoning_effort !== 'none') {
+                reasoningEffort.dataset.prevEffort = eff.reasoning_effort;
+            }
+            reasoningEffort.value = 'none';
+        } else {
+            reasoningEffort.value = eff.reasoning_effort || 'high';
+        }
+    }
+    if (thinkingBudget) {
+        thinkingBudget.value = String(eff.thinking_budget || 0);
+    }
+    const alEl = document.getElementById('anti-loop-enabled');
+    if (alEl && eff.anti_loop !== undefined) {
+        alEl.checked = !!eff.anti_loop;
+    }
+    updateModeSamplingBadgeUI(targetMode);
+}
+
+const resetModeSamplingBtn = document.getElementById('reset-mode-sampling-btn');
+if (resetModeSamplingBtn) {
+    resetModeSamplingBtn.addEventListener('click', () => {
+        const activeMode = (typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') ? 'agentic' : 'chat';
+        clearUserModeSamplingOverrides(activeMode);
+        applyModeSamplingProfileToUI(activeMode);
+        if (typeof syncOperationalModeWithBackend === 'function') {
+            syncOperationalModeWithBackend(activeMode, true);
+        }
+        if (typeof showToast === 'function') {
+            showToast(`Reset ${activeMode === 'agentic' ? 'Agentic / Coding' : 'Chat'} sampling parameters to model defaults.`, 'info', 2500);
+        }
+    });
+}
+
+if (tempSlider && tempVal) {
+    tempSlider.value = '1.0';
+    tempVal.textContent = '1.0';
     tempSlider.addEventListener('input', (e) => {
-        tempVal.textContent = e.target.value;
-        try { localStorage.setItem('moecher_temperature', e.target.value); } catch(e) {}
+        const v = parseFloat(e.target.value);
+        tempVal.textContent = Number.isFinite(v) ? v.toFixed(2).replace(/0$/, '') : e.target.value;
+        if (Number.isFinite(v)) {
+            setUserModeSamplingOverride('temperature', v);
+        }
     });
 }
 
 const repPenaltySlider = document.getElementById('rep-penalty-slider');
 const repPenaltyVal = document.getElementById('rep-penalty-val');
 if (repPenaltySlider && repPenaltyVal) {
-    try {
-        const savedRep = localStorage.getItem('moecher_repetition_penalty');
-        if (savedRep !== null) {
-            repPenaltySlider.value = savedRep;
-            repPenaltyVal.textContent = parseFloat(savedRep).toFixed(2);
-        } else {
-            repPenaltySlider.value = '1.00';
-            repPenaltyVal.textContent = '1.00';
-        }
-    } catch (e) {}
+    repPenaltySlider.value = '1.00';
+    repPenaltyVal.textContent = '1.00';
 
     repPenaltySlider.addEventListener('input', (e) => {
-        const val = parseFloat(e.target.value).toFixed(2);
+        const num = parseFloat(e.target.value);
+        const val = num.toFixed(2);
         repPenaltyVal.textContent = val;
-        try {
-            localStorage.setItem('moecher_repetition_penalty', val);
-        } catch (e) {}
-    });
-
-    repPenaltySlider.addEventListener('change', (e) => {
-        const val = parseFloat(e.target.value).toFixed(2);
-        try {
-            localStorage.setItem('moecher_repetition_penalty', val);
-        } catch (e) {}
-    });
-}
-
-// Thinking & Reasoning Effort synchronization & localStorage persistence
-try {
-    const savedThinking = localStorage.getItem('moecher_thinking_enabled');
-    if (savedThinking !== null && thinkingEnabled) {
-        thinkingEnabled.checked = (savedThinking === 'true');
-    }
-    const savedEffort = localStorage.getItem('moecher_reasoning_effort');
-    if (savedEffort && reasoningEffort) {
-        reasoningEffort.value = savedEffort;
-    }
-    const savedBudget = localStorage.getItem('moecher_thinking_budget');
-    const hasManualBudget = localStorage.getItem('moecher_thinking_budget_manual') === '1';
-    if (thinkingBudget) {
-        if (hasManualBudget && savedBudget !== null) {
-            thinkingBudget.value = savedBudget;
-        } else {
-            thinkingBudget.value = '0';
-            localStorage.setItem('moecher_thinking_budget', '0');
+        if (Number.isFinite(num)) {
+            setUserModeSamplingOverride('repetition_penalty', num);
         }
-    }
-    if (thinkingEnabled && reasoningEffort) {
-        if (!thinkingEnabled.checked && reasoningEffort.value !== 'none') {
-            reasoningEffort.dataset.prevEffort = reasoningEffort.value;
-            reasoningEffort.value = 'none';
-        } else if (reasoningEffort.value === 'none') {
-            thinkingEnabled.checked = false;
-        }
-    }
-} catch (e) {
-    console.warn('Could not load thinking settings from localStorage', e);
+    });
 }
 
 if (thinkingEnabled) {
     thinkingEnabled.addEventListener('change', (e) => {
         const checked = e.target.checked;
-        localStorage.setItem('moecher_thinking_enabled', String(checked));
+        const activeMode = (typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') ? 'agentic' : 'chat';
+        setUserModeSamplingOverride('thinking_enabled', checked, activeMode);
         if (!checked && reasoningEffort && reasoningEffort.value !== 'none') {
             reasoningEffort.dataset.prevEffort = reasoningEffort.value;
             reasoningEffort.value = 'none';
-            localStorage.setItem('moecher_reasoning_effort', 'none');
+            setUserModeSamplingOverride('reasoning_effort', 'none', activeMode);
         } else if (checked && reasoningEffort && reasoningEffort.value === 'none') {
-            const restored = reasoningEffort.dataset.prevEffort || 'high';
+            const preset = getModelModeSamplingPreset(activeMode);
+            const restored = reasoningEffort.dataset.prevEffort || preset.reasoning_effort || 'high';
             reasoningEffort.value = (restored !== 'none') ? restored : 'high';
-            localStorage.setItem('moecher_reasoning_effort', reasoningEffort.value);
+            setUserModeSamplingOverride('reasoning_effort', reasoningEffort.value, activeMode);
         }
-        const isQw4 = !!(typeof currentModelId === 'string' && currentModelId.toLowerCase().includes('qwen4'));
-        if (isQw4 && tempSlider) {
-            const curT = parseFloat(tempSlider.value);
-            if (!checked && Math.abs(curT - 1.0) < 0.02) {
-                tempSlider.value = '0.70';
-                if (tempVal) tempVal.textContent = '0.70';
-            } else if (checked && Math.abs(curT - 0.7) < 0.02) {
-                tempSlider.value = '1.00';
-                if (tempVal) tempVal.textContent = '1.00';
-            }
-        }
+        applyModeSamplingProfileToUI(activeMode);
     });
 }
 
 if (reasoningEffort) {
     reasoningEffort.addEventListener('change', (e) => {
         const val = e.target.value;
-        localStorage.setItem('moecher_reasoning_effort', val);
+        const activeMode = (typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') ? 'agentic' : 'chat';
+        setUserModeSamplingOverride('reasoning_effort', val, activeMode);
         if (val === 'none') {
+            setUserModeSamplingOverride('thinking_enabled', false, activeMode);
             if (thinkingEnabled && thinkingEnabled.checked) {
                 thinkingEnabled.checked = false;
-                localStorage.setItem('moecher_thinking_enabled', 'false');
             }
         } else {
+            setUserModeSamplingOverride('thinking_enabled', true, activeMode);
             if (thinkingEnabled && !thinkingEnabled.checked) {
                 thinkingEnabled.checked = true;
-                localStorage.setItem('moecher_thinking_enabled', 'true');
-            }
-            if (thinkingBudget && localStorage.getItem('moecher_thinking_budget_manual') !== '1') {
-                thinkingBudget.value = '0';
-                localStorage.setItem('moecher_thinking_budget', '0');
             }
         }
+        applyModeSamplingProfileToUI(activeMode);
     });
 }
 
 if (thinkingBudget) {
     thinkingBudget.addEventListener('input', (e) => {
-        const v = String(e.target.value || '').trim();
-        localStorage.setItem('moecher_thinking_budget', v || '0');
-        if (!v || Number(v) <= 0) {
-            localStorage.removeItem('moecher_thinking_budget_manual');
-        } else {
-            localStorage.setItem('moecher_thinking_budget_manual', '1');
-        }
+        const v = Math.max(0, parseInt(e.target.value, 10) || 0);
+        setUserModeSamplingOverride('thinking_budget', v);
     });
 }
 if (tokensInput) {
@@ -458,16 +601,16 @@ try {
     } else if (cpuExpertsEnabled) {
         cpuExpertsEnabled.checked = true;
     }
-} catch (e) {}
+} catch (e) { }
 if (cpuExpertsEnabled) {
     cpuExpertsEnabled.addEventListener('change', (e) => {
         const val = !!e.target.checked;
-        try { localStorage.setItem('moecher_cpu_experts_enabled', String(val)); } catch (err) {}
+        try { localStorage.setItem('moecher_cpu_experts_enabled', String(val)); } catch (err) { }
         fetch('/api/system/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cpu_experts: val })
-        }).catch(() => {});
+        }).catch(() => { });
     });
 }
 try {
@@ -484,6 +627,7 @@ try {
 if (antiLoopEnabled) {
     antiLoopEnabled.addEventListener('change', (e) => {
         localStorage.setItem('moecher_anti_loop_enabled', String(e.target.checked));
+        setUserModeSamplingOverride('anti_loop', !!e.target.checked);
     });
 }
 
@@ -988,9 +1132,9 @@ function formatTimelineSemanticHtml(rawText) {
         if (m.index > last) out += escapeHtml(rawText.slice(last, m.index));
         const cls = m[1] ? 'sev-fg-safe'
             : m[2] ? 'sev-fg-critical'
-            : m[3] ? 'sev-fg-high'
-            : m[4] ? 'sev-fg-medium'
-            : 'sev-fg-high';
+                : m[3] ? 'sev-fg-high'
+                    : m[4] ? 'sev-fg-medium'
+                        : 'sev-fg-high';
         out += `<span class="${cls}">${escapeHtml(m[0])}</span>`;
         last = tokenRe.lastIndex;
     }
@@ -1010,7 +1154,7 @@ async function fetchSessionsList(event) {
         if (data && Array.isArray(data.sessions)) {
             renderSessionsListUI(data.sessions);
         }
-    } catch (_) {}
+    } catch (_) { }
 }
 
 function renderSessionsListUI(sessions) {
@@ -1105,7 +1249,7 @@ async function deleteSavedSession(sessionId, event) {
         } else {
             fetchSessionsList();
         }
-    } catch (_) {}
+    } catch (_) { }
 }
 
 function appendAuditExportBarDOM(parentEl, sessionId) {
@@ -1235,7 +1379,7 @@ async function loadSavedSession(sessionId) {
                 const roundsArr = (t.assistant && Array.isArray(t.assistant.rounds)) ? t.assistant.rounds : [];
                 const finalTxt = (t.assistant && t.assistant.finalContent) ? t.assistant.finalContent : '';
                 const isInterruptedLast = (ti === currentSessionTurnsUI.length - 1) &&
-                                          (doc.status === 'in_progress' || doc.status === 'interrupted');
+                    (doc.status === 'in_progress' || doc.status === 'interrupted');
                 const savedTurnMode = (doc.is_security_audit || (t.assistant && t.assistant.mode === 'agentic')) ? 'agentic' : 'chat';
                 const tl = createAgenticTimelineDOM(aDiv, isInterruptedLast || !finalTxt, savedTurnMode);
                 if (roundsArr.length > 0) {
@@ -1345,6 +1489,11 @@ function startNewChatSession() {
 
 function clearChat() {
     stopGeneration();
+    if (typeof closePreviewPanel === 'function' && isPreviewOpen) {
+        closePreviewPanel();
+    } else if (typeof unloadPreviewIframeMedia === 'function') {
+        unloadPreviewIframeMedia();
+    }
     currentSessionId = null;
     currentSessionCreatedAt = 0;
     currentSessionTitle = '';
@@ -1500,8 +1649,24 @@ let isMaximized = false;
 let isSettingsOpen = false;
 let isSettingsMaximized = false;
 let currentHtmlCode = '';
+let previewIframeUnloaded = false;
 let consoleLogs = [];
 let activeConsoleFilter = 'all';
+
+function unloadPreviewIframeMedia() {
+    if (!previewIframe) return;
+    try {
+        const win = previewIframe.contentWindow;
+        if (win && win.document) {
+            win.document.querySelectorAll('audio, video').forEach(el => {
+                try { el.pause(); el.src = ''; el.load(); } catch (_) { }
+            });
+        }
+    } catch (_) { }
+    previewIframe.removeAttribute('src');
+    previewIframe.srcdoc = '<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:transparent"></body></html>';
+    previewIframeUnloaded = true;
+}
 
 // Initialize Panel State from localStorage
 function initPreviewPanel() {
@@ -1537,6 +1702,22 @@ function openPreviewPanel() {
     if (resizerHandle) resizerHandle.classList.remove('hidden');
     if (previewToggleBtn) previewToggleBtn.classList.add('active');
     localStorage.setItem('moecher_preview_open', 'true');
+    if (previewIframeUnloaded) {
+        previewIframeUnloaded = false;
+        const restoreHtml = (editorActiveLang === 'html' && previewCodeEditor && previewCodeEditor.value)
+            ? previewCodeEditor.value
+            : currentHtmlCode;
+        if (restoreHtml) {
+            const ytMatch = restoreHtml.match(/(?:youtube-nocookie\.com\/embed\/|youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
+            if (ytMatch && previewIframe && (restoreHtml.includes('youtube-nocookie.com') || restoreHtml.includes('YouTube Video') || restoreHtml.includes('yt-container') || restoreHtml.includes('player'))) {
+                previewIframe.removeAttribute('srcdoc');
+                previewIframe.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share');
+                previewIframe.src = `https://www.youtube-nocookie.com/embed/${ytMatch[1]}?autoplay=1&enablejsapi=1&rel=0`;
+            } else {
+                renderPreviewIframe(restoreHtml);
+            }
+        }
+    }
 }
 
 function closePreviewPanel() {
@@ -1548,6 +1729,7 @@ function closePreviewPanel() {
     }
     if (previewToggleBtn) previewToggleBtn.classList.remove('active');
     localStorage.setItem('moecher_preview_open', 'false');
+    unloadPreviewIframeMedia();
 }
 
 function togglePreviewPanel() {
@@ -1790,6 +1972,7 @@ function loadHtmlIntoPreview(htmlCode, autoSwitchTab = true) {
     if (pTitleEl) pTitleEl.textContent = 'Live Preview';
     const pLogoEl = previewPanel ? previewPanel.querySelector('.preview-logo-icon') : null;
     if (pLogoEl) pLogoEl.textContent = 'web_asset';
+    previewIframeUnloaded = false;
     if (!isPreviewOpen) openPreviewPanel();
 
     if (previewCodeEditor) {
@@ -1941,17 +2124,17 @@ function getTurnHtmlCode(assistantMsgEl, rawText) {
     // Also check if rawText has an embedded ```html ... ``` block or <!DOCTYPE html> ... </html>
     if (rawText && typeof rawText === 'string') {
         const mHtml = rawText.match(/```(?:html|xml)?\s*([\s\S]*?<!DOCTYPE[\s\S]*?)```/i) ||
-                      rawText.match(/```(?:html|xml)?\s*(<html[\s\S]*?)```/i) ||
-                      rawText.match(/```(?:html|xml)\s*([\s\S]*?)```/i);
+            rawText.match(/```(?:html|xml)?\s*(<html[\s\S]*?)```/i) ||
+            rawText.match(/```(?:html|xml)\s*([\s\S]*?)```/i);
         if (mHtml) return mHtml[1].trim();
         const docMatch = rawText.match(/(<!DOCTYPE\s+html[\s\S]*?<\/html>)/i) ||
-                         rawText.match(/(<html[\s\S]*?<\/html>)/i);
+            rawText.match(/(<html[\s\S]*?<\/html>)/i);
         if (docMatch) return docMatch[1].trim();
 
         // Handle unclosed HTML blocks or open <!DOCTYPE documents
         const unclosedHtml = rawText.match(/```(?:html|xml)?\s*(<!DOCTYPE\s+html[\s\S]*)/i) ||
-                             rawText.match(/```(?:html|xml)?\s*(<html[\s\S]*)/i) ||
-                             rawText.match(/(<!DOCTYPE\s+html[\s\S]*)/i);
+            rawText.match(/```(?:html|xml)?\s*(<html[\s\S]*)/i) ||
+            rawText.match(/(<!DOCTYPE\s+html[\s\S]*)/i);
         if (unclosedHtml) {
             let extracted = unclosedHtml[1].trim();
             const trailingFence = extracted.indexOf('```');
@@ -1978,7 +2161,7 @@ function getTurnHtmlCode(assistantMsgEl, rawText) {
         if (rEl) {
             const rText = rEl.textContent || '';
             const mReasoningHtml = rText.match(/(<!DOCTYPE\s+html[\s\S]*?<\/html>)/i) ||
-                                   rText.match(/(<html[\s\S]*?<\/html>)/i);
+                rText.match(/(<html[\s\S]*?<\/html>)/i);
             if (mReasoningHtml) {
                 const code = mReasoningHtml[1].trim();
                 if (code.length >= 512 && (isFullHtmlDocument(code) || is3DContent(code))) return code;
@@ -2100,12 +2283,391 @@ function sanitizePreviewPayload(rawInput) {
     return s;
 }
 
+function tokenizeJsForLoopGuard(src, baseLine) {
+    const tokens = [];
+    const len = src.length;
+    let i = 0;
+    let line = baseLine || 1;
+    let braceDepth = 0;
+    const tmplBraceStack = [];
+    const REGEX_KEYWORDS = new Set([
+        'return', 'throw', 'case', 'delete', 'void', 'typeof',
+        'yield', 'await', 'in', 'instanceof', 'of', 'new', 'else', 'do'
+    ]);
+
+    const canStartRegex = () => {
+        if (tokens.length === 0) return true;
+        const prev = tokens[tokens.length - 1];
+        if (prev.type === 'lit') return false;
+        if (prev.type === 'punct') {
+            return prev.val !== ')' && prev.val !== ']' && prev.val !== '++' && prev.val !== '--';
+        }
+        if (prev.type === 'ident') {
+            return REGEX_KEYWORDS.has(prev.val);
+        }
+        return true;
+    };
+
+    const scanTemplateChunk = (startIdx, startLine) => {
+        let j = startIdx;
+        while (j < len) {
+            const c = src[j];
+            if (c === '\\') {
+                if (j + 1 < len && src[j + 1] === '\n') line++;
+                j += 2;
+                continue;
+            }
+            if (c === '\n') {
+                line++;
+                j++;
+                continue;
+            }
+            if (c === '`') {
+                j++;
+                tokens.push({ type: 'lit', val: 'tmpl', start: startIdx, end: j, line: startLine });
+                return j;
+            }
+            if (c === '$' && src[j + 1] === '{') {
+                tokens.push({ type: 'punct', val: '${', start: j, end: j + 2, line });
+                tmplBraceStack.push(braceDepth);
+                braceDepth++;
+                return j + 2;
+            }
+            j++;
+        }
+        tokens.push({ type: 'lit', val: 'tmpl', start: startIdx, end: j, line: startLine });
+        return j;
+    };
+
+    while (i < len) {
+        const ch = src[i];
+        if (ch === '\n') {
+            line++;
+            i++;
+            continue;
+        }
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\f' || ch === '\v') {
+            i++;
+            continue;
+        }
+        // Line comment
+        if (ch === '/' && src[i + 1] === '/') {
+            i += 2;
+            while (i < len && src[i] !== '\n') i++;
+            continue;
+        }
+        // HTML comment close/open inside classic script
+        if (ch === '<' && src.slice(i, i + 4) === '<!--') {
+            i += 4;
+            while (i < len && src[i] !== '\n') i++;
+            continue;
+        }
+        // Block comment
+        if (ch === '/' && src[i + 1] === '*') {
+            i += 2;
+            while (i < len && !(src[i] === '*' && src[i + 1] === '/')) {
+                if (src[i] === '\n') line++;
+                i++;
+            }
+            i = Math.min(len, i + 2);
+            continue;
+        }
+        // Single or double quoted string
+        if (ch === "'" || ch === '"') {
+            const quote = ch;
+            const sStart = i++;
+            const sLine = line;
+            while (i < len) {
+                const c = src[i];
+                if (c === '\\') {
+                    if (i + 1 < len && src[i + 1] === '\n') line++;
+                    i += 2;
+                    continue;
+                }
+                if (c === '\n') line++;
+                i++;
+                if (c === quote) break;
+            }
+            tokens.push({ type: 'lit', val: 'str', start: sStart, end: i, line: sLine });
+            continue;
+        }
+        // Template literal
+        if (ch === '`') {
+            i = scanTemplateChunk(i + 1, line);
+            continue;
+        }
+        // Closing brace (may resume an enclosing template literal!)
+        if (ch === '}') {
+            braceDepth = Math.max(0, braceDepth - 1);
+            if (tmplBraceStack.length > 0 && braceDepth === tmplBraceStack[tmplBraceStack.length - 1]) {
+                tmplBraceStack.pop();
+                i = scanTemplateChunk(i + 1, line);
+                continue;
+            }
+            tokens.push({ type: 'punct', val: '}', start: i, end: i + 1, line });
+            i++;
+            continue;
+        }
+        if (ch === '{') {
+            braceDepth++;
+            tokens.push({ type: 'punct', val: '{', start: i, end: i + 1, line });
+            i++;
+            continue;
+        }
+        // Potential RegExp literal (single-line only per ECMAScript spec)
+        if (ch === '/' && canStartRegex()) {
+            let j = i + 1;
+            let inClass = false;
+            let validRegex = false;
+            while (j < len) {
+                const c = src[j];
+                if (c === '\n' || c === '\r') break;
+                if (c === '\\') {
+                    if (j + 1 >= len || src[j + 1] === '\n' || src[j + 1] === '\r') break;
+                    j += 2;
+                    continue;
+                }
+                if (c === '[') inClass = true;
+                else if (c === ']') inClass = false;
+                else if (c === '/' && !inClass) {
+                    validRegex = true;
+                    j++;
+                    while (j < len && /[a-z]/i.test(src[j])) j++;
+                    break;
+                }
+                j++;
+            }
+            if (validRegex) {
+                tokens.push({ type: 'lit', val: 'regex', start: i, end: j, line });
+                i = j;
+                continue;
+            }
+        }
+        // Numbers
+        if ((ch >= '0' && ch <= '9') || (ch === '.' && src[i + 1] >= '0' && src[i + 1] <= '9')) {
+            const nStart = i++;
+            while (i < len && /[0-9a-zA-Z_.+-]/.test(src[i])) {
+                if ((src[i] === '+' || src[i] === '-') && src[i - 1] !== 'e' && src[i - 1] !== 'E') break;
+                i++;
+            }
+            tokens.push({ type: 'lit', val: 'num', start: nStart, end: i, line });
+            continue;
+        }
+        // Identifiers & keywords
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$') {
+            const idStart = i++;
+            while (i < len) {
+                const c = src[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_' || c === '$') {
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            tokens.push({ type: 'ident', val: src.slice(idStart, i), start: idStart, end: i, line });
+            continue;
+        }
+        // Multi-char operators relevant to grammar disambiguation
+        const two = src.slice(i, i + 2);
+        if (two === '?.' || two === '++' || two === '--' || two === '=>') {
+            tokens.push({ type: 'punct', val: two, start: i, end: i + 2, line });
+            i += 2;
+            continue;
+        }
+        tokens.push({ type: 'punct', val: ch, start: i, end: i + 1, line });
+        i++;
+    }
+    return tokens;
+}
+
+function instrumentJsInfiniteLoopGuard(src, baseLine, isModule) {
+    if (!src || typeof src !== 'string' || (!isModule && !/\bwhile\b/.test(src) && !/\bfor\b/.test(src) && !/\}\s*\)*\s*\(/.test(src))) {
+        return src;
+    }
+    try {
+        const tokens = tokenizeJsForLoopGuard(src, baseLine || 1);
+        const NON_LOOP_PREFIX = new Set(['.', '?.', 'function', 'async', 'static', 'get', 'set', '*', ',']);
+        const OBJ_BRACE_PREFIX = new Set(['=', '(', '[', ',', 'return', '?']);
+        const edits = [];
+
+        for (let k = 0; k < tokens.length; k++) {
+            const tok = tokens[k];
+            if (tok.type !== 'ident') continue;
+            const prev = k > 0 ? tokens[k - 1] : null;
+            const prev2 = k > 1 ? tokens[k - 2] : null;
+
+            if (tok.val === 'while') {
+                if (prev && NON_LOOP_PREFIX.has(prev.val)) continue;
+                if (prev && prev.val === '{' && prev2 && OBJ_BRACE_PREFIX.has(prev2.val)) continue;
+                const openTok = tokens[k + 1];
+                if (!openTok || openTok.val !== '(') continue;
+                let pDepth = 0;
+                let closeK = -1;
+                for (let m = k + 1; m < tokens.length; m++) {
+                    if (tokens[m].val === '(') pDepth++;
+                    else if (tokens[m].val === ')') {
+                        pDepth--;
+                        if (pDepth === 0) { closeK = m; break; }
+                    }
+                }
+                if (closeK <= k + 2) continue;
+                const closeTok = tokens[closeK];
+                const condSlice = src.slice(openTok.end, closeTok.start);
+                if (!condSlice.trim()) continue;
+                edits.push({
+                    start: openTok.start,
+                    end: closeTok.end,
+                    text: `(__mL(${tok.line})&&(${condSlice}))`
+                });
+            } else if (tok.val === 'for') {
+                if (prev && NON_LOOP_PREFIX.has(prev.val)) continue;
+                if (prev && prev.val === '{' && prev2 && OBJ_BRACE_PREFIX.has(prev2.val)) continue;
+                let openK = k + 1;
+                if (tokens[openK] && tokens[openK].type === 'ident' && tokens[openK].val === 'await') openK++;
+                const openTok = tokens[openK];
+                if (!openTok || openTok.val !== '(') continue;
+                let pDepth = 0, bDepth = 0, kDepth = 0;
+                let closeK = -1;
+                const semis = [];
+                for (let m = openK; m < tokens.length; m++) {
+                    const v = tokens[m].val;
+                    if (v === '(') pDepth++;
+                    else if (v === ')') {
+                        pDepth--;
+                        if (pDepth === 0) { closeK = m; break; }
+                    } else if (v === '{' || v === '${') bDepth++;
+                    else if (v === '}') bDepth = Math.max(0, bDepth - 1);
+                    else if (v === '[') kDepth++;
+                    else if (v === ']') kDepth = Math.max(0, kDepth - 1);
+                    else if (v === ';' && pDepth === 1 && bDepth === 0 && kDepth === 0) {
+                        semis.push(tokens[m]);
+                    }
+                }
+                if (closeK > openK && semis.length === 2) {
+                    const semi1 = semis[0];
+                    const semi2 = semis[1];
+                    const condSlice = src.slice(semi1.end, semi2.start);
+                    if (!condSlice.trim()) {
+                        edits.push({
+                            start: semi1.end,
+                            end: semi2.start,
+                            text: `${condSlice}__mL(${tok.line})`
+                        });
+                    } else {
+                        edits.push({
+                            start: semi1.end,
+                            end: semi2.start,
+                            text: ` __mL(${tok.line})&&(${condSlice})`
+                        });
+                    }
+                }
+            }
+        }
+
+        // Zero-line-drift lexical scope inspector hook for IIFE `(function(){ ... })()` and `<script type="module">`:
+        // Exposes `window.__mEval` inside the outer closure/module scope so `inspect_live_preview` can read private
+        // `let`/`const` variables (e.g. `state`, `scene`, `playerCar`) without changing a single line number.
+        if (tokens.length >= 4) {
+            let ti = tokens.length - 1;
+            if (ti >= 0 && tokens[ti].val === ';') ti--;
+            // Walk back over trailing `(...)` or `(...))` of an outer IIFE call
+            if (ti >= 2 && tokens[ti].val === ')') {
+                let pDepth = 0;
+                while (ti >= 0) {
+                    if (tokens[ti].val === ')') pDepth++;
+                    else if (tokens[ti].val === '(') {
+                        pDepth--;
+                        if (pDepth === 0) { ti--; break; }
+                    }
+                    ti--;
+                }
+                while (ti >= 0 && tokens[ti].val === ')') ti--;
+                if (ti >= 0 && tokens[ti].val === '}') {
+                    const targetBrace = tokens[ti];
+                    // Verify this `}` closes the outermost `{` block (brace depth returns to 0)
+                    let bd = 0;
+                    let closesOuter = false;
+                    for (let bi = 0; bi <= ti; bi++) {
+                        if (tokens[bi].val === '{') bd++;
+                        else if (tokens[bi].val === '}') {
+                            bd--;
+                            if (bi === ti && bd === 0) closesOuter = true;
+                        }
+                    }
+                    if (closesOuter) {
+                        edits.push({
+                            start: targetBrace.start,
+                            end: targetBrace.start,
+                            text: ';window.__mEval=function(__e){return eval(__e);};'
+                        });
+                    }
+                }
+            } else if (isModule) {
+                edits.push({
+                    start: src.length,
+                    end: src.length,
+                    text: ';window.__mEval=function(__e){return eval(__e);};'
+                });
+            }
+        } else if (isModule && src.trim()) {
+            edits.push({
+                start: src.length,
+                end: src.length,
+                text: ';window.__mEval=function(__e){return eval(__e);};'
+            });
+        }
+
+        if (edits.length === 0) return src;
+        edits.sort((a, b) => a.start - b.start);
+        let out = '';
+        let cursor = 0;
+        for (const ed of edits) {
+            if (ed.start < cursor) continue;
+            out += src.slice(cursor, ed.start) + ed.text;
+            cursor = ed.end;
+        }
+        out += src.slice(cursor);
+
+        if (!isModule) {
+            // 0.4ms parse-only sanity check: guarantees we never introduce a syntax error into classic scripts
+            // eslint-disable-next-line no-new-func
+            new Function(out);
+        }
+        return out;
+    } catch (_) {
+        return src;
+    }
+}
+
+function injectInfiniteLoopWatchdogIntoHtml(htmlStr) {
+    if (!htmlStr || typeof htmlStr !== 'string' || !/<script\b/i.test(htmlStr)) return htmlStr;
+    return htmlStr.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (fullMatch, attrs, body, matchOffset) => {
+        const attrStr = attrs || '';
+        if (/\bsrc\s*=/i.test(attrStr)) return fullMatch;
+        const typeM = attrStr.match(/\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+        const scriptType = typeM ? String(typeM[1] || typeM[2] || typeM[3] || '').trim().toLowerCase() : '';
+        const isModule = (scriptType === 'module');
+        if (scriptType && !isModule && scriptType !== 'text/javascript' && scriptType !== 'application/javascript') {
+            return fullMatch;
+        }
+        const openTagEnd = matchOffset + fullMatch.indexOf('>') + 1;
+        let baseLine = 1;
+        for (let idx = 0; idx < openTagEnd; idx++) {
+            if (htmlStr.charCodeAt(idx) === 10) baseLine++;
+        }
+        const guardedBody = instrumentJsInfiniteLoopGuard(body, baseLine, isModule);
+        if (guardedBody === body) return fullMatch;
+        const openTag = fullMatch.slice(0, fullMatch.indexOf('>') + 1);
+        return openTag + guardedBody + '</script>';
+    });
+}
+
 function renderPreviewIframe(htmlCode) {
     if (!previewIframe) return;
 
-    // Single-line (zero-newline) console, DOM resource, runtime & full WebGL1/WebGL2 diagnostic bridge
+    // Single-line (zero-newline) console, DOM resource, runtime, infinite-loop watchdog & full WebGL1/WebGL2 diagnostic bridge
     // so about:srcdoc line numbers match preview-code-editor 1-to-1 with zero line-offset drift!
-    const consoleBridge = '<script>(function(){function s(a){if(a===null)return"null";if(a===undefined)return"undefined";if(a instanceof Error)return(a.stack||a.message||String(a));if(typeof a==="object"){try{return JSON.stringify(a,null,2);}catch(e){return Object.prototype.toString.call(a);}}return String(a);}var _seenGl=Object.create(null),_glCount=0;function _locFromStack(st){if(!st)return null;var ls=String(st).split(/\\r?\\n/),frs=[];for(var i=1;i<ls.length&&frs.length<4;i++){if(ls[i].indexOf("_mGl")!==-1)continue;var m=ls[i].match(/(?:about:srcdoc|<anonymous>):(\\d+):(\\d+)/i);if(m){var ln=parseInt(m[1],10),cl=parseInt(m[2],10);if(ln>0){var fm=ls[i].match(/at\\s+([A-Za-z0-9_$<.]+)\\s*\\(/);frs.push({fn:fm?fm[1]:"",ln:ln,cl:cl});}}}if(!frs.length)return null;var f0=frs[0],f1=null;for(var j=1;j<frs.length;j++){if(Math.abs(frs[j].ln-f0.ln)>3){f1=frs[j];break;}}return{lineno:f0.ln,colno:f0.cl,callerLine:f1?f1.ln:0,key:f0.ln+(f1?"<-"+f1.ln:""),str:" (line "+f0.ln+":"+f0.cl+(f1?" <- called from "+(f1.fn?f1.fn+" at ":"")+"line "+f1.ln+":"+f1.cl:"")+")"};}function p(t,args,meta){try{var m=Array.prototype.slice.call(args).map(s).join(" ");var payload={type:"moecher-console-log",level:t,message:m,timestamp:new Date().toLocaleTimeString()};if(meta){if(meta.lineno)payload.lineno=meta.lineno;if(meta.colno)payload.colno=meta.colno;if(meta.callerLine)payload.callerLine=meta.callerLine;if(meta.stack)payload.stack=meta.stack;}window.parent.postMessage(payload,"*");}catch(e){}}function _emitGl(lvl,key,msg,st){if(_glCount>=35)return;if(_seenGl[key]){_seenGl[key]++;if(_seenGl[key]===2)p(lvl,[msg+" (repeated)"]);return;}_seenGl[key]=1;_glCount++;var lc=_locFromStack(st);p(lvl,[msg+(lc?lc.str:"")],lc?{lineno:lc.lineno,colno:lc.colno,callerLine:lc.callerLine||0,stack:st||""}:{stack:st||""});}var _l=console.log,_w=console.warn,_e=console.error,_i=console.info,_d=console.debug,_as=console.assert;console.log=function(){_l.apply(console,arguments);p("log",arguments);};console.debug=function(){if(_d)_d.apply(console,arguments);p("log",arguments);};console.warn=function(){_w.apply(console,arguments);p("warn",arguments);};console.error=function(){_e.apply(console,arguments);var st="";for(var k=0;k<arguments.length;k++){if(arguments[k]&&arguments[k].stack){st=String(arguments[k].stack);break;}}if(!st){try{throw new Error();}catch(x){st=x.stack||"";}}var lc=_locFromStack(st);p("error",arguments,lc?{lineno:lc.lineno,colno:lc.colno,callerLine:lc.callerLine||0,stack:st}:(st?{stack:st}:null));};console.info=function(){_i.apply(console,arguments);p("info",arguments);};console.assert=function(cond){if(!cond){var rest=Array.prototype.slice.call(arguments,1);p("error",["Assertion failed:"].concat(rest.length?rest:["console.assert"]));}if(_as)_as.apply(console,arguments);};window.__mRafCalls=0;var _origRaf=window.requestAnimationFrame;if(_origRaf){window.requestAnimationFrame=function(cb){window.__mRafCalls++;if(window.__mRafCalls<=24){var _done=false;var _id=_origRaf.call(window,function(t){if(_done)return;_done=true;cb(t);});setTimeout(function(){if(_done)return;_done=true;try{cb(performance.now());}catch(e){setTimeout(function(){throw e;},0);}},36);return _id;}return _origRaf.call(window,cb);};}var _glBudget=2800;["pointerdown","click","keydown","change"].forEach(function(ev){window.addEventListener(ev,function(){if(_glBudget<600)_glBudget=600;},true);});var _GL_ERR={1280:"INVALID_ENUM",1281:"INVALID_VALUE",1282:"INVALID_OPERATION",1285:"OUT_OF_MEMORY",1286:"INVALID_FRAMEBUFFER_OPERATION",37442:"CONTEXT_LOST_WEBGL"};var _FBO_ERR={36054:"FRAMEBUFFER_INCOMPLETE_ATTACHMENT",36055:"FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT",36057:"FRAMEBUFFER_INCOMPLETE_DIMENSIONS",36061:"FRAMEBUFFER_UNSUPPORTED",36182:"FRAMEBUFFER_INCOMPLETE_MULTISAMPLE"};function _mGlInstrument(gl){if(!gl||gl.__mWrapped)return gl;gl.__mWrapped=true;gl.__mPendErr=0;try{if(gl.canvas&&gl.canvas.addEventListener){gl.canvas.addEventListener("webglcontextlost",function(){p("error",["WebGL Error: GPU context lost (webglcontextlost)"]);});}}catch(_){}var _origGetErr=gl.getError;if(_origGetErr){gl.getError=function _mGlGetErr(){if(gl.__mPendErr){var pe=gl.__mPendErr;gl.__mPendErr=0;return pe;}return _origGetErr.call(gl);};}var _origSS=gl.shaderSource,_origCS=gl.compileShader,_origLP=gl.linkProgram,_origCFS=gl.checkFramebufferStatus;if(_origSS){gl.shaderSource=function _mGlSS(sh,src){try{if(sh)sh.__mSrc=String(src||"");}catch(_){}return _origSS.apply(gl,arguments);};}if(_origCS){gl.compileShader=function _mGlCS(sh){var r=_origCS.apply(gl,arguments);try{if(sh&&!gl.getShaderParameter(sh,gl.COMPILE_STATUS)&&!sh.__mLogged){sh.__mLogged=true;var log=String(gl.getShaderInfoLog(sh)||"Shader compile failed").trim();var sl="";var m=log.match(/ERROR:\\s*\\d+:(\\d+):/i);if(m&&sh.__mSrc){var lns=sh.__mSrc.split(/\\r?\\n/);var li=parseInt(m[1],10)-1;if(li>=0&&li<lns.length)sl=" | GLSL: "+lns[li].trim();}_emitGl("error","cs:"+log,"WebGL Shader Compile Error: "+log+sl,(new Error()).stack);}}catch(_){}return r;};}if(_origLP){gl.linkProgram=function _mGlLP(pr){var r=_origLP.apply(gl,arguments);try{if(pr&&!gl.getProgramParameter(pr,gl.LINK_STATUS)&&!pr.__mLogged){pr.__mLogged=true;var log=String(gl.getProgramInfoLog(pr)||"Program link failed").trim();_emitGl("error","lp:"+log,"WebGL Program Link Error: "+log,(new Error()).stack);}}catch(_){}return r;};}if(_origCFS){gl.checkFramebufferStatus=function _mGlCFS(t){var r=_origCFS.apply(gl,arguments);if(r&&r!==36053){var fn=_FBO_ERR[r]||("0x"+r.toString(16));_emitGl("error","fbo:"+r,"WebGL Framebuffer Incomplete: "+fn+" (0x"+r.toString(16)+")",(new Error()).stack);}return r;};}var _ops=["useProgram","texImage2D","texSubImage2D","texStorage2D","texParameteri","texParameterf","framebufferTexture2D","renderbufferStorage","bindTexture","bindFramebuffer","bindBuffer","bufferData","bufferSubData","vertexAttribPointer","drawArrays","drawElements","drawArraysInstanced","drawElementsInstanced","clear","readPixels","blitFramebuffer","drawBuffers","viewport","uniform1f","uniform2f","uniform3f","uniform4f","uniform1i","uniform2i","uniform3i","uniform4i","uniform1fv","uniform2fv","uniform3fv","uniform4fv","uniformMatrix2fv","uniformMatrix3fv","uniformMatrix4fv"];_ops.forEach(function(fn){var orig=gl[fn];if(typeof orig!=="function")return;gl[fn]=function _mGlOp(){var rv;try{rv=orig.apply(gl,arguments);}catch(ex){_emitGl("error","exc:"+fn+":"+ex.message,"WebGL Exception in "+fn+"(): "+ex.message,ex.stack||(new Error()).stack);throw ex;}if(_origGetErr&&_glBudget>0){_glBudget--;var err=_origGetErr.call(gl);if(err&&err!==0){if(!gl.__mPendErr)gl.__mPendErr=err;var st=(new Error()).stack;var lc=_locFromStack(st);var ename=_GL_ERR[err]||("0x"+err.toString(16));var extra="";if(err===1286&&_origCFS){try{var fs=_origCFS.call(gl,gl.FRAMEBUFFER);if(fs&&fs!==36053)extra=" ["+(_FBO_ERR[fs]||("0x"+fs.toString(16)))+"]";}catch(_){}}_emitGl("error",fn+":"+err+":"+(lc?lc.key:0),"WebGL "+ename+" in gl."+fn+"()"+extra,st);}}return rv;};});return gl;}try{if(window.HTMLCanvasElement&&HTMLCanvasElement.prototype.getContext){var _origGC=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function _mGlGC(kind){var ctx=_origGC.apply(this,arguments);if(ctx&&typeof kind==="string"&&/webgl|experimental-webgl/i.test(kind)){_mGlInstrument(ctx);}return ctx;};}}catch(_){}window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&(e.target.tagName==="IMG"||e.target.tagName==="SCRIPT"||e.target.tagName==="LINK")){var u=e.target.src||e.target.href||"<resource>";p("error",["Resource Load / CORS Error: Failed to load <"+e.target.tagName.toLowerCase()+"> "+u]);return;}var loc=e.lineno?(" (line "+e.lineno+(e.colno?":"+e.colno:"")+")"):"";p("error",[(e.message||"Runtime Error")+loc],{lineno:e.lineno||0,colno:e.colno||0,stack:(e.error&&e.error.stack)?String(e.error.stack):""});},true);window.addEventListener("unhandledrejection",function(e){var r=e.reason;p("error",["Unhandled Promise Rejection: "+(r?(r.stack||r):"Unknown")],{stack:(r&&r.stack)?String(r.stack):""});});})();<\/script>';
+    const consoleBridge = '<script>(function(){function _numRepl(k,v){return typeof v==="number"&&!isFinite(v)?String(v):v;}function s(a){if(a===null)return"null";if(a===undefined)return"undefined";if(typeof a==="number")return String(a);if(a instanceof Error)return(a.stack||a.message||String(a));if(typeof a==="object"){try{var jr=JSON.stringify(a,_numRepl);return(jr&&jr.length>420)?(jr.slice(0,417)+"..."):String(jr);}catch(e){return Object.prototype.toString.call(a);}}return String(a);}var _seenGl=Object.create(null),_glCount=0;function _locFromStack(st){if(!st)return null;var ls=String(st).split(/\\r?\\n/),frs=[];for(var i=1;i<ls.length&&frs.length<4;i++){if(ls[i].indexOf("_mGl")!==-1)continue;var m=ls[i].match(/(?:about:srcdoc|<anonymous>):(\\d+):(\\d+)/i);if(m){var ln=parseInt(m[1],10),cl=parseInt(m[2],10);if(ln>0){var fm=ls[i].match(/at\\s+([A-Za-z0-9_$<.]+)\\s*\\(/);frs.push({fn:fm?fm[1]:"",ln:ln,cl:cl});}}}if(!frs.length)return null;var f0=frs[0],f1=null;for(var j=1;j<frs.length;j++){if(Math.abs(frs[j].ln-f0.ln)>3){f1=frs[j];break;}}return{lineno:f0.ln,colno:f0.cl,callerLine:f1?f1.ln:0,key:f0.ln+(f1?"<-"+f1.ln:""),str:" (line "+f0.ln+":"+f0.cl+(f1?" <- called from "+(f1.fn?f1.fn+" at ":"")+"line "+f1.ln+":"+f1.cl:"")+")"};}function p(t,args,meta){try{var m=Array.prototype.slice.call(args).map(s).join(" ");var payload={type:"moecher-console-log",level:t,message:m,timestamp:new Date().toLocaleTimeString()};if(meta){if(meta.lineno)payload.lineno=meta.lineno;if(meta.colno)payload.colno=meta.colno;if(meta.callerLine)payload.callerLine=meta.callerLine;if(meta.stack)payload.stack=meta.stack;}window.parent.postMessage(payload,"*");}catch(e){}}var __mLC=0,__mLT=0,__mAborted=false;window.__mL=function(ln){if(__mAborted)throw new Error("Execution halted after infinite loop abort");if((++__mLC&16383)===0){var now=performance.now();if(__mLT===0){__mLT=now;setTimeout(function(){__mLT=0;__mLC=0;},0);}else if(now-__mLT>1400){__mLT=0;__mLC=0;__mAborted=true;setTimeout(function(){__mAborted=false;},50);var msg="Execution Timeout: Infinite loop / main-thread hang aborted at line "+ln+" (>1.4s synchronous block)";p("error",[msg],{lineno:ln||0,colno:1});throw new Error(msg);}}return true;};function _emitGl(lvl,key,msg,st){if(_glCount>=35)return;if(_seenGl[key]){_seenGl[key]++;if(_seenGl[key]===2)p(lvl,[msg+" (repeated)"]);return;}_seenGl[key]=1;_glCount++;var lc=_locFromStack(st);p(lvl,[msg+(lc?lc.str:"")],lc?{lineno:lc.lineno,colno:lc.colno,callerLine:lc.callerLine||0,stack:st||""}:{stack:st||""});}var _l=console.log,_w=console.warn,_e=console.error,_i=console.info,_d=console.debug,_as=console.assert;console.log=function(){_l.apply(console,arguments);p("log",arguments);};console.debug=function(){if(_d)_d.apply(console,arguments);p("log",arguments);};console.warn=function(){_w.apply(console,arguments);p("warn",arguments);};console.error=function(){_e.apply(console,arguments);var st="";for(var k=0;k<arguments.length;k++){if(arguments[k]&&arguments[k].stack){st=String(arguments[k].stack);break;}}if(!st){try{throw new Error();}catch(x){st=x.stack||"";}}var lc=_locFromStack(st);p("error",arguments,lc?{lineno:lc.lineno,colno:lc.colno,callerLine:lc.callerLine||0,stack:st}:(st?{stack:st}:null));};console.info=function(){_i.apply(console,arguments);p("info",arguments);};console.assert=function(cond){if(!cond){var rest=Array.prototype.slice.call(arguments,1);p("error",["Assertion failed:"].concat(rest.length?rest:["console.assert"]));}if(_as)_as.apply(console,arguments);};window.__mRafCalls=0;window.__mRafBoost=0;var _origRaf=window.requestAnimationFrame;if(_origRaf){window.requestAnimationFrame=function(cb){window.__mRafCalls++;if(window.__mRafCalls<=24||window.__mRafBoost>0){var useBoost=window.__mRafBoost>0;if(useBoost)window.__mRafBoost--;var _done=false;var _id=_origRaf.call(window,function(t){if(_done)return;_done=true;cb(t);});setTimeout(function(){if(_done)return;_done=true;try{cb(performance.now());}catch(e){setTimeout(function(){throw e;},0);}},useBoost?16:36);return _id;}return _origRaf.call(window,cb);};}var _glBudget=2800,_3dBudget=180,_2dBudget=1200;["pointerdown","click","keydown","change"].forEach(function(ev){window.addEventListener(ev,function(){if(_glBudget<600)_glBudget=600;if(_3dBudget<90)_3dBudget=90;if(_2dBudget<400)_2dBudget=400;},true);});var _lastCamP=null;function _chk3d(){try{var T=window.THREE;if(!T)return;if(T.Quaternion&&T.Quaternion.prototype&&!T.Quaternion.prototype.__mArgW){T.Quaternion.prototype.__mArgW=true;var _oMQ=T.Quaternion.prototype.multiplyQuaternions,_oSRM=T.Quaternion.prototype.setFromRotationMatrix;if(typeof _oMQ==="function"){T.Quaternion.prototype.multiplyQuaternions=function _mGlMQ(a,b){if(_glBudget>0&&(!a||!b||typeof a.w!=="number"||typeof b.w!=="number")){_glBudget--;_emitGl("error","qmul","Three.js API TypeError: Quaternion.multiply/multiplyQuaternions requires THREE.Quaternion {x,y,z,w} arguments (received non-Quaternion missing .w, producing NaN — to rotate a Vector3 use vec.clone().applyQuaternion(quat))",(new Error()).stack);}return _oMQ.apply(this,arguments);};}if(typeof _oSRM==="function"){T.Quaternion.prototype.setFromRotationMatrix=function _mGlSRM(m){if(_glBudget>0&&m&&typeof m.determinant==="function"){var det=m.determinant();if(det<-0.01){_glBudget--;_emitGl("warn","qdet","Three.js Handedness Warning: Quaternion.setFromRotationMatrix(m) received a left-handed reflection matrix (determinant="+det.toFixed(3)+" < 0) — check makeBasis/crossVectors axis order (in right-handed 3D: right = forward x up, and xAxis.cross(yAxis) must align with +zAxis)",(new Error()).stack);}}return _oSRM.apply(this,arguments);};}}if(T.Vector3&&T.Vector3.prototype&&!T.Vector3.prototype.__mArgW){T.Vector3.prototype.__mArgW=true;var _oMS=T.Vector3.prototype.multiplyScalar,_oASV=T.Vector3.prototype.addScaledVector,_oAQ=T.Vector3.prototype.applyQuaternion;if(typeof _oMS==="function"){T.Vector3.prototype.multiplyScalar=function _mGlMS(sc){if(_glBudget>0&&typeof sc!=="number"){_glBudget--;_emitGl("error","vms","Three.js API TypeError: Vector3.multiplyScalar(s) expects a number scalar, received "+(typeof sc)+" (produces NaN — use .multiply(vec) for vector multiplication)",(new Error()).stack);}return _oMS.apply(this,arguments);};}if(typeof _oASV==="function"){T.Vector3.prototype.addScaledVector=function _mGlASV(v,sc){if(_glBudget>0&&(!v||typeof v.x!=="number"||typeof sc!=="number")){_glBudget--;_emitGl("error","vasv","Three.js API TypeError: Vector3.addScaledVector(v, s) expects (Vector3, number), received ("+(v?typeof v:"null")+", "+(typeof sc)+")",(new Error()).stack);}return _oASV.apply(this,arguments);};}if(typeof _oAQ==="function"){T.Vector3.prototype.applyQuaternion=function _mGlAQ(q){if(_glBudget>0&&(!q||typeof q.w!=="number")){_glBudget--;_emitGl("error","vaq","Three.js API TypeError: Vector3.applyQuaternion(q) expects a THREE.Quaternion {x,y,z,w} (missing .w)",(new Error()).stack);}return _oAQ.apply(this,arguments);};}}if(T.Object3D&&T.Object3D.prototype&&!T.Object3D.prototype.__mNanW){T.Object3D.prototype.__mNanW=true;var _origU=T.Object3D.prototype.updateMatrixWorld;if(typeof _origU==="function"){T.Object3D.prototype.updateMatrixWorld=function _mGlUMW(){var rv=_origU.apply(this,arguments);if(this.isCamera&&this.matrixWorld&&this.matrixWorld.elements){var ce=this.matrixWorld.elements;_lastCamP=[ce[12],ce[13],ce[14]];}if(!this.parent){if(_3dBudget>0){_3dBudget--;var hit=null,fld="";var chk=function(o){if(hit||!o)return;var p=o.position,q=o.quaternion,s=o.scale;if(p&&(p.x!==p.x||p.y!==p.y||p.z!==p.z)){hit=o;fld="position";}else if(q&&(q.x!==q.x||q.y!==q.y||q.z!==q.z||q.w!==q.w)){hit=o;fld="quaternion/rotation";}else if(s&&(s.x!==s.x||s.y!==s.y||s.z!==s.z)){hit=o;fld="scale";}var ch=o.children;if(ch)for(var ci=0;ci<ch.length;ci++)chk(ch[ci]);};chk(this);if(hit){_3dBudget=0;_emitGl("error","nan3d:"+fld,"3D Transform NaN Error: "+(hit.isCamera?"Camera":(hit.name||hit.type||"Object3D"))+"."+fld+" became NaN (object silently vanished — check vector/scalar math in physics or animation update)",(new Error()).stack);}}if(this.isScene&&!this.__mScnChk&&_lastCamP&&typeof this.traverse==="function"){this.__mScnChk=true;try{var cx=_lastCamP[0],cy=_lastCamP[1],cz=_lastCamP[2];this.traverse(function(o){if(!o||!o.isMesh||!o.visible||!o.geometry||!o.material)return;var mats=Array.isArray(o.material)?o.material:[o.material];for(var mi=0;mi<mats.length;mi++){if(!mats[mi]||mats[mi].side!==0)return;}var na=o.geometry.attributes&&o.geometry.attributes.normal,pa=o.geometry.attributes&&o.geometry.attributes.position;if(!na||!pa||na.count<48)return;var step=Math.max(1,Math.floor(na.count/96)),cnt=0,negCnt=0,sumNy=0,bestD=1e30,nearDot=1;var e=o.matrixWorld&&o.matrixWorld.elements;for(var vi=0;vi<na.count;vi+=step){var nx=na.getX(vi),ny=na.getY(vi),nz=na.getZ(vi),px=pa.getX(vi),py=pa.getY(vi),pz=pa.getZ(vi);var wnx=e?(e[0]*nx+e[4]*ny+e[8]*nz):nx,wny=e?(e[1]*nx+e[5]*ny+e[9]*nz):ny,wnz=e?(e[2]*nx+e[6]*ny+e[10]*nz):nz;var wpx=e?(e[0]*px+e[4]*py+e[8]*pz+e[12]):px,wpy=e?(e[1]*px+e[5]*py+e[9]*pz+e[13]):py,wpz=e?(e[2]*px+e[6]*py+e[10]*pz+e[14]):pz;sumNy+=wny;if(wny<-0.45)negCnt++;cnt++;var dx=cx-wpx,dy=cy-wpy,dz=cz-wpz,d2=dx*dx+dy*dy+dz*dz;if(d2<bestD){bestD=d2;nearDot=dx*wnx+dy*wny+dz*wnz;}}if(cnt>=12&&(negCnt/cnt)>=0.50&&(sumNy/cnt)<-0.25&&nearDot<-0.5){_emitGl("warn","cull:"+(o.name||na.count),"Three.js Winding / Backface-Culling Warning: Surface Mesh ("+(o.name?(o.name+", "):"")+na.count+" vertices, material.side=THREE.FrontSide) has downward-pointing vertex normals ("+Math.round(100*negCnt/cnt)+"% normal.y < -0.45, facing away from camera) — surface is culled invisible from above! Reverse triangle index winding / crossVectors axis order or set material side: THREE.DoubleSide.","");}});}catch(_){}}}return rv;};}}}catch(_){}}window.addEventListener("DOMContentLoaded",_chk3d);window.addEventListener("load",_chk3d);function _m2dInstrument(ctx){if(!ctx||ctx.__m2dW)return ctx;ctx.__m2dW=true;["moveTo","lineTo","arc","fillRect","strokeRect","drawImage"].forEach(function(fn){var orig=ctx[fn];if(typeof orig!=="function")return;ctx[fn]=function _mGl2d(){if(_2dBudget>0){_2dBudget--;var si=fn==="drawImage"?1:0;for(var ai=si;ai<arguments.length;ai++){var av=arguments[ai];if(typeof av==="number"&&av!==av){_emitGl("error","nan2d:"+fn,"Canvas 2D NaN Error: NaN coordinate passed to ctx."+fn+"() (argument "+(ai+1)+" — draw call silently ignored)",(new Error()).stack);break;}}}return orig.apply(ctx,arguments);};});return ctx;}var _GL_ERR={1280:"INVALID_ENUM",1281:"INVALID_VALUE",1282:"INVALID_OPERATION",1285:"OUT_OF_MEMORY",1286:"INVALID_FRAMEBUFFER_OPERATION",37442:"CONTEXT_LOST_WEBGL"};var _FBO_ERR={36054:"FRAMEBUFFER_INCOMPLETE_ATTACHMENT",36055:"FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT",36057:"FRAMEBUFFER_INCOMPLETE_DIMENSIONS",36061:"FRAMEBUFFER_UNSUPPORTED",36182:"FRAMEBUFFER_INCOMPLETE_MULTISAMPLE"};function _mGlInstrument(gl){if(!gl||gl.__mWrapped)return gl;gl.__mWrapped=true;gl.__mPendErr=0;try{if(gl.canvas&&gl.canvas.addEventListener){gl.canvas.addEventListener("webglcontextlost",function(){p("error",["WebGL Error: GPU context lost (webglcontextlost)"]);});}}catch(_){}var _origGetErr=gl.getError;if(_origGetErr){gl.getError=function _mGlGetErr(){if(gl.__mPendErr){var pe=gl.__mPendErr;gl.__mPendErr=0;return pe;}return _origGetErr.call(gl);};}var _origSS=gl.shaderSource,_origCS=gl.compileShader,_origLP=gl.linkProgram,_origCFS=gl.checkFramebufferStatus;if(_origSS){gl.shaderSource=function _mGlSS(sh,src){try{if(sh)sh.__mSrc=String(src||"");}catch(_){}return _origSS.apply(gl,arguments);};}if(_origCS){gl.compileShader=function _mGlCS(sh){var r=_origCS.apply(gl,arguments);try{if(sh&&!gl.getShaderParameter(sh,gl.COMPILE_STATUS)&&!sh.__mLogged){sh.__mLogged=true;var log=String(gl.getShaderInfoLog(sh)||"Shader compile failed").trim();var sl="";var m=log.match(/ERROR:\\s*\\d+:(\\d+):/i);if(m&&sh.__mSrc){var lns=sh.__mSrc.split(/\\r?\\n/);var li=parseInt(m[1],10)-1;if(li>=0&&li<lns.length)sl=" | GLSL: "+lns[li].trim();}_emitGl("error","cs:"+log,"WebGL Shader Compile Error: "+log+sl,(new Error()).stack);}}catch(_){}return r;};}if(_origLP){gl.linkProgram=function _mGlLP(pr){var r=_origLP.apply(gl,arguments);try{if(pr&&!gl.getProgramParameter(pr,gl.LINK_STATUS)&&!pr.__mLogged){pr.__mLogged=true;var log=String(gl.getProgramInfoLog(pr)||"Program link failed").trim();_emitGl("error","lp:"+log,"WebGL Program Link Error: "+log,(new Error()).stack);}}catch(_){}return r;};}if(_origCFS){gl.checkFramebufferStatus=function _mGlCFS(t){var r=_origCFS.apply(gl,arguments);if(r&&r!==36053){var fn=_FBO_ERR[r]||("0x"+r.toString(16));_emitGl("error","fbo:"+r,"WebGL Framebuffer Incomplete: "+fn+" (0x"+r.toString(16)+")",(new Error()).stack);}return r;};}var _ops=["useProgram","texImage2D","texSubImage2D","texStorage2D","texParameteri","texParameterf","framebufferTexture2D","renderbufferStorage","bindTexture","bindFramebuffer","bindBuffer","bufferData","bufferSubData","vertexAttribPointer","drawArrays","drawElements","drawArraysInstanced","drawElementsInstanced","clear","readPixels","blitFramebuffer","drawBuffers","viewport","uniform1f","uniform2f","uniform3f","uniform4f","uniform1i","uniform2i","uniform3i","uniform4i","uniform1fv","uniform2fv","uniform3fv","uniform4fv","uniformMatrix2fv","uniformMatrix3fv","uniformMatrix4fv"];_ops.forEach(function(fn){var orig=gl[fn];if(typeof orig!=="function")return;gl[fn]=function _mGlOp(){if(_glBudget>0&&fn.indexOf("uniform")===0){if(fn.indexOf("Matrix")!==-1){var ma=arguments[2];if(ma&&typeof ma.length==="number"){var mo=arguments[3]||0,mc=arguments[4]||Math.min(ma.length-mo,64);for(var mi=0;mi<mc;mi++){var mv=ma[mo+mi];if(typeof mv==="number"&&mv!==mv){_emitGl("error","nan:"+fn,"WebGL NaN Matrix Error: NaN passed to gl."+fn+"() (element "+mi+") — an object position, quaternion/rotation, scale, or camera transform evaluated to NaN",(new Error()).stack);break;}}}}else if(fn.slice(-1)==="v"&&fn.indexOf("i")===-1){var va=arguments[1];if(va&&typeof va.length==="number"){var vo=arguments[2]||0,vc=arguments[3]||Math.min(va.length-vo,64);for(var vi=0;vi<vc;vi++){var vv=va[vo+vi];if(typeof vv==="number"&&vv!==vv){_emitGl("error","nan:"+fn,"WebGL NaN Uniform Error: NaN passed to gl."+fn+"() (element "+vi+")",(new Error()).stack);break;}}}}else if(fn.slice(-1)==="f"){for(var ai=1;ai<arguments.length;ai++){var av=arguments[ai];if(typeof av==="number"&&av!==av){_emitGl("error","nan:"+fn,"WebGL NaN Uniform Error: NaN argument "+ai+" passed to gl."+fn+"()",(new Error()).stack);break;}}}}var rv;try{rv=orig.apply(gl,arguments);}catch(ex){_emitGl("error","exc:"+fn+":"+ex.message,"WebGL Exception in "+fn+"(): "+ex.message,ex.stack||(new Error()).stack);throw ex;}if(_origGetErr&&_glBudget>0){_glBudget--;var err=_origGetErr.call(gl);if(err&&err!==0){if(!gl.__mPendErr)gl.__mPendErr=err;var st=(new Error()).stack;var lc=_locFromStack(st);var ename=_GL_ERR[err]||("0x"+err.toString(16));var extra="";if(err===1286&&_origCFS){try{var fs=_origCFS.call(gl,gl.FRAMEBUFFER);if(fs&&fs!==36053)extra=" ["+(_FBO_ERR[fs]||("0x"+fs.toString(16)))+"]";}catch(_){}}_emitGl("error",fn+":"+err+":"+(lc?lc.key:0),"WebGL "+ename+" in gl."+fn+"()"+extra,st);}}return rv;};});return gl;}try{if(window.HTMLCanvasElement&&HTMLCanvasElement.prototype.getContext){var _origGC=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function _mGlGC(kind){var ctx=_origGC.apply(this,arguments);if(ctx&&typeof kind==="string"){if(/webgl|experimental-webgl/i.test(kind)){_chk3d();setTimeout(_chk3d,0);_mGlInstrument(ctx);}else if(/^2d$/i.test(kind)){_m2dInstrument(ctx);}}return ctx;};}}catch(_){}window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&(e.target.tagName==="IMG"||e.target.tagName==="SCRIPT"||e.target.tagName==="LINK")){var u=e.target.src||e.target.href||"<resource>";p("error",["Resource Load / CORS Error: Failed to load <"+e.target.tagName.toLowerCase()+"> "+u]);return;}var loc=e.lineno?(" (line "+e.lineno+(e.colno?":"+e.colno:"")+")"):"";p("error",[(e.message||"Runtime Error")+loc],{lineno:e.lineno||0,colno:e.colno||0,stack:(e.error&&e.error.stack)?String(e.error.stack):""});},true);window.addEventListener("unhandledrejection",function(e){var r=e.reason;p("error",["Unhandled Promise Rejection: "+(r?(r.stack||r):"Unknown")],{stack:(r&&r.stack)?String(r.stack):""});});})();<\/script>';
 
     const localOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://127.0.0.1:8001';
     const importMap = `<script type="importmap">{"imports":{"three":"${localOrigin}/vendor/three/build/three.module.js","three/addons/":"${localOrigin}/vendor/three/examples/jsm/","three/examples/jsm/":"${localOrigin}/vendor/three/examples/jsm/"}}<\/script>`;
@@ -2126,6 +2688,7 @@ function renderPreviewIframe(htmlCode) {
         .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three(?:@[^\s"'<>\/]+)?\/examples\/js\/((?:controls\/OrbitControls|controls\/TransformControls|exporters\/GLTFExporter|exporters\/OBJExporter|utils\/BufferGeometryUtils)\.js)/gi, `${localOrigin}/vendor/three/js/$1`)
         .replace(/https?:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/marked(?:@[^\s"'<>\/]+)?(?:\/lib)?\/marked(?:\.min)?\.js/gi, `${localOrigin}/vendor/marked/marked.min.js`)
         .replace(/https?:\/\/fonts\.googleapis\.com\/css2\?[^\s"'<>]+/gi, `${localOrigin}/vendor/fonts/fonts.css`);
+    finalHtml = injectInfiniteLoopWatchdogIntoHtml(finalHtml);
     const injectContent = consoleBridge + (!finalHtml.includes('type="importmap"') && !finalHtml.includes("type='importmap'") ? importMap : '');
     if (/<head[\s>]/i.test(finalHtml)) {
         finalHtml = finalHtml.replace(/<head([^>]*)>/i, '<head$1>' + injectContent);
@@ -2137,6 +2700,7 @@ function renderPreviewIframe(htmlCode) {
         finalHtml = injectContent + finalHtml;
     }
 
+    previewIframeUnloaded = false;
     previewIframe.removeAttribute('src');
     previewIframe.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share');
     previewIframe.srcdoc = finalHtml;
@@ -2206,7 +2770,7 @@ async function loadLocalFileIntoPreview(file) {
         });
         const chkData = await chk.json();
         existsInWorkspace = !!(chk.ok && chkData && chkData.ok);
-    } catch (_) {}
+    } catch (_) { }
 
     if (editorFileBadge) {
         if (existsInWorkspace) {
@@ -2524,7 +3088,7 @@ function focusEditorSearchMatch(keepInputFocus = true) {
     const activeEl = document.activeElement;
     try {
         previewCodeEditor.setSelectionRange(match.start, match.end);
-    } catch (_) {}
+    } catch (_) { }
 
     const cs = window.getComputedStyle(previewCodeEditor);
     const lh = parseFloat(cs.lineHeight) || 20.4;
@@ -2576,7 +3140,7 @@ function editorReplaceOne() {
         try {
             const singleRe = buildEditorSearchRegExp(editorFindInput.value, false);
             replacement = val.substring(match.start, match.end).replace(singleRe, replaceText);
-        } catch (_) {}
+        } catch (_) { }
     }
 
     const nextVal = val.substring(0, match.start) + replacement + val.substring(match.end);
@@ -2589,7 +3153,7 @@ function editorReplaceOne() {
     const nextCursor = match.start + replacement.length;
     try {
         previewCodeEditor.setSelectionRange(nextCursor, nextCursor);
-    } catch (_) {}
+    } catch (_) { }
     computeEditorSearchMatches(true);
 }
 
@@ -2741,7 +3305,7 @@ function scrollEditorToLineRange(startLine, endLine, colOneBased = 1) {
     const finalCaret = charOffset + colOffset;
     try {
         previewCodeEditor.setSelectionRange(finalCaret, finalCaret);
-    } catch (_) {}
+    } catch (_) { }
 
     const cs = window.getComputedStyle(previewCodeEditor);
     const lh = parseFloat(cs.lineHeight) || 20.4;
@@ -2906,6 +3470,7 @@ function formatEditorCode() {
 function setupConsoleListener() {
     window.addEventListener('message', (event) => {
         if (event.data && event.data.type === 'moecher-console-log') {
+            if (!previewIframe || event.source !== previewIframe.contentWindow) return;
             addConsoleLog(event.data.level, event.data.message, event.data.timestamp, {
                 lineno: event.data.lineno || 0,
                 colno: event.data.colno || 0,
@@ -2948,8 +3513,8 @@ function resolveConsoleEntryLocation(entry) {
     }
     // 1. Direct (line X:Y) or about:srcdoc:X:Y or <anonymous>:X:Y
     const srcMatch = combined.match(/\(line\s+(\d+)(?::(\d+))?\)/i) ||
-                     combined.match(/(?:about:srcdoc|<anonymous>|blob:[^\s)]+):(\d+)(?::(\d+))?/i) ||
-                     combined.match(/\bline\s+(\d+)(?:,\s*col(?:umn)?\s+(\d+))?\b/i);
+        combined.match(/(?:about:srcdoc|<anonymous>|blob:[^\s)]+):(\d+)(?::(\d+))?/i) ||
+        combined.match(/\bline\s+(\d+)(?:,\s*col(?:umn)?\s+(\d+))?\b/i);
     if (srcMatch) {
         const ln = parseInt(srcMatch[1], 10);
         const cl = srcMatch[2] ? parseInt(srcMatch[2], 10) : 1;
@@ -3113,8 +3678,8 @@ function fixConsoleErrorWithMinnie(specificEntry = null) {
 
     const activeToolNames = (typeof getActiveToolsPayload === 'function') ? getActiveToolsPayload() : [];
     const isAgenticEdit = (typeof currentOperationalMode !== 'undefined' && currentOperationalMode === 'agentic') &&
-                          !window.serverToolsDisabled &&
-                          (activeToolNames.includes('edit_file') || activeToolNames.includes('write_file'));
+        !window.serverToolsDisabled &&
+        (activeToolNames.includes('edit_file') || activeToolNames.includes('write_file'));
     let fileLabel = (editorFileBadge && !editorFileBadge.classList.contains('hidden') && editorFileBadge.textContent.trim())
         ? editorFileBadge.textContent.split('·')[0].trim()
         : '';
@@ -3131,7 +3696,7 @@ function fixConsoleErrorWithMinnie(specificEntry = null) {
                         fileLabel = a.path.trim();
                         break;
                     }
-                } catch (_) {}
+                } catch (_) { }
             }
         }
     }
@@ -3516,7 +4081,7 @@ function createYouTubePlayerHtml(videoId, title = 'YouTube Video') {
 }
 
 // Zero-dependency single-pass lexical syntax highlighter (Chat Code Blocks, Tool Previews & Code Editor)
-const MoecherSyntax = (function() {
+const MoecherSyntax = (function () {
     const CLIKE_KEYWORDS = new Set([
         'abstract', 'as', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'constexpr',
         'continue', 'debugger', 'default', 'defer', 'delete', 'do', 'dyn', 'else', 'enum', 'export',
@@ -3808,10 +4373,10 @@ const MoecherSyntax = (function() {
             case 'diff': return highlightDiff(code);
             case 'json': return highlightJson(code);
             case 'yaml': return highlightYaml(code);
-            case 'css':  return highlightCss(code);
+            case 'css': return highlightCss(code);
             case 'html': return highlightHtml(code);
             case 'hash': return highlightHash(code);
-            case 'sql':  return highlightSql(code);
+            case 'sql': return highlightSql(code);
             case 'plain': return escapeHtml(code);
             case 'clike':
             default:
@@ -3915,7 +4480,7 @@ function decorateSecuritySemantics(containerElement) {
             const sevWord = m[2];
             const cls = /^critical$/i.test(sevWord) ? 'sev-fg-critical'
                 : /^high$/i.test(sevWord) ? 'sev-fg-high'
-                : 'sev-fg-medium';
+                    : 'sev-fg-medium';
             node.previousSibling.classList.add(cls);
             const frag = document.createDocumentFragment();
             if (m[1]) frag.appendChild(document.createTextNode(m[1]));
@@ -4058,7 +4623,7 @@ function decorateSourceFileLinks(containerElement) {
         const href = (aEl.getAttribute('href') || '').trim();
         if (!href || /^(?:https?:|mailto:|tel:|javascript:|#)/i.test(href)) return;
         let decoded = href;
-        try { decoded = decodeURIComponent(href); } catch (_) {}
+        try { decoded = decodeURIComponent(href); } catch (_) { }
         const parentTxt = aEl.parentElement ? (aEl.parentElement.textContent || '').slice(0, 260) : '';
         const ref = parseSourceFileReference(decoded, parentTxt);
         if (!ref) return;
@@ -5308,36 +5873,36 @@ function saveSearchProviderSettingsUI() {
             fast_media_search: fastMedia
         })
     })
-    .then(r => r.json())
-    .then(data => {
-        if (tavilyInput) tavilyInput.value = '';
-        if (braveInput) braveInput.value = '';
-        if (serperInput) serperInput.value = '';
-        if (googleKeyInput) googleKeyInput.value = '';
-        agenticSettings.tavilyApiKey = '';
-        agenticSettings.braveApiKey = '';
-        agenticSettings.serperApiKey = '';
-        agenticSettings.googleApiKey = '';
-        fetchSearchProviderSettings();
-        updateSearchProviderStatusBadge(data.configured);
-        if (saveMsg) {
-            saveMsg.style.display = 'inline';
-            saveMsg.textContent = 'Saved to server & browser!';
-            setTimeout(() => { saveMsg.style.display = 'none'; }, 3000);
-        }
-    })
-    .catch(() => {
-        updateSearchProviderStatusBadge();
-        if (saveMsg) {
-            saveMsg.style.display = 'inline';
-            saveMsg.textContent = 'Saved to browser!';
-            setTimeout(() => { saveMsg.style.display = 'none'; }, 3000);
-        }
-    });
+        .then(r => r.json())
+        .then(data => {
+            if (tavilyInput) tavilyInput.value = '';
+            if (braveInput) braveInput.value = '';
+            if (serperInput) serperInput.value = '';
+            if (googleKeyInput) googleKeyInput.value = '';
+            agenticSettings.tavilyApiKey = '';
+            agenticSettings.braveApiKey = '';
+            agenticSettings.serperApiKey = '';
+            agenticSettings.googleApiKey = '';
+            fetchSearchProviderSettings();
+            updateSearchProviderStatusBadge(data.configured);
+            if (saveMsg) {
+                saveMsg.style.display = 'inline';
+                saveMsg.textContent = 'Saved to server & browser!';
+                setTimeout(() => { saveMsg.style.display = 'none'; }, 3000);
+            }
+        })
+        .catch(() => {
+            updateSearchProviderStatusBadge();
+            if (saveMsg) {
+                saveMsg.style.display = 'inline';
+                saveMsg.textContent = 'Saved to browser!';
+                setTimeout(() => { saveMsg.style.display = 'none'; }, 3000);
+            }
+        });
 }
 
 const webToolNames = ['web_search', 'youtube_search', 'fetch_url', 'google_search', 'create_3d_model', 'minnie_express'];
-const localToolNames = ['read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'execute_command'];
+const localToolNames = ['read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'inspect_live_preview', 'execute_command'];
 
 function syncMasterCheckboxes() {
     const masterWebToggle = document.getElementById('tool-master-web');
@@ -5373,7 +5938,7 @@ function syncFastMediaSearchToggle(enabled) {
         body: JSON.stringify({
             fast_media_search: !!enabled
         })
-    }).catch(() => {});
+    }).catch(() => { });
 }
 
 function onFastMediaSearchToggleChange() {
@@ -5635,6 +6200,7 @@ function initAgenticSettingsUI() {
         search_files: document.getElementById('tool-enable-search-files'),
         write_file: document.getElementById('tool-enable-write'),
         edit_file: document.getElementById('tool-enable-edit'),
+        inspect_live_preview: document.getElementById('tool-enable-inspect-preview'),
         execute_command: document.getElementById('tool-enable-command'),
         web_search: document.getElementById('tool-enable-web-search'),
         youtube_search: document.getElementById('tool-enable-youtube-search'),
@@ -5805,7 +6371,7 @@ async function syncAuthorizedPathsFromServer() {
             saveAgenticSettings();
             renderAuthorizedPathsTags();
         }
-    } catch (e) {}
+    } catch (e) { }
 }
 
 window.addEventListener('DOMContentLoaded', () => {
@@ -5869,7 +6435,7 @@ async function removeAuthorizedPath(idx) {
 function getActiveToolsPayload() {
     if (window.serverToolsDisabled) return [];
     const isWebRetrieval = webRetrievalEnabled ? webRetrievalEnabled.checked : true;
-    const knownTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'execute_command'];
+    const knownTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'inspect_live_preview', 'execute_command'];
 
     const activeList = knownTools.filter(name => {
         if ((name === 'web_search' || name === 'youtube_search' || name === 'google_search' || name === 'fetch_url') && !isWebRetrieval) {
@@ -5939,7 +6505,7 @@ let currentOperationalMode = 'chat'; // 'chat' or 'agentic'
 function setOperationalMode(mode, skipSync = false) {
     if (mode !== 'chat' && mode !== 'agentic') mode = 'chat';
     currentOperationalMode = mode;
-    try { localStorage.setItem('moecher_operational_mode', mode); } catch (e) {}
+    try { localStorage.setItem('moecher_operational_mode', mode); } catch (e) { }
 
     const btnChat = document.getElementById('mode-btn-chat');
     const btnAgentic = document.getElementById('mode-btn-agentic');
@@ -5965,24 +6531,35 @@ function setOperationalMode(mode, skipSync = false) {
     }
     if (statusDesc) {
         statusDesc.textContent = (mode === 'chat')
-            ? 'Chat Mode: Code, HTML, and models output directly in chat markdown unless file creation is explicitly requested.'
-            : 'Agentic Mode: Unrestricted autonomous filesystem access. Model creates and modifies files directly in workspace.';
+            ? 'Chat Mode: Conversational sampling profile active. Code and HTML output directly in chat markdown unless file creation is explicitly requested.'
+            : 'Agentic Mode: Coding & tool-optimized sampling profile active. Autonomous filesystem access creates and modifies workspace files directly.';
     }
 
+    applyModeSamplingProfileToUI(mode);
+
     if (!skipSync) {
-        syncOperationalModeWithBackend(mode);
+        syncOperationalModeWithBackend(mode, true);
     }
 }
 
-async function syncOperationalModeWithBackend(mode) {
+async function syncOperationalModeWithBackend(mode, pushProfileParams = false) {
     try {
+        const eff = resolveEffectiveModeSampling(mode);
+        const body = {
+            operational_mode: mode,
+            intent_gating: (mode === 'chat')
+        };
+        if (pushProfileParams && eff) {
+            body.temperature = eff.temperature;
+            body.repetition_penalty = eff.repetition_penalty;
+            body.reasoning_effort = eff.thinking_enabled === false ? 'none' : (eff.reasoning_effort || 'high');
+            body.thinking_budget = eff.thinking_budget || 0;
+            body.thinking_enabled = eff.thinking_enabled !== false;
+        }
         await fetch(`${getApiBase()}/api/system/configure`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                operational_mode: mode,
-                intent_gating: (mode === 'chat')
-            })
+            body: JSON.stringify(body)
         });
     } catch (e) {
         console.warn('Failed to sync operational mode with server:', e);
@@ -6005,80 +6582,42 @@ async function fetchBackendSystemPrompt() {
             setOperationalMode(serverMode, true);
         } else {
             let localMode = 'chat';
-            try { localMode = localStorage.getItem('moecher_operational_mode') || 'chat'; } catch (e) {}
+            try { localMode = localStorage.getItem('moecher_operational_mode') || 'chat'; } catch (e) { }
             setOperationalMode(localMode, true);
         }
         const savedInstanceId = localStorage.getItem('moecher_server_instance_id');
         const savedModelId = localStorage.getItem('moecher_active_model_id');
         const isNewServerInstance = data && ((data.server_instance_id && ((lastServerInstanceId && lastServerInstanceId !== data.server_instance_id) || (savedInstanceId !== data.server_instance_id))) || (data.model_id && savedModelId !== data.model_id));
         if (data && data.server_instance_id) {
-            try { localStorage.setItem('moecher_server_instance_id', String(data.server_instance_id)); } catch(e) {}
+            try { localStorage.setItem('moecher_server_instance_id', String(data.server_instance_id)); } catch (e) { }
         }
         if (data && data.model_id) {
-            try { localStorage.setItem('moecher_active_model_id', String(data.model_id)); } catch(e) {}
+            if (!currentModelId) currentModelId = String(data.model_id);
+            try { localStorage.setItem('moecher_active_model_id', String(data.model_id)); } catch (e) { }
         }
-        const savedModelChanged = !!(data && data.model_id && savedModelId && savedModelId !== data.model_id);
-        const savedTemp = localStorage.getItem('moecher_temperature');
-        if (data && data.temperature !== undefined && tempSlider && (!savedTemp || savedModelChanged)) {
-            tempSlider.value = data.temperature;
-            if (tempVal) tempVal.textContent = parseFloat(data.temperature).toFixed(1);
-            try { localStorage.setItem('moecher_temperature', String(data.temperature)); } catch(e) {}
-        } else if (savedTemp !== null && tempSlider) {
-            tempSlider.value = savedTemp;
-            if (tempVal) tempVal.textContent = parseFloat(savedTemp).toFixed(1);
-        }
-        const savedRep = localStorage.getItem('moecher_repetition_penalty');
-        if (data && data.repetition_penalty !== undefined && repPenaltySlider && (!savedRep || isNewServerInstance)) {
-            repPenaltySlider.value = data.repetition_penalty;
-            if (repPenaltyVal) repPenaltyVal.textContent = parseFloat(data.repetition_penalty).toFixed(2);
-            try { localStorage.setItem('moecher_repetition_penalty', String(data.repetition_penalty)); } catch(e) {}
-        } else if (savedRep !== null && repPenaltySlider) {
-            repPenaltySlider.value = savedRep;
-            if (repPenaltyVal) repPenaltyVal.textContent = parseFloat(savedRep).toFixed(2);
-        } else if (data && data.repetition_penalty !== undefined && repPenaltySlider) {
-            repPenaltySlider.value = data.repetition_penalty;
-            if (repPenaltyVal) repPenaltyVal.textContent = parseFloat(data.repetition_penalty).toFixed(2);
-        }
-        const savedEffort = localStorage.getItem('moecher_reasoning_effort');
-        if (data && data.reasoning_effort !== undefined && reasoningEffort && (!savedEffort || isNewServerInstance)) {
-            reasoningEffort.value = data.reasoning_effort;
-            try { localStorage.setItem('moecher_reasoning_effort', String(data.reasoning_effort)); } catch(e) {}
-        }
-        const hasManualBudget = localStorage.getItem('moecher_thinking_budget_manual') === '1';
-        if (data && data.thinking_budget !== undefined && thinkingBudget && (!hasManualBudget || isNewServerInstance)) {
-            thinkingBudget.value = data.thinking_budget;
-            try { localStorage.setItem('moecher_thinking_budget', String(data.thinking_budget)); } catch(e) {}
-            if (Number(data.thinking_budget) <= 0) {
-                try { localStorage.removeItem('moecher_thinking_budget_manual'); } catch(e) {}
-            }
+        if (data && (data.recommended_sampling_chat || data.recommended_sampling_agentic)) {
+            if (!currentModelData) currentModelData = {};
+            if (data.recommended_sampling_chat) currentModelData.recommended_sampling_chat = data.recommended_sampling_chat;
+            if (data.recommended_sampling_agentic) currentModelData.recommended_sampling_agentic = data.recommended_sampling_agentic;
         }
         if (data && data.max_tokens !== undefined && tokensInput && !tokensInput.dataset.manualModified) {
             tokensInput.value = data.max_tokens;
         }
-        const savedThinking = localStorage.getItem('moecher_thinking_enabled');
-        if (data && data.thinking_enabled !== undefined && thinkingEnabled && (savedThinking === null || isNewServerInstance)) {
-            thinkingEnabled.checked = !!data.thinking_enabled;
-            try { localStorage.setItem('moecher_thinking_enabled', String(!!data.thinking_enabled)); } catch(e) {}
-        }
-        const savedAntiLoop = localStorage.getItem('moecher_anti_loop_enabled');
         const savedCpuExp = localStorage.getItem('moecher_cpu_experts_enabled');
         if (data && cpuExpertsEnabled) {
             if (data.supports_cpu_experts === false) {
                 cpuExpertsEnabled.checked = false;
                 cpuExpertsEnabled.disabled = true;
-                try { localStorage.setItem('moecher_cpu_experts_enabled', 'false'); } catch(e) {}
+                try { localStorage.setItem('moecher_cpu_experts_enabled', 'false'); } catch (e) { }
             } else {
                 cpuExpertsEnabled.disabled = false;
                 if (data.cpu_experts !== undefined && (savedCpuExp === null || isNewServerInstance)) {
                     cpuExpertsEnabled.checked = !!data.cpu_experts;
-                    try { localStorage.setItem('moecher_cpu_experts_enabled', String(!!data.cpu_experts)); } catch(e) {}
+                    try { localStorage.setItem('moecher_cpu_experts_enabled', String(!!data.cpu_experts)); } catch (e) { }
                 }
             }
         }
-        if (data && data.anti_loop !== undefined && antiLoopEnabled && (savedAntiLoop === null || isNewServerInstance)) {
-            antiLoopEnabled.checked = !!data.anti_loop;
-            try { localStorage.setItem('moecher_anti_loop_enabled', String(!!data.anti_loop)); } catch(e) {}
-        }
+        applyModeSamplingProfileToUI(currentOperationalMode);
         if (data && data.system_prompt !== undefined) {
             if (systemPromptInput) {
                 systemPromptInput.value = data.system_prompt;
@@ -6175,7 +6714,7 @@ async function initSystemPromptSync() {
 
     if (!window.serverToolsDisabled) {
         const activeTools = getActiveToolsPayload();
-        const allTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'write_file', 'edit_file', 'execute_command'];
+        const allTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'inspect_live_preview', 'execute_command'];
         const hasCustomToolConfig = (activeTools.length !== allTools.length);
         if (hasCustomToolConfig) {
             syncToolSettingsWithBackend();
@@ -6509,14 +7048,15 @@ function buildOptimizedMessagesPayload() {
         if (!m || m.role !== 'user' || typeof m.content !== 'string') return false;
         const s = m.content;
         return s.startsWith('Continue writing your response directly') ||
-               s.startsWith('Please synthesize and provide your comprehensive findings') ||
-               s.startsWith('[Citation & Snippet Verification Gate') ||
-               s.startsWith('[Mandatory Pre-Report Verification') ||
-               s.startsWith('[Context Window Limit Reached') ||
-               s.startsWith('[Audit Continuation') ||
-               s.startsWith('[System Tool Reminder') ||
-               s.startsWith('Please provide the answer directly') ||
-               s.startsWith('Please provide the complete answer');
+            s.startsWith('Please synthesize and provide your comprehensive findings') ||
+            s.startsWith('[Citation & Snippet Verification Gate') ||
+            s.startsWith('[Mandatory Pre-Report Verification') ||
+            s.startsWith('[Context Window Limit Reached') ||
+            s.startsWith('[Audit Continuation') ||
+            s.startsWith('[System Tool Reminder') ||
+            s.startsWith('Please provide the answer directly') ||
+            s.startsWith('Please provide the complete answer') ||
+            s.startsWith('Please provide your clear, user-facing final answer');
     };
 
     let historySlice = chatHistory.slice();
@@ -6635,7 +7175,24 @@ function buildOptimizedMessagesPayload() {
         const estimateHistoryMsgChars = (m) => {
             if (!m) return 0;
             const c = m.content;
-            let sz = (typeof c === 'string' ? c.length : JSON.stringify(c || '').length) + 64;
+            let sz = 64;
+            if (typeof c === 'string') {
+                sz += c.length;
+            } else if (Array.isArray(c)) {
+                for (const part of c) {
+                    if (!part) continue;
+                    if (part.type === 'text' && typeof part.text === 'string') {
+                        sz += part.text.length;
+                    } else if (part.type === 'image_url' || part.image_url || part.type === 'image') {
+                        // Vision encoder projects an image into ~576 tokens (~2,048 chars equivalent), not ~300KB of raw base64
+                        sz += 2048;
+                    } else {
+                        sz += JSON.stringify(part).length;
+                    }
+                }
+            } else if (c) {
+                sz += JSON.stringify(c).length;
+            }
             if (Array.isArray(m.tool_calls)) {
                 for (const tc of m.tool_calls) {
                     const a = (tc && tc.function) ? tc.function.arguments : (tc ? tc.arguments : '');
@@ -6645,21 +7202,39 @@ function buildOptimizedMessagesPayload() {
             return sz;
         };
 
+        // Prior turns (0..tStart-1) have intermediate tool loops condensed into a compact digest below,
+        // and server-side prune_messages_to_fit evicts oldest prior turns before touching the active turn.
+        let priorCondensedChars = 0;
+        for (let i = 0; i < tStart && i < historySlice.length; i++) {
+            const pm = historySlice[i];
+            if (!pm) continue;
+            if (pm.role === 'tool' || pm.role === 'function') continue;
+            if (pm.role === 'assistant' && Array.isArray(pm.tool_calls) && pm.tool_calls.length > 0 &&
+                (!pm.content || typeof pm.content !== 'string' || pm.content.trim().length < 200)) {
+                priorCondensedChars += 120;
+            } else {
+                priorCondensedChars += estimateHistoryMsgChars(pm);
+            }
+        }
+
         let estChars = (messagesToSend[0] ? messagesToSend[0].content.length : 0) +
-                       (activeTurnCompactionState.frozenLedgerText ? activeTurnCompactionState.frozenLedgerText.length : 0);
-        for (let i = 0; i <= tStart && i < historySlice.length; i++) {
-            estChars += estimateHistoryMsgChars(historySlice[i]);
+            (activeTurnCompactionState.frozenLedgerText ? activeTurnCompactionState.frozenLedgerText.length : 0) +
+            Math.min(priorCondensedChars, Math.floor(charCeiling * 0.22));
+        if (tStart >= 0 && tStart < historySlice.length) {
+            estChars += estimateHistoryMsgChars(historySlice[tStart]);
         }
         for (let i = cIdx; i < historySlice.length; i++) {
             estChars += estimateHistoryMsgChars(historySlice[i]);
         }
 
         if (estChars > charCeiling && historySlice.length > cIdx + 4) {
-            // Protect up to the newest 4 tool rounds (bounded by 65% of charCeiling) in verbatim raw form
+            // Protect up to the newest 14 tool rounds on >=32K models (6 on <=20K, bounded by 72% of charCeiling) in verbatim raw form
+            // so multi-file inspections (e.g. 7-12 modular project files) remain simultaneously visible without cyclic eviction thrashing!
+            const maxRawKeptRounds = (modelMaxCtx <= 20480) ? 6 : 14;
             let newCompactIdx = historySlice.length;
             let keptRecentChars = 0;
             let keptRounds = 0;
-            while (newCompactIdx > cIdx && keptRounds < 4) {
+            while (newCompactIdx > cIdx && keptRounds < maxRawKeptRounds) {
                 let stepIdx = newCompactIdx - 1;
                 let stepChars = 0;
                 while (stepIdx > tStart && (historySlice[stepIdx].role === 'tool' || historySlice[stepIdx].role === 'function')) {
@@ -6672,7 +7247,7 @@ function buildOptimizedMessagesPayload() {
                 } else {
                     break;
                 }
-                if (keptRounds > 0 && (keptRecentChars + stepChars) > charCeiling * 0.65) {
+                if (keptRounds > 0 && (keptRecentChars + stepChars) > charCeiling * 0.72) {
                     break;
                 }
                 keptRecentChars += stepChars;
@@ -6691,7 +7266,23 @@ function buildOptimizedMessagesPayload() {
                     activeTurnCompactionState.factLedger,
                     compactedRoundsCount > 0 ? compactedRoundsCount : undefined
                 );
-                console.log(`[Batched Fact-Ledger Compaction] Rolled Rounds 1..${compactedRoundsCount} into Frozen Fact Ledger (${activeTurnCompactionState.frozenLedgerText.length} chars); next 4-6 rounds will hit fast incremental KV cache!`);
+                console.log(`[Batched Fact-Ledger Compaction] Rolled Rounds 1..${compactedRoundsCount} into Frozen Fact Ledger (${activeTurnCompactionState.frozenLedgerText.length} chars); keeping ${keptRounds} raw rounds in active window!`);
+            }
+        }
+    }
+
+    // Track the newest 2 active-turn non-prefix assistant rounds that carry reasoning_content so even when
+    // "Omit Past Reasoning" is enabled, thinking models retain a compact finalized <think> tail and never
+    // collapse into 0-token `<think></think>` reflex mode after compaction or cache rebuilds.
+    const recentActiveReasoningIdxs = new Set();
+    {
+        const activeFloor = (lastUserIdx !== -1) ? lastUserIdx : Math.max(0, historySlice.length - 1);
+        let foundRecentRc = 0;
+        for (let ri = historySlice.length - 1; ri >= activeFloor && foundRecentRc < 2; ri--) {
+            const rm = historySlice[ri];
+            if (rm && rm.role === 'assistant' && !rm.prefix && typeof rm.reasoning_content === 'string' && rm.reasoning_content.trim().length > 0) {
+                recentActiveReasoningIdxs.add(ri);
+                foundRecentRc++;
             }
         }
     }
@@ -6699,8 +7290,7 @@ function buildOptimizedMessagesPayload() {
     for (let idx = 0; idx < historySlice.length; idx++) {
         // Inject Frozen Fact Ledger checkpoint at turnStartIdx + 1 and skip already-compacted raw messages
         if (activeTurnCompactionState && activeTurnCompactionState.active && sliceStartIdx === 0 &&
-            activeTurnCompactionState.compactedUpToIdx > activeTurnCompactionState.turnStartIdx + 1)
-        {
+            activeTurnCompactionState.compactedUpToIdx > activeTurnCompactionState.turnStartIdx + 1) {
             if (idx === activeTurnCompactionState.turnStartIdx + 1 && activeTurnCompactionState.frozenLedgerText) {
                 messagesToSend.push({
                     role: 'assistant',
@@ -6741,7 +7331,7 @@ function buildOptimizedMessagesPayload() {
                             else if (parsed.command) argSummary = parsed.command.slice(0, 120);
                             else if (parsed.url) argSummary = parsed.url;
                             else if (parsed.query) argSummary = parsed.query;
-                        } catch (_) {}
+                        } catch (_) { }
                         pendingPriorToolSummary.push(argSummary ? `${fn}: ${argSummary}` : fn);
                     }
                     continue;
@@ -6781,7 +7371,7 @@ function buildOptimizedMessagesPayload() {
             }
             if (typeof safeContent === 'string' &&
                 (/^\s*\[Workspace\s*&\s*Tool\s*Activity\s+in\s+this\s+turn:/i.test(safeContent) ||
-                 /^\s*\[Earlier\s+inspected\s+files\/commands\s+in\s+this\s+session:/i.test(safeContent))) {
+                    /^\s*\[Earlier\s+inspected\s+files\/commands\s+in\s+this\s+session:/i.test(safeContent))) {
                 continue;
             }
             // Drop stale prior-turn unfulfilled action promises ("Let me check your repo!") so they never few-shot poison later turns!
@@ -6820,8 +7410,23 @@ function buildOptimizedMessagesPayload() {
 
         // Preserve reasoning traces across tool rounds of the current active turn (per encoding_qwen4.py),
         // while omitting completed <think> scratchpads from earlier user turns and active `prefix: true` continuations.
-        if (isCurrentActiveTurn && !msg.prefix && agenticSettings.omitPastReasoning === false && msg.reasoning_content) {
-            cleanedMsg.reasoning_content = msg.reasoning_content;
+        if (isCurrentActiveTurn && !msg.prefix && msg.reasoning_content) {
+            if (agenticSettings.omitPastReasoning === false) {
+                cleanedMsg.reasoning_content = msg.reasoning_content;
+            } else if (recentActiveReasoningIdxs.has(idx)) {
+                const rcStr = String(msg.reasoning_content);
+                if (rcStr.length <= 580) {
+                    cleanedMsg.reasoning_content = rcStr;
+                } else {
+                    let tail = rcStr.slice(-560);
+                    const nlIdx = tail.indexOf('\n');
+                    if (nlIdx !== -1 && nlIdx < 160) tail = tail.slice(nlIdx + 1);
+                    else tail = tail.replace(/^\S*\s+/, '');
+                    cleanedMsg.reasoning_content = '... ' + tail.trim();
+                }
+            } else if (msg.reasoning_note) {
+                cleanedMsg.reasoning_note = msg.reasoning_note;
+            }
         } else if (!msg.prefix && msg.reasoning_note) {
             cleanedMsg.reasoning_note = msg.reasoning_note;
         }
@@ -6841,9 +7446,37 @@ function buildOptimizedMessagesPayload() {
     return messagesToSend;
 }
 
+// Strict classifier for pure read-only shell inspection commands (`sed -n`, `cat`, `grep`, `head`, `tail`, `wc`, `ls`, etc.).
+// Any command with file output redirection (`>`, `>>`), subshells, in-place edit flags (`sed -i`), build/runtime execution,
+// or unknown verbs conservatively returns `false` (treated as potentially workspace-mutating).
+function isReadOnlyShellCommand(rawCmd) {
+    if (typeof rawCmd !== 'string') return false;
+    const cmd = rawCmd.trim();
+    if (!cmd || cmd.length > 600) return false;
+    if (/[`]|(?:\$\()|<<|\r|\n/.test(cmd)) return false;
+    if (/\bsed\b[^;|&\n]*(?:\s-[a-zA-Z]*i\b|\s--in-place\b)/.test(cmd)) return false;
+    if (/\bperl\b[^;|&\n]*\s-[a-zA-Z]*i\b/.test(cmd)) return false;
+    if (/\bfind\b[^;|&\n]*\s-(?:delete|exec|execdir|ok|fls|fprint)\b/.test(cmd)) return false;
+    if (/\bawk\b[\s\S]*\bsystem\s*\(/.test(cmd)) return false;
+    if (/\bgit\b\s+(?!status\b|diff\b|log\b|show\b|branch\s+(?:-[av]|--list|--show-current)\b|rev-parse\b|ls-files\b)/i.test(cmd)) return false;
+    if (/\b(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|truncate|dd|tee|patch|install|ln|unlink|shred|curl|wget|npm|npx|yarn|pnpm|pip|pip3|python|python3|py|node|deno|bun|gcc|g\+\+|clang|cl|cmake|make|ninja|cargo|go|rustc|javac|powershell|pwsh|cmd|bash|sh|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|New-Item|Rename-Item|Clear-Content)\b/i.test(cmd)) {
+        return false;
+    }
+    // Strip single- and double-quoted literals before checking unquoted `>` redirections and splitting command segments
+    const unquoted = cmd
+        .replace(/'[^']*'/g, '""')
+        .replace(/"(?:\\.|[^"\\])*"/g, '""')
+        .replace(/\b[12]?>\s*(?:\/dev\/null|nul|&[12])\b/gi, ' ');
+    if (unquoted.includes('>')) return false;
+    const segments = unquoted.split(/(?:\|\||&&|[;|])/).map(s => s.trim()).filter(Boolean);
+    if (segments.length === 0) return false;
+    const allowedVerbRe = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:ls|dir|cat|type|head|tail|sed|awk|grep|egrep|fgrep|rg|find|wc|stat|file|diff|cmp|pwd|whoami|uname|which|where|du|df|sort|uniq|cut|tr|nl|less|more|true|echo|printf|git|Get-Content|Select-String|Get-ChildItem|Get-Item|Measure-Object|Test-Path)\b/i;
+    return segments.every(seg => allowedVerbRe.test(seg));
+}
+
 function partitionContentAndThinking(raw) {
     if (!raw) return { thinking: '', content: '', isThinkingOpen: false };
-    
+
     // Check if currently inside an unclosed <think> tag
     const lastOpen = raw.lastIndexOf('<think>');
     const lastClose = raw.lastIndexOf('</think>');
@@ -6885,6 +7518,7 @@ function extractToolCallsFromContent(text) {
         else if (name === 'grep' || name === 'grep_search' || name === 'ripgrep' || name === 'rg' || name === 'find_in_files' || name === 'search_code') name = 'search_files';
         else if (name === 'write' || name === 'create_file') name = 'write_file';
         else if (name === 'edit' || name === 'modify_file') name = 'edit_file';
+        else if (name === 'browser_eval' || name === 'eval_preview' || name === 'inspect_preview' || name === 'preview_eval' || name === 'browser_console') name = 'inspect_live_preview';
         // Only accept calls for tools that are currently active or valid MCP servers
         if (!activeTools.includes(name) && !name.startsWith('mcp__') && !name.startsWith('tinobruno-')) {
             return;
@@ -6908,6 +7542,47 @@ function extractToolCallsFromContent(text) {
         });
     }
 
+    const stringOnlyKeys = new Set(['code', 'content', 'replacement_content', 'target_content', 'old_content', 'path', 'command', 'query', 'url', 'name', 'expression', 'mode', 'pattern']);
+    function tryAddXmlFunctionMatch(nemoFnMatch, hasClosingWrapper = true) {
+        if (!nemoFnMatch) return false;
+        const hasClosingFn = /<\/\s*function\s*>\s*$/i.test(nemoFnMatch[0]);
+        const fnName = nemoFnMatch[1];
+        const fnBody = nemoFnMatch[2];
+        const argsObj = {};
+        const paramRegex = /<\s*parameter\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?[^>]*>([\s\S]*?)(?=<\/\s*parameter\s*>|<\s*parameter\b|$)/gi;
+        let pm;
+        let anyUnclosedParam = false;
+        while ((pm = paramRegex.exec(fnBody)) !== null) {
+            const afterParam = fnBody.slice(pm.index + pm[0].length);
+            if (!/^\s*<\/\s*parameter\s*>/i.test(afterParam)) {
+                anyUnclosedParam = true;
+            }
+            const pName = pm[1].trim();
+            let pVal = pm[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+            if (!stringOnlyKeys.has(pName)) {
+                const trimmedVal = pVal.trim();
+                const lowVal = trimmedVal.toLowerCase();
+                if (lowVal === 'true') pVal = true;
+                else if (lowVal === 'false') pVal = false;
+                else if (lowVal === 'null' || lowVal === 'none') pVal = null;
+                else {
+                    try {
+                        pVal = JSON.parse(trimmedVal);
+                    } catch (e) {
+                        pVal = trimmedVal;
+                    }
+                }
+            }
+            argsObj[pName] = pVal;
+        }
+        if ((fnName === 'write_file' || fnName === 'edit_file' || fnName === 'write' || fnName === 'create_file' || fnName === 'edit') &&
+            (!hasClosingWrapper || !hasClosingFn || anyUnclosedParam)) {
+            argsObj.__truncated = true;
+        }
+        addCall(fnName, argsObj);
+        return true;
+    }
+
     // 1. XML <tool_call> tags (standard JSON or Nemotron/Qwen <function=...> XML)
     const toolCallRegex = /<\s*tool_call>([\s\S]*?)(?:<\/\s*tool_call>|$)/gi;
     let m;
@@ -6918,43 +7593,7 @@ function extractToolCallsFromContent(text) {
 
         // Check Qwen / Nemotron XML format: <function=name><parameter=k>v</parameter></function>
         const nemoFnMatch = inner.match(/<\s*function\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?\s*>([\s\S]*?)(?:<\/\s*function\s*>|$)/i);
-        if (nemoFnMatch) {
-            const hasClosingFn = /<\/\s*function\s*>\s*$/i.test(nemoFnMatch[0]);
-            const fnName = nemoFnMatch[1];
-            const fnBody = nemoFnMatch[2];
-            const argsObj = {};
-            const paramRegex = /<\s*parameter\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?[^>]*>([\s\S]*?)(?=<\/\s*parameter\s*>|<\s*parameter\b|$)/gi;
-            let pm;
-            let anyUnclosedParam = false;
-            const stringOnlyKeys = new Set(['code', 'content', 'replacement_content', 'target_content', 'old_content', 'path', 'command', 'query', 'url', 'name', 'expression', 'mode', 'pattern']);
-            while ((pm = paramRegex.exec(fnBody)) !== null) {
-                const afterParam = fnBody.slice(pm.index + pm[0].length);
-                if (!/^\s*<\/\s*parameter\s*>/i.test(afterParam)) {
-                    anyUnclosedParam = true;
-                }
-                const pName = pm[1].trim();
-                let pVal = pm[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
-                if (!stringOnlyKeys.has(pName)) {
-                    const trimmedVal = pVal.trim();
-                    const lowVal = trimmedVal.toLowerCase();
-                    if (lowVal === 'true') pVal = true;
-                    else if (lowVal === 'false') pVal = false;
-                    else if (lowVal === 'null' || lowVal === 'none') pVal = null;
-                    else {
-                        try {
-                            pVal = JSON.parse(trimmedVal);
-                        } catch (e) {
-                            pVal = trimmedVal;
-                        }
-                    }
-                }
-                argsObj[pName] = pVal;
-            }
-            if ((fnName === 'write_file' || fnName === 'edit_file' || fnName === 'write' || fnName === 'create_file' || fnName === 'edit') &&
-                (!hasClosingToolCall || !hasClosingFn || anyUnclosedParam)) {
-                argsObj.__truncated = true;
-            }
-            addCall(fnName, argsObj);
+        if (tryAddXmlFunctionMatch(nemoFnMatch, hasClosingToolCall)) {
             continue;
         }
 
@@ -6983,6 +7622,15 @@ function extractToolCallsFromContent(text) {
         }
     }
 
+    // 1.5 Standalone Qwen / Nemotron <function=NAME>...</function> without outer <tool_call> wrapper
+    if (calls.length === 0 && /<\s*function\s*(?:name\s*)?=/i.test(text)) {
+        const bareFnRegex = /<\s*function\s*(?:name\s*)?=\s*["']?([a-zA-Z0-9_-]+)["']?\s*>([\s\S]*?)(?:<\/\s*function\s*>|$)/gi;
+        let bm;
+        while ((bm = bareFnRegex.exec(text)) !== null) {
+            tryAddXmlFunctionMatch(bm, true);
+        }
+    }
+
     // 2. DeepSeek DSML / special tokens
     const dsmlRegex = /<[｜|]?tool call begin[｜|]>(?:(?:[a-zA-Z0-9_-]+):[0-9]+\n)?([\s\S]*?)<[｜|]?tool call end[｜|]>/gi;
     while ((m = dsmlRegex.exec(text)) !== null) {
@@ -6996,7 +7644,7 @@ function extractToolCallsFromContent(text) {
             try {
                 const parsed = JSON.parse(inner);
                 if (parsed.name) addCall(parsed.name, parsed.arguments || parsed);
-            } catch (e) {}
+            } catch (e) { }
         }
     }
 
@@ -7065,7 +7713,7 @@ function extractToolCallsFromContent(text) {
                             addCall(name, args || {});
                         }
                     }
-                } catch (e) {}
+                } catch (e) { }
                 i = end + 1;
                 continue;
             }
@@ -7085,8 +7733,11 @@ function isKnownToolCallIdentifier(name) {
         'create_3d_model', 'model_3d',
         'minnie_express', 'set_expression', 'avatar_expression', 'express_emotion', 'minnie_emotion',
         'read_file', 'view_file',
+        'list_directory', 'list_dir', 'list_files',
+        'search_files', 'grep_search', 'find_in_files', 'search_code',
         'write_file', 'create_file',
         'edit_file', 'modify_file',
+        'inspect_live_preview', 'browser_eval', 'eval_preview', 'inspect_preview', 'preview_eval', 'browser_console',
         'execute_command', 'run_command',
         'record_finding', 'record_ruled_out'
     ]);
@@ -7096,14 +7747,14 @@ function isKnownToolCallIdentifier(name) {
 function isParsedObjectToolCall(parsed) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
     const rawName = parsed.name || parsed.tool || parsed.tool_name || parsed.function_name ||
-                    (parsed.function && (typeof parsed.function === 'string' ? parsed.function : parsed.function.name));
+        (parsed.function && (typeof parsed.function === 'string' ? parsed.function : parsed.function.name));
     if (!isKnownToolCallIdentifier(rawName)) return false;
     return (parsed.arguments !== undefined || parsed.parameters !== undefined || parsed.args !== undefined ||
-            (parsed.function && typeof parsed.function === 'object') ||
-            parsed.code !== undefined || parsed.content !== undefined ||
-            parsed.path !== undefined || parsed.command !== undefined || parsed.query !== undefined ||
-            parsed.url !== undefined || parsed.file !== undefined || parsed.area !== undefined ||
-            parsed.expression !== undefined || parsed.emotion !== undefined);
+        (parsed.function && typeof parsed.function === 'object') ||
+        parsed.code !== undefined || parsed.content !== undefined ||
+        parsed.path !== undefined || parsed.command !== undefined || parsed.query !== undefined ||
+        parsed.url !== undefined || parsed.file !== undefined || parsed.area !== undefined ||
+        parsed.expression !== undefined || parsed.emotion !== undefined);
 }
 
 function stripToolCallsFromText(text, preserveOuterWhitespace = false) {
@@ -7116,6 +7767,7 @@ function stripToolCallsFromText(text, preserveOuterWhitespace = false) {
     out = out.replace(/<\s*tool_call>[\s\S]*?(?:<\/\s*tool_call>|$)/gi, '');
     out = out.replace(/<\/?\s*tool_calls?>/gi, '');
     out = out.replace(/<\s*function_call>[\s\S]*?(?:<\/\s*function_call>|$)/gi, '');
+    out = out.replace(/<\s*function\s*(?:name\s*)?=\s*["']?[a-zA-Z0-9_-]+["']?\s*>[\s\S]*?(?:<\/\s*function\s*>|$)/gi, '');
 
     // 2. Remove DeepSeek tokens
     out = out.replace(/<\s*[｜|]?tool call begin[｜|]>[\s\S]*?(?:<\s*[｜|]?tool call end[｜|]>|$)/gi, '');
@@ -7128,7 +7780,7 @@ function stripToolCallsFromText(text, preserveOuterWhitespace = false) {
         try {
             const parsed = JSON.parse(jsonBody.trim());
             if (isParsedObjectToolCall(parsed)) return '';
-        } catch (_) {}
+        } catch (_) { }
         return fullMatch;
     });
     out = out.replace(/```(?:json)?\s*\n?(\{\s*"(?:name|function|tool)"\s*:\s*"([^"]+)"[^`]*)$/gi, (fullMatch, _body, toolName) => {
@@ -7422,9 +8074,9 @@ async function executeTavilySearchJS(query, apiKey, maxResults = 5) {
     if (!key) {
         return {
             output: "[Tavily Search API Key Not Configured]\n\n" +
-                    "Tavily provides 1,000 free web searches monthly without requiring a credit card.\n" +
-                    "1. Get your free API key at: https://tavily.com\n" +
-                    "2. Save your API key in Settings.",
+                "Tavily provides 1,000 free web searches monthly without requiring a credit card.\n" +
+                "1. Get your free API key at: https://tavily.com\n" +
+                "2. Save your API key in Settings.",
             retrieved_document: null
         };
     }
@@ -7662,10 +8314,351 @@ function executeBrowserFetch(url, mode = 'text', pattern = '', maxChars = 4000) 
     });
 }
 
+function formatPreviewConsoleTelemetry(logs, maxEntries = 8) {
+    if (!Array.isArray(logs) || logs.length === 0) return '';
+    const grouped = [];
+    const seenIdx = new Map();
+    for (const item of logs) {
+        if (!item || item.level === 'error') continue;
+        const lvl = String(item.level || 'log').toUpperCase();
+        const msg = String(item.message || '').replace(/\s+/g, ' ').trim();
+        if (!msg) continue;
+        const clipped = msg.length > 220 ? (msg.slice(0, 217) + '...') : msg;
+        const key = `${lvl}::${clipped}`;
+        if (seenIdx.has(key)) {
+            grouped[seenIdx.get(key)].count++;
+        } else {
+            seenIdx.set(key, grouped.length);
+            grouped.push({ lvl, text: clipped, count: 1 });
+        }
+    }
+    if (grouped.length === 0) return '';
+    // Prioritize warnings first, then most recent logs
+    const warns = grouped.filter(g => g.lvl === 'WARN');
+    const others = grouped.filter(g => g.lvl !== 'WARN');
+    const picked = warns.slice(0, maxEntries).concat(others.slice(-Math.max(0, maxEntries - Math.min(warns.length, maxEntries))));
+    const lines = picked.map(g => `  - [${g.lvl}] ${g.text}${g.count > 1 ? ` (×${g.count})` : ''}`);
+    return `\nConsole output captured (${grouped.length} unique entry/entries):\n${lines.join('\n')}`;
+}
+
+function serializeLivePreviewValue(val, depth = 0, seen = new WeakSet()) {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    const t = typeof val;
+    if (t === 'number') return String(val); // Preserves "NaN", "Infinity", "-Infinity"
+    if (t === 'boolean' || t === 'bigint') return String(val);
+    if (t === 'string') return JSON.stringify(val.length > 600 ? (val.slice(0, 597) + '...') : val);
+    if (t === 'symbol') return val.toString();
+    if (t === 'function') return `"[Function ${val.name || 'anonymous'}]"`;
+    if (t === 'object') {
+        if (val instanceof Error || (val.name && val.message && val.stack)) {
+            return JSON.stringify(`${val.name || 'Error'}: ${val.message}`);
+        }
+        if (typeof val.nodeType === 'number' && val.nodeName) {
+            const tag = String(val.tagName || val.nodeName).toLowerCase();
+            const idPart = val.id ? `#${val.id}` : '';
+            const clsPart = (typeof val.className === 'string' && val.className.trim())
+                ? `.${val.className.trim().split(/\s+/).slice(0, 3).join('.')}`
+                : '';
+            let rectPart = '';
+            try {
+                if (typeof val.getBoundingClientRect === 'function') {
+                    const r = val.getBoundingClientRect();
+                    rectPart = ` (${Math.round(r.width)}x${Math.round(r.height)})`;
+                }
+            } catch (_) { }
+            return JSON.stringify(`<${tag}${idPart}${clsPart}${rectPart}>`);
+        }
+        if (seen.has(val)) return '"[Circular]"';
+        if (depth >= 4) return JSON.stringify(Object.prototype.toString.call(val));
+        seen.add(val);
+        if (Array.isArray(val) || ArrayBuffer.isView(val)) {
+            const len = val.length || 0;
+            const lim = Math.min(len, 24);
+            const items = [];
+            for (let i = 0; i < lim; i++) items.push(serializeLivePreviewValue(val[i], depth + 1, seen));
+            if (len > lim) items.push(`"... (${len - lim} more)"`);
+            return `[${items.join(', ')}]`;
+        }
+        const pairs = [];
+        // Include standard vector/quaternion getter fields (e.g. THREE.Quaternion.x/y/z/w) even when backed by _x/_y/_z/_w
+        const ownKeys = Object.keys(val);
+        const candidateKeys = ownKeys.slice(0, 32);
+        for (const gk of ['x', 'y', 'z', 'w']) {
+            if (!candidateKeys.includes(gk) && gk in val) {
+                try {
+                    const gv = val[gk];
+                    if (typeof gv === 'number') candidateKeys.push(gk);
+                } catch (_) { }
+            }
+        }
+        for (const k of candidateKeys) {
+            if ((k === '_x' || k === '_y' || k === '_z' || k === '_w') && candidateKeys.includes(k.slice(1))) continue;
+            try {
+                pairs.push(`${JSON.stringify(k)}: ${serializeLivePreviewValue(val[k], depth + 1, seen)}`);
+            } catch (err) {
+                pairs.push(`${JSON.stringify(k)}: "[Getter Error: ${err.message}]"`);
+            }
+        }
+        if (ownKeys.length > 32) pairs.push(`"...": "(${ownKeys.length - 32} more keys)"`);
+        return `{${pairs.join(', ')}}`;
+    }
+    return String(val);
+}
+
+function inferKeyboardCode(key) {
+    const k = String(key || '');
+    if (k === ' ' || k === 'Space' || k === 'Spacebar') return { key: ' ', code: 'Space', keyCode: 32 };
+    if (/^Arrow(?:Up|Down|Left|Right)$/.test(k)) {
+        const map = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
+        return { key: k, code: k, keyCode: map[k] || 0 };
+    }
+    if (/^[a-zA-Z]$/.test(k)) {
+        const up = k.toUpperCase();
+        return { key: k, code: 'Key' + up, keyCode: up.charCodeAt(0) };
+    }
+    if (/^[0-9]$/.test(k)) {
+        return { key: k, code: 'Digit' + k, keyCode: k.charCodeAt(0) };
+    }
+    if (k === 'Shift' || k === 'ShiftLeft') return { key: 'Shift', code: 'ShiftLeft', keyCode: 16 };
+    if (k === 'ShiftRight') return { key: 'Shift', code: 'ShiftRight', keyCode: 16 };
+    if (k === 'Control' || k === 'ControlLeft') return { key: 'Control', code: 'ControlLeft', keyCode: 17 };
+    if (k === 'Enter') return { key: 'Enter', code: 'Enter', keyCode: 13 };
+    if (k === 'Escape' || k === 'Esc') return { key: 'Escape', code: 'Escape', keyCode: 27 };
+    return { key: k, code: k, keyCode: 0 };
+}
+
+async function executeLivePreviewInspection(rawArgs) {
+    let args = {};
+    if (typeof rawArgs === 'string') {
+        try {
+            args = JSON.parse(rawArgs);
+        } catch (_) {
+            args = { expression: rawArgs };
+        }
+    } else if (rawArgs && typeof rawArgs === 'object') {
+        args = rawArgs;
+    }
+
+    const reqPath = String(args.path || '').trim();
+    const curBadge = (editorFileBadge && !editorFileBadge.classList.contains('hidden'))
+        ? editorFileBadge.textContent.split('·')[0].trim()
+        : '';
+
+    if (reqPath && /\.html?$/i.test(reqPath) && (previewIframeUnloaded || !curBadge || curBadge.toLowerCase() !== reqPath.toLowerCase())) {
+        try {
+            const openRes = await fetch(`${getApiBase()}/api/workspace/open-file`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    path: reqPath,
+                    session_id: currentSessionId || '',
+                    authorized_paths: (agenticSettings && Array.isArray(agenticSettings.authorizedPaths)) ? agenticSettings.authorizedPaths : []
+                })
+            });
+            const openData = await openRes.json();
+            if (openRes.ok && openData && openData.ok && openData.content) {
+                loadHtmlIntoPreview(openData.content, true);
+                if (editorFileBadge) {
+                    editorFileBadge.textContent = reqPath;
+                    editorFileBadge.title = openData.abs_path || reqPath;
+                    editorFileBadge.classList.remove('hidden');
+                }
+                await new Promise((resolve) => {
+                    let done = false;
+                    const finish = () => { if (!done) { done = true; setTimeout(resolve, 350); } };
+                    if (previewIframe) previewIframe.addEventListener('load', finish, { once: true });
+                    setTimeout(finish, 1400);
+                });
+            } else {
+                return `[inspect_live_preview Error: Could not load '${reqPath}' from workspace (${(openData && openData.error) || 'file not found'}).]`;
+            }
+        } catch (err) {
+            return `[inspect_live_preview Error: Failed to open '${reqPath}': ${err.message}]`;
+        }
+    } else if (previewIframeUnloaded && (previewCodeEditor?.value || currentHtmlCode)) {
+        openPreviewPanel();
+        await new Promise(r => setTimeout(r, 350));
+    }
+
+    if (!previewIframe || !previewIframe.contentWindow || !previewIframe.contentDocument) {
+        return `[inspect_live_preview: No HTML page is currently loaded in Live Preview. Pass {"path": "your-file.html", "expression": "..."} or write an .html file first.]`;
+    }
+
+    const cw = previewIframe.contentWindow;
+    const cd = previewIframe.contentDocument;
+    // Ensure requestAnimationFrame ticks at 60 FPS during active probe even if the Preview tab is occluded by Code editor
+    if (typeof cw.__mRafBoost === 'number') cw.__mRafBoost = Math.max(cw.__mRafBoost, 180);
+    const logIdxBefore = Array.isArray(consoleLogs) ? consoleLogs.length : 0;
+    const rafBefore = typeof cw.__mRafCalls === 'number' ? cw.__mRafCalls : 0;
+    const actionNotes = [];
+
+    if (Array.isArray(args.actions)) {
+        for (const act of args.actions.slice(0, 12)) {
+            if (!act || typeof act !== 'object') continue;
+            const kind = String(act.type || act.action || '').toLowerCase();
+            try {
+                if (kind === 'click') {
+                    const sel = String(act.selector || '').trim();
+                    let el = sel ? cd.querySelector(sel) : null;
+                    if (!el && act.text) {
+                        const needle = String(act.text).trim().toLowerCase();
+                        el = Array.from(cd.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'))
+                            .find(n => String(n.innerText || n.value || '').trim().toLowerCase().includes(needle)) || null;
+                    }
+                    if (el) {
+                        for (const evName of ['pointerdown', 'mousedown', 'mouseup']) {
+                            el.dispatchEvent(new cw.MouseEvent(evName, { bubbles: true, cancelable: true, view: cw }));
+                        }
+                        if (typeof el.click === 'function') el.click();
+                        else el.dispatchEvent(new cw.MouseEvent('click', { bubbles: true, cancelable: true, view: cw }));
+                        actionNotes.push(`click(${sel || act.text}) -> <${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}>`);
+                        await new Promise(r => setTimeout(r, 50));
+                    } else {
+                        const availBtns = Array.from(cd.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'))
+                            .filter(n => {
+                                try {
+                                    const st = cw.getComputedStyle(n);
+                                    return st && st.display !== 'none' && st.visibility !== 'hidden';
+                                } catch (_) { return true; }
+                            })
+                            .slice(0, 6)
+                            .map(n => {
+                                const tag = n.tagName.toLowerCase();
+                                const idStr = n.id ? `#${n.id}` : '';
+                                const dataAttr = (!n.id && n.attributes)
+                                    ? Array.from(n.attributes).find(a => a.name.startsWith('data-') && a.value.length <= 24 && !/["\\]/.test(a.value))
+                                    : null;
+                                const dt = dataAttr ? `[${dataAttr.name}="${dataAttr.value}"]` : '';
+                                const lbl = String(n.innerText || n.value || '').replace(/\s+/g, ' ').trim().slice(0, 28);
+                                return `${tag}${idStr}${dt}${lbl ? ` ("${lbl}")` : ''}`;
+                            });
+                        actionNotes.push(`click(${sel || act.text}) -> NOT FOUND${availBtns.length ? ` (visible clickable: ${availBtns.join(', ')})` : ''}`);
+                    }
+                } else if (kind === 'key' || kind === 'keypress' || kind === 'key_hold' || kind === 'keydown' || kind === 'keyup') {
+                    const km = inferKeyboardCode(act.key || act.code || '');
+                    const code = String(act.code || km.code);
+                    const key = String(act.key || km.key);
+                    const evInit = { key, code, keyCode: km.keyCode, which: km.keyCode, bubbles: true, cancelable: true };
+                    const target = cd.activeElement || cd.body || cd.documentElement;
+                    if (kind !== 'keyup') {
+                        cw.dispatchEvent(new cw.KeyboardEvent('keydown', evInit));
+                        cd.dispatchEvent(new cw.KeyboardEvent('keydown', evInit));
+                        if (target && target !== cd) target.dispatchEvent(new cw.KeyboardEvent('keydown', evInit));
+                    }
+                    if (kind !== 'keydown' && kind !== 'keyup') {
+                        const holdMs = Math.max(16, Math.min(1500, Number(act.duration_ms ?? act.ms ?? 160) || 160));
+                        await new Promise(r => setTimeout(r, holdMs));
+                    }
+                    if (kind !== 'keydown') {
+                        cw.dispatchEvent(new cw.KeyboardEvent('keyup', evInit));
+                        cd.dispatchEvent(new cw.KeyboardEvent('keyup', evInit));
+                        if (target && target !== cd) target.dispatchEvent(new cw.KeyboardEvent('keyup', evInit));
+                    }
+                    actionNotes.push(`${kind}(key=${JSON.stringify(key)}, code=${JSON.stringify(code)}${act.duration_ms ? `, ${act.duration_ms}ms` : ''})`);
+                } else if (kind === 'input' || kind === 'change' || kind === 'type') {
+                    const sel = String(act.selector || '').trim();
+                    const el = sel ? cd.querySelector(sel) : null;
+                    if (el) {
+                        el.value = String(act.value ?? '');
+                        el.dispatchEvent(new cw.Event('input', { bubbles: true }));
+                        el.dispatchEvent(new cw.Event('change', { bubbles: true }));
+                        actionNotes.push(`input(${sel}=${JSON.stringify(el.value)})`);
+                    } else {
+                        actionNotes.push(`input(${sel}) -> NOT FOUND`);
+                    }
+                } else if (kind === 'wait' || kind === 'sleep') {
+                    const ms = Math.max(16, Math.min(1500, Number(act.duration_ms ?? act.ms ?? 200) || 200));
+                    await new Promise(r => setTimeout(r, ms));
+                    actionNotes.push(`wait(${ms}ms)`);
+                }
+            } catch (actErr) {
+                actionNotes.push(`${kind} error: ${actErr.message}`);
+            }
+        }
+    }
+
+    let evalSection = '';
+    const expr = (typeof args.expression === 'string') ? args.expression.trim() : '';
+    if (expr) {
+        const runInPreviewScope = (codeStr) => {
+            if (typeof cw.__mEval === 'function') {
+                try {
+                    return cw.__mEval(codeStr);
+                } catch (innerErr) {
+                    if (!(innerErr && innerErr.name === 'ReferenceError')) throw innerErr;
+                }
+            }
+            return cw.eval(codeStr);
+        };
+        try {
+            let val;
+            let evaluated = false;
+            try {
+                val = runInPreviewScope(`(\n${expr}\n)`);
+                evaluated = true;
+            } catch (e1) {
+                if (!(e1 && e1.name === 'SyntaxError')) throw e1;
+            }
+            if (!evaluated) {
+                if (/\breturn\b/.test(expr)) {
+                    val = runInPreviewScope(`(() => {\n${expr}\n})()`);
+                } else {
+                    val = runInPreviewScope(expr);
+                }
+            }
+            if (val && typeof val.then === 'function') {
+                val = await Promise.race([
+                    val,
+                    new Promise((_, rej) => setTimeout(() => rej(new Error('Promise timed out after 1500ms')), 1500))
+                ]);
+            }
+            let serialized = serializeLivePreviewValue(val);
+            if (serialized.length > 4000) serialized = serialized.slice(0, 3997) + '...';
+            evalSection = `\nEvaluated Expression Result:\n${serialized}`;
+        } catch (evalErr) {
+            evalSection = `\nExpression Evaluation Threw ${evalErr.name || 'Error'}: ${evalErr.message}`;
+        }
+    } else {
+        try {
+            const canvases = Array.from(cd.querySelectorAll('canvas')).map(c => `${c.id ? '#' + c.id : '<canvas>'} (${c.width}x${c.height})`);
+            const bodyText = String(cd.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+            evalSection = `\nDOM Snapshot: canvases=[${canvases.join(', ') || 'none'}], visibleText=${JSON.stringify(bodyText)}`;
+        } catch (_) { }
+    }
+
+    const rafAfter = typeof cw.__mRafCalls === 'number' ? cw.__mRafCalls : 0;
+    const recentLogs = Array.isArray(consoleLogs) ? consoleLogs.slice(Math.max(0, logIdxBefore > 0 ? logIdxBefore : consoleLogs.length - 20)) : [];
+    const recentErrs = recentLogs.filter(e => e && e.level === 'error');
+    const allErrs = Array.isArray(consoleLogs) ? consoleLogs.filter(e => e && e.level === 'error') : [];
+    const activeErrs = recentErrs.length > 0 ? recentErrs : allErrs.slice(-4);
+
+    let errBlock = '';
+    if (activeErrs.length > 0) {
+        const uniq = [];
+        const seen = new Set();
+        for (const e of activeErrs) {
+            let m = String(e.message || '').replace(/\s+/g, ' ').trim();
+            if (m.length > 420) m = m.slice(0, 417) + '...';
+            if (m && !seen.has(m)) { seen.add(m); uniq.push(m); }
+            if (uniq.length >= 5) break;
+        }
+        errBlock = `\nRuntime / WebGL Errors (${uniq.length}):\n` + uniq.map((m, i) => `  ${i + 1}. ${m}`).join('\n');
+    }
+    const consoleBlock = formatPreviewConsoleTelemetry(recentLogs.length > 0 ? recentLogs : consoleLogs, 8);
+    const activeLabel = reqPath || curBadge || 'active preview';
+
+    return `[Live Preview Inspection (${activeLabel}) — rAF total=${rafAfter} (+${Math.max(0, rafAfter - rafBefore)} during probe)]` +
+        (actionNotes.length > 0 ? `\nActions Executed: ${actionNotes.join(' -> ')}` : '') +
+        evalSection +
+        errBlock +
+        consoleBlock;
+}
+
 async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
-    const isWebGlCandidate = /\bwebgl2?|experimental-webgl\b/i.test(String(htmlSource || ''));
-    const settleAfterLoadMs = isWebGlCandidate ? 780 : 220;
-    const maxLoadWaitMs = isWebGlCandidate ? 1250 : 480;
+    const isWebGlCandidate = /\b(?:webgl2?|experimental-webgl|THREE)\b/i.test(String(htmlSource || ''));
+    const settleAfterLoadMs = isWebGlCandidate ? 780 : 260;
+    const maxLoadWaitMs = isWebGlCandidate ? 2200 : 1850;
     if (previewIframe) {
         await new Promise((resolve) => {
             let settled = false;
@@ -7712,7 +8705,7 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
                 if (rawTxt.length >= 6 && /\b(?:error|failed|exception|not\s+defined|not\s+supported|missing|invalid|cannot\s+read|null|undefined|shader|compile|link)\b/i.test(rawTxt)) {
                     let guessedLine = 0;
                     const symM = rawTxt.match(/\b([A-Za-z_$][\w$]*)\s+is\s+not\s+defined\b/) ||
-                                 rawTxt.match(/\b([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*\s+is\s+not\s+a\s+function\b/);
+                        rawTxt.match(/\b([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*\s+is\s+not\s+a\s+function\b/);
                     if (symM && symM[1]) {
                         const sym = symM[1];
                         for (let li = 0; li < srcLines.length; li++) {
@@ -7728,7 +8721,7 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
                 }
             }
         }
-    } catch (_) {}
+    } catch (_) { }
 
     // Detect incomplete multi-part / placeholder scaffolding BEFORE declaring PASSED!
     const incompleteWarnings = [];
@@ -7769,14 +8762,22 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
         }
     }
 
+    const consoleTelemetryBlock = formatPreviewConsoleTelemetry(consoleLogs, 8);
+
     if (errs.length === 0) {
         if (incompleteWarnings.length > 0) {
             return `\n[Live Browser & WebGL2 Runtime Check — INCOMPLETE FILE WARNING in ${filePath}]:\n` +
-                   `0 JS/WebGL errors so far, BUT ${filePath} is NOT complete yet:\n` +
-                   incompleteWarnings.map((w, i) => `${i + 1}. ${w}`).join('\n') +
-                   `\nDo NOT stop or report completion yet — immediately call \`edit_file\` to implement the missing JavaScript logic!`;
+                `0 JS/WebGL errors so far, BUT ${filePath} is NOT complete yet:\n` +
+                incompleteWarnings.map((w, i) => `${i + 1}. ${w}`).join('\n') +
+                consoleTelemetryBlock +
+                `\nDo NOT stop or report completion yet — immediately call \`edit_file\` to implement the missing JavaScript logic!`;
         }
-        return `\n[Live Browser & WebGL2 Runtime Check: PASSED — ${filePath} is already loaded and rendering live in the Live Preview panel with 0 JS syntax/runtime errors and 0 WebGL shader/link errors. No shell/python syntax-check scripts or duplicate full-file re-echoing needed — summarize concisely!]`;
+        const rafSummary = (typeof iframeRafCalls === 'number' && iframeRafCalls > 0)
+            ? `, ${iframeRafCalls} startup animation frame(s) ran`
+            : '';
+        return `\n[Live Browser & WebGL2 Load Check (${filePath}): 0 uncaught startup exceptions, 0 WebGL shader/link errors${rafSummary}]` +
+            consoleTelemetryBlock +
+            `\n(Initial page load did not throw — no shell syntax-check scripts needed. Note: 0 startup exceptions only confirms load health, NOT interactive or functional correctness; when debugging a behavioral, UI, state, or physics issue, use \`inspect_live_preview\` to simulate input or inspect live runtime values before claiming it is fixed.)`;
     }
 
     const seen = new Set();
@@ -7792,7 +8793,9 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
     const formatted = uniqueErrs.map((err, idx) => {
         const loc = resolveConsoleEntryLocation(err);
         const cLine = (err && err.callerLine) ? err.callerLine : 0;
-        let entry = `${idx + 1}. ${(err.message || '').trim()}${loc && loc.line ? ` (${filePath} line ${loc.line}${cLine && Math.abs(cLine - loc.line) > 3 ? `, caller line ${cLine}` : ''})` : ''}`;
+        let rawErrMsg = String(err.message || '').replace(/\s+/g, ' ').trim();
+        if (rawErrMsg.length > 420) rawErrMsg = rawErrMsg.slice(0, 417) + '...';
+        let entry = `${idx + 1}. ${rawErrMsg}${loc && loc.line ? ` (${filePath} line ${loc.line}${cLine && Math.abs(cLine - loc.line) > 3 ? `, caller line ${cLine}` : ''})` : ''}`;
         if (loc && loc.line >= 1 && loc.line <= srcLines.length) {
             const fromL = Math.max(1, loc.line - 2);
             const toL = Math.min(srcLines.length, loc.line + 2);
@@ -7816,13 +8819,13 @@ async function collectLivePreviewRuntimeFeedback(filePath, htmlSource) {
         return entry;
     });
 
-    return `\n[Live Browser & WebGL2 Runtime Check — ${uniqueErrs.length} Error(s) Detected in ${filePath}]:\n${formatted.join('\n')}\nFix the error(s) above directly using \`edit_file\` (no shell commands needed).`;
+    return `\n[Live Browser & WebGL2 Runtime Check — ${uniqueErrs.length} Error(s) Detected in ${filePath}]:\n${formatted.join('\n')}${consoleTelemetryBlock}\nFix the error(s) above directly using \`edit_file\` (no shell commands needed).`;
 }
 
 async function executeClientToolCall(tc, turnRetrievedDocs = null) {
     const activeTools = getActiveToolsPayload();
     const isAuditLedgerTool = tc && (tc.name === 'record_finding' || tc.name === 'record_ruled_out');
-    if (window.__currentAuditSliceId && tc && (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'create_3d_model' || tc.name === 'minnie_express')) {
+    if (window.__currentAuditSliceId && tc && (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'inspect_live_preview' || tc.name === 'create_3d_model' || tc.name === 'minnie_express')) {
         return `[Audit Slice Read-Only Guard: '${tc.name}' is disabled during security audit slices so the repository remains untouched. Call record_finding(...) to persist verified vulnerabilities into findings_ledger.jsonl.]`;
     }
     if (window.__auditHarvestOnlyMode && tc && !isAuditLedgerTool) {
@@ -8020,6 +9023,8 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
         const dur = args.duration_sec !== undefined ? Number(args.duration_sec) : 6;
         const resolved = window.MinnieAvatar ? window.MinnieAvatar.express(expr, dur) : expr;
         return `Minnie avatar is now expressing '${resolved}' in the Web UI. Now deliver your response to the user without calling minnie_express again in this turn.`;
+    } else if (tc.name === 'inspect_live_preview' || tc.name === 'browser_eval' || tc.name === 'eval_preview' || tc.name === 'inspect_preview') {
+        return await executeLivePreviewInspection(tc.arguments);
     } else {
         try {
             let execArgs = tc.arguments;
@@ -8035,7 +9040,7 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                         }
                         execArgs = JSON.stringify(parsed);
                     }
-                } catch (_) {}
+                } catch (_) { }
             }
             const res = await fetch(`${getApiBase()}/api/tool/execute`, {
                 method: 'POST',
@@ -8074,7 +9079,7 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                         }
                         previewRuntimeNote = await collectLivePreviewRuntimeFeedback(wPath, wContent);
                     }
-                } catch (_) {}
+                } catch (_) { }
             } else if (tc.name === 'edit_file' && !data.authorization_required && !(typeof data.output === 'string' && data.output.startsWith('[Error'))) {
                 try {
                     const eArgs = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : (tc.arguments || {});
@@ -8100,7 +9105,7 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                             previewRuntimeNote = await collectLivePreviewRuntimeFeedback(ePath, openData.content);
                         }
                     }
-                } catch (_) {}
+                } catch (_) { }
             } else if (tc.name === 'execute_command' && !data.authorization_required) {
                 try {
                     const cArgs = (typeof tc.arguments === 'string') ? JSON.parse(tc.arguments) : (tc.arguments || {});
@@ -8125,9 +9130,10 @@ async function executeClientToolCall(tc, turnRetrievedDocs = null) {
                                 editorFileBadge.title = openData.abs_path || candidateHtml;
                                 editorFileBadge.classList.remove('hidden');
                             }
+                            previewRuntimeNote = await collectLivePreviewRuntimeFeedback(candidateHtml, openData.content);
                         }
                     }
-                } catch (_) {}
+                } catch (_) { }
             }
             if (typeof data.output === 'string' && data.output.length > 0) {
                 return data.output + previewRuntimeNote;
@@ -8338,11 +9344,24 @@ async function sendMessage(options = {}) {
     const isThinking = isVoiceBypassThinking ? false : baseThinking;
     const modelMaxCtxForTurn = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
     const autoAuditRounds = (modelMaxCtxForTurn <= 8192) ? 45 : ((modelMaxCtxForTurn <= 20480) ? 100 : 140);
-    const rawSliderTemp = parseFloat(tempSlider ? tempSlider.value : 0.7);
-    const turnTemperature = rawSliderTemp;
-    const rawEffort = reasoningEffort ? reasoningEffort.value : 'high';
-    const turnReasoningEffort = isThinking ? ((rawEffort === 'none' && isSecurityAuditTurn) ? 'high' : rawEffort) : 'none';
     const effectiveTurnMode = isSecurityAuditTurn ? 'agentic' : currentOperationalMode;
+    const turnModeSampling = resolveEffectiveModeSampling(effectiveTurnMode);
+    const useLiveModeControls = (effectiveTurnMode === currentOperationalMode);
+    const turnTemperature = useLiveModeControls
+        ? parseFloat(tempSlider ? tempSlider.value : turnModeSampling.temperature)
+        : Number(turnModeSampling.temperature);
+    const turnRepPenalty = useLiveModeControls
+        ? parseFloat(repPenaltySlider ? repPenaltySlider.value : turnModeSampling.repetition_penalty)
+        : Number(turnModeSampling.repetition_penalty);
+    const rawEffort = useLiveModeControls
+        ? (reasoningEffort ? reasoningEffort.value : (turnModeSampling.reasoning_effort || 'high'))
+        : (turnModeSampling.reasoning_effort || 'high');
+    const turnReasoningEffort = isThinking ? ((rawEffort === 'none' && isSecurityAuditTurn) ? 'high' : rawEffort) : 'none';
+    const turnExtraSampling = {};
+    if (turnModeSampling.top_p !== undefined) turnExtraSampling.top_p = Number(turnModeSampling.top_p);
+    if (turnModeSampling.top_k !== undefined && Number(turnModeSampling.top_k) > 0) turnExtraSampling.top_k = Number(turnModeSampling.top_k);
+    if (turnModeSampling.min_p !== undefined) turnExtraSampling.min_p = Number(turnModeSampling.min_p);
+    if (turnModeSampling.presence_penalty !== undefined) turnExtraSampling.presence_penalty = Number(turnModeSampling.presence_penalty);
     if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
         currentTurnUIRecord.assistant.mode = effectiveTurnMode;
     }
@@ -8380,16 +9399,15 @@ async function sendMessage(options = {}) {
     liveIndicator.id = 'live-status-indicator';
     liveIndicator.innerHTML = `
         <span class="tool-pulse-spinner"></span>
-        <span class="status-msg-text">${
-            resumeDoc
-                ? `▶️ Resuming session from Step ${(resumeDoc.round || 0) + 1}...`
-                : (isSecurityAuditTurn
-                    ? `🛡️ Autonomous Security Audit Protocol active (Agentic, up to ${maxRounds} tool steps)`
-                    : (isVoiceBypassThinking
-                        ? '⚡ Fast voice response (thinking bypassed)'
-                        : ((zdbSettings && zdbSettings.enabled)
-                            ? '⚡ Zero Decode Bypass: Evaluating step-0 logit distribution...'
-                            : (isThinking ? 'Thinking and preparing response' : (attachedImg ? 'Analyzing image and preparing response' : 'Preparing response')))))
+        <span class="status-msg-text">${resumeDoc
+            ? `▶️ Resuming session from Step ${(resumeDoc.round || 0) + 1}...`
+            : (isSecurityAuditTurn
+                ? `🛡️ Autonomous Security Audit Protocol active (Agentic, up to ${maxRounds} tool steps)`
+                : (isVoiceBypassThinking
+                    ? '⚡ Fast voice response (thinking bypassed)'
+                    : ((zdbSettings && zdbSettings.enabled)
+                        ? '⚡ Zero Decode Bypass: Evaluating step-0 logit distribution...'
+                        : (isThinking ? 'Thinking and preparing response' : (attachedImg ? 'Analyzing image and preparing response' : 'Preparing response')))))
         }</span>
         <div class="elaboration-dots"><span></span><span></span><span></span></div>
     `;
@@ -8472,7 +9490,12 @@ async function sendMessage(options = {}) {
     let lastFinishReason = 'stop';
     const turnExecutedToolRounds = new Map();
     let consecutiveDuplicateRounds = 0;
-    const duplicateWindowRounds = (modelMaxCtxForTurn <= 20480) ? 3 : 10;
+    let consecutiveSingleFileReadRounds = 0;
+    let lastSingleReadFile = '';
+    let consecutiveNonMutatingReadRounds = 0;
+    const recentNonMutatingTargets = [];
+    let consecutiveZeroThinkToolRounds = 0;
+    const duplicateWindowRounds = (modelMaxCtxForTurn <= 20480) ? 6 : 14;
     const clientToolOutputCap = (modelMaxCtxForTurn <= 8192) ? 8000 : ((modelMaxCtxForTurn <= 20480) ? 20500 : 32000);
     let turnExecutedSearch = false;
     let turnSearchCallsCount = 0;
@@ -8605,7 +9628,7 @@ async function sendMessage(options = {}) {
                                     if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
                                         candidates.push(obj);
                                     }
-                                } catch (_) {}
+                                } catch (_) { }
                                 startIdx = -1;
                             }
                         }
@@ -8634,7 +9657,8 @@ async function sendMessage(options = {}) {
                     messages: msgs,
                     max_tokens: opts.maxTokens !== undefined ? opts.maxTokens : turnMaxTokens,
                     temperature: turnTemperature,
-                    repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
+                    repetition_penalty: turnRepPenalty,
+                    ...turnExtraSampling,
                     stream: true,
                     enable_thinking: useThink && !synthOnly,
                     thinking: { type: (useThink && !synthOnly) ? 'enabled' : 'disabled', budget_tokens: (useThink && !synthOnly) ? effBudget : 0 },
@@ -8711,7 +9735,7 @@ async function sendMessage(options = {}) {
                                     }
                                 }
                             }
-                        } catch (_) {}
+                        } catch (_) { }
                     }
                 }
                 nativeCalls = nativeCalls.filter(c => c && c.name);
@@ -8768,2658 +9792,2842 @@ async function sendMessage(options = {}) {
                 chatHistory.push({ role: 'assistant', content: lastRoundContent });
             } else {
 
-            appendAuditStageDividerDOM(
-                turnTimelineObj,
-                'Pass 0 — Deterministic Repository Recon & Drift Map',
-                `${p0Data.total_source_files || 0} files • ${p0Data.git_hits_count || 0} Git hits • ${p0Data.helm_drift_count || 0} Helm drift`
-            );
-            totalDisplayStep++;
-            const p0Card = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `Pass-0 Native Pre-Scanner (${p0Data.total_source_files || 0} files, ${p0Data.total_lines_of_code || 0} LOC)`);
-            if (p0Card) {
-                p0Card.setDigest(`Indexed ${p0Data.total_source_files || 0} files (${p0Data.total_lines_of_code || 0} LOC) | Git hits: ${p0Data.git_hits_count || 0} | Helm drift: ${p0Data.helm_drift_count || 0}${p0Data.bff_or_token_service_detected ? ' | BFF/Token Profile Active' : ''}`);
-                if (p0Data.recon_markdown) p0Card.setNote(p0Data.recon_markdown);
-                p0Card.complete('gate', `Pass-0 Recon Complete (${p0Data.total_source_files || 0} files, 0 LLM tokens)`, p0Dur);
-                p0Card.card.open = false;
-            }
-            if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                currentTurnUIRecord.assistant.rounds.push({
-                    round: totalDisplayStep,
-                    title: `Pass-0 Native Pre-Scanner (${p0Data.total_source_files || 0} files)`,
-                    status: 'gate',
-                    durationMs: p0Dur,
-                    note: p0Data.recon_markdown || '',
-                    tools: []
-                });
-            }
-
-            // ── Stages 1–4: Clean-KV Vertical Map-Reduce Slices (Slices A, B, C, D) ──
-            const slicesList = Array.isArray(p0Data.slices) ? p0Data.slices : [];
-            for (const sliceSpec of slicesList) {
-                if (auditV2State.completed_slices.includes(sliceSpec.id)) {
-                    continue; // Already finished in an earlier checkpointed run!
+                appendAuditStageDividerDOM(
+                    turnTimelineObj,
+                    'Pass 0 — Deterministic Repository Recon & Drift Map',
+                    `${p0Data.total_source_files || 0} files • ${p0Data.git_hits_count || 0} Git hits • ${p0Data.helm_drift_count || 0} Helm drift`
+                );
+                totalDisplayStep++;
+                const p0Card = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `Pass-0 Native Pre-Scanner (${p0Data.total_source_files || 0} files, ${p0Data.total_lines_of_code || 0} LOC)`);
+                if (p0Card) {
+                    p0Card.setDigest(`Indexed ${p0Data.total_source_files || 0} files (${p0Data.total_lines_of_code || 0} LOC) | Git hits: ${p0Data.git_hits_count || 0} | Helm drift: ${p0Data.helm_drift_count || 0}${p0Data.bff_or_token_service_detected ? ' | BFF/Token Profile Active' : ''}`);
+                    if (p0Data.recon_markdown) p0Card.setNote(p0Data.recon_markdown);
+                    p0Card.complete('gate', `Pass-0 Recon Complete (${p0Data.total_source_files || 0} files, 0 LLM tokens)`, p0Dur);
+                    p0Card.card.open = false;
                 }
-                window.__currentAuditSliceId = sliceSpec.id;
-
-                // Wipe GPU KV cache back to pinned 1,427-token System Snapshot (<0.1ms!)
-                await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
-
-                // Fetch already-recorded finding titles so this slice doesn't duplicate prior slices
-                let priorTitlesBlock = '';
-                try {
-                    const lRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
-                    const lData = await lRes.json();
-                    if (lData && Array.isArray(lData.findings) && lData.findings.length > 0) {
-                        priorTitlesBlock = '\n\n[Findings Already Locked in findings_ledger.jsonl by Prior Slices — Do NOT re-record duplicates:\n' +
-                            lData.findings.map(f => `- ${f.id} (${f.severity}): ${f.title} [${f.file}#L${f.start_line}]`).join('\n') + '\n]';
-                    }
-                } catch (_) {}
-
-                const sliceDivider = appendAuditStageDividerDOM(turnTimelineObj, sliceSpec.title, `Clean KV • Max ${sliceSpec.max_rounds || 18} steps`);
-                const sliceMessages = [
-                    pinnedSystemMsg,
-                    { role: 'user', content: sliceSpec.prompt + priorTitlesBlock }
-                ];
-                const sliceSeenCalls = new Map();
-                const toolCallIdToDedupKey = new Map();
-                const sliceReadCoverage = new Map(); // normPath -> { totalLines: number, intervals: Array<[number, number]> }
-                const sliceFileZoomCount = new Map(); // normPath -> number of narrow re-reads of already-covered (>=70%) lines (hard cap: 1)
-                const maxSliceRounds = sliceSpec.max_rounds || 18;
-                let sliceRecordedCount = 0;
-                let sliceCriticalCount = 0;
-                let sliceRuledOutCount = 0;
-                let sliceCleanConfirmed = false;
-
-                const repoPrefixNorm = String((p0Data && p0Data.repo_rel_prefix) || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-                const normalizeAuditRelPath = (p) => {
-                    let s = String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
-                    if (repoPrefixNorm && s.toLowerCase().startsWith(repoPrefixNorm.toLowerCase() + '/')) {
-                        s = s.slice(repoPrefixNorm.length + 1);
-                    }
-                    return s;
-                };
-                const formatAuditHintPath = (normP) => (repoPrefixNorm ? `${repoPrefixNorm}/${normP}` : normP);
-
-                // Extract ordered priority file paths from sliceSpec.prompt so we can guide the model to unread files!
-                const slicePriorityPaths = [];
-                {
-                    const prioBlockMatch = String(sliceSpec.prompt || '').match(/### Priority Files in Scope[^:]*:\n([\s\S]*?)\n### Pass-0/);
-                    if (prioBlockMatch && prioBlockMatch[1]) {
-                        for (const rawLn of prioBlockMatch[1].split('\n')) {
-                            const m = rawLn.match(/^\s*-\s+([^\s(]+)\s+\(\d+\s+lines\)/);
-                            if (m && m[1]) slicePriorityPaths.push(normalizeAuditRelPath(m[1]));
-                        }
-                    }
+                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                    currentTurnUIRecord.assistant.rounds.push({
+                        round: totalDisplayStep,
+                        title: `Pass-0 Native Pre-Scanner (${p0Data.total_source_files || 0} files)`,
+                        status: 'gate',
+                        durationMs: p0Dur,
+                        note: p0Data.recon_markdown || '',
+                        tools: []
+                    });
                 }
 
-                const recordFileCoveredInterval = (rawPath, sLine, eLine, totalLines) => {
-                    const key = normalizeAuditRelPath(rawPath);
-                    if (!key) return;
-                    let entry = sliceReadCoverage.get(key);
-                    if (!entry) {
-                        entry = { totalLines: totalLines || 0, intervals: [] };
-                        sliceReadCoverage.set(key, entry);
+                // ── Stages 1–4: Clean-KV Vertical Map-Reduce Slices (Slices A, B, C, D) ──
+                const slicesList = Array.isArray(p0Data.slices) ? p0Data.slices : [];
+                for (const sliceSpec of slicesList) {
+                    if (auditV2State.completed_slices.includes(sliceSpec.id)) {
+                        continue; // Already finished in an earlier checkpointed run!
                     }
-                    if (totalLines > entry.totalLines) entry.totalLines = totalLines;
-                    entry.intervals.push([Math.max(1, sLine), Math.max(sLine, eLine)]);
-                    entry.intervals.sort((a, b) => a[0] - b[0]);
-                    const merged = [];
-                    for (const iv of entry.intervals) {
-                        if (merged.length === 0 || iv[0] > merged[merged.length - 1][1] + 1) {
-                            merged.push([iv[0], iv[1]]);
-                        } else {
-                            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+                    window.__currentAuditSliceId = sliceSpec.id;
+
+                    // Wipe GPU KV cache back to pinned 1,427-token System Snapshot (<0.1ms!)
+                    await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => { });
+
+                    // Fetch already-recorded finding titles so this slice doesn't duplicate prior slices
+                    let priorTitlesBlock = '';
+                    try {
+                        const lRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                        const lData = await lRes.json();
+                        if (lData && Array.isArray(lData.findings) && lData.findings.length > 0) {
+                            priorTitlesBlock = '\n\n[Findings Already Locked in findings_ledger.jsonl by Prior Slices — Do NOT re-record duplicates:\n' +
+                                lData.findings.map(f => `- ${f.id} (${f.severity}): ${f.title} [${f.file}#L${f.start_line}]`).join('\n') + '\n]';
                         }
-                    }
-                    entry.intervals = merged;
-                };
+                    } catch (_) { }
 
-                const getReadCoverageRatio = (rawPath, reqStart, reqEnd) => {
-                    const entry = sliceReadCoverage.get(normalizeAuditRelPath(rawPath));
-                    if (!entry || entry.intervals.length === 0) return { ratio: 0, summary: '' };
-                    const effEnd = entry.totalLines > 0 ? Math.min(reqEnd, entry.totalLines) : reqEnd;
-                    const span = Math.max(1, effEnd - reqStart + 1);
-                    let covered = 0;
-                    for (const [is, ie] of entry.intervals) {
-                        const os = Math.max(reqStart, is);
-                        const oe = Math.min(effEnd, ie);
-                        if (oe >= os) covered += (oe - os + 1);
-                    }
-                    const summary = entry.intervals.map(([is, ie]) => `${is}-${ie}`).join(', ') +
-                        (entry.totalLines > 0 ? ` of ${entry.totalLines}` : '');
-                    return { ratio: covered / span, summary };
-                };
+                    const sliceDivider = appendAuditStageDividerDOM(turnTimelineObj, sliceSpec.title, `Clean KV • Max ${sliceSpec.max_rounds || 18} steps`);
+                    const sliceMessages = [
+                        pinnedSystemMsg,
+                        { role: 'user', content: sliceSpec.prompt + priorTitlesBlock }
+                    ];
+                    const sliceSeenCalls = new Map();
+                    const toolCallIdToDedupKey = new Map();
+                    const sliceReadCoverage = new Map(); // normPath -> { totalLines: number, intervals: Array<[number, number]> }
+                    const sliceFileZoomCount = new Map(); // normPath -> number of narrow re-reads of already-covered (>=70%) lines (hard cap: 1)
+                    const maxSliceRounds = sliceSpec.max_rounds || 18;
+                    let sliceRecordedCount = 0;
+                    let sliceCriticalCount = 0;
+                    let sliceRuledOutCount = 0;
+                    let sliceCleanConfirmed = false;
 
-                const buildStructuralReadDigest = (contentStr, sliceId) => {
-                    const lines = String(contentStr || '').split('\n');
-                    const hdr = (lines[0] || '').trim().slice(0, 180);
-                    const kept = [];
-                    const sigRe = /^\s*(\d+):\s*(.*)$/;
-                    const codeDeclRe = /\b(class|struct|namespace|interface|enum|record|public|private|protected|void|bool|def|func|function|export\s+async|export\s+function)\b/;
-                    const secKeyRe = /(authorize|verify|processAuthorization|getBearerToken|AccessGate|opa|policy|evaluate|buildInput|hashApiKey|isSafeUri|assertSpec|cors|Origin|replaceFirst|replaceAll|normalizePath|Hazelcast|TrustManager|SSLContext|svr\.(?:Get|Post|Put|Delete)|CreateProcess|popen|system\(|execute_system_command|validate_workspace_path|is_path_authorized|innerHTML|srcdoc|postMessage|fetch_url|certificate|maxRequest|rejectDot|allowQuery|enforce|secured|protected|cookie|ticket|session|secret|password|trustStore|keyStore|return\s+|throw\s+new)/i;
-                    const yamlKeyRe = /^\s{0,6}[A-Za-z0-9_.-]+\s*:\s*[^\s#]/;
-
-                    for (let i = 1; i < lines.length && kept.length < 45; i++) {
-                        const m = lines[i].match(sigRe);
-                        if (!m) continue;
-                        const lno = m[1];
-                        const body = m[2];
-                        const trimmed = body.trim();
-                        if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('import ')) continue;
-                        if (codeDeclRe.test(body) || secKeyRe.test(body) || yamlKeyRe.test(body)) {
-                            kept.push(`  ${lno}: ${trimmed.slice(0, 115)}`);
+                    const repoPrefixNorm = String((p0Data && p0Data.repo_rel_prefix) || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+                    const normalizeAuditRelPath = (p) => {
+                        let s = String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+                        if (repoPrefixNorm && s.toLowerCase().startsWith(repoPrefixNorm.toLowerCase() + '/')) {
+                            s = s.slice(repoPrefixNorm.length + 1);
                         }
-                    }
-                    const idxBlock = kept.length > 0
-                        ? ('\nPreserved line-number index (use these exact line numbers for record_finding, or read_file a narrow <=90-line start_line..end_line window if needed):\n' + kept.join('\n'))
-                        : '';
-                    return `[Compacted Slice ${sliceId} Structural Digest — ${hdr}${idxBlock}\n]`;
-                };
+                        return s;
+                    };
+                    const formatAuditHintPath = (normP) => (repoPrefixNorm ? `${repoPrefixNorm}/${normP}` : normP);
 
-                const modelMaxCtxForSlice = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
-                const sliceCompactionCharTrigger = (modelMaxCtxForSlice <= 8192) ? 12000 : ((modelMaxCtxForSlice <= 20480) ? 21500 : 70000);
-
-                const estimateSliceChars = () => {
-                    let total = 0;
-                    for (let mi = 1; mi < sliceMessages.length; mi++) {
-                        const m = sliceMessages[mi];
-                        total += (typeof m.content === 'string' ? m.content.length : 0);
-                        if (Array.isArray(m.tool_calls)) total += JSON.stringify(m.tool_calls).length;
-                    }
-                    return total;
-                };
-
-                const compactSliceHistoryIfNeeded = (customTriggerChars, compactAllToolMsgs = false) => {
-                    const trig = customTriggerChars !== undefined ? customTriggerChars : sliceCompactionCharTrigger;
-                    if (!compactAllToolMsgs && estimateSliceChars() <= trig) return;
-                    const cutoffIdx = compactAllToolMsgs ? sliceMessages.length : Math.max(2, sliceMessages.length - 6);
-                    for (let mi = 2; mi < cutoffIdx; mi++) {
-                        const m = sliceMessages[mi];
-                        if (m && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 650 && !m.content.startsWith('[Compacted Slice ')) {
-                            m.content = buildStructuralReadDigest(m.content, sliceSpec.id);
-                            // Once verbatim lines are compacted into a Structural Digest, allow a narrow <=95-line method zoom-in again!
-                            if (m.tool_call_id && toolCallIdToDedupKey.has(m.tool_call_id)) {
-                                const dk = toolCallIdToDedupKey.get(m.tool_call_id);
-                                if (dk && dk.startsWith('read_file::')) {
-                                    sliceSeenCalls.delete(dk);
-                                }
+                    // Extract ordered priority file paths from sliceSpec.prompt so we can guide the model to unread files!
+                    const slicePriorityPaths = [];
+                    {
+                        const prioBlockMatch = String(sliceSpec.prompt || '').match(/### Priority Files in Scope[^:]*:\n([\s\S]*?)\n### Pass-0/);
+                        if (prioBlockMatch && prioBlockMatch[1]) {
+                            for (const rawLn of prioBlockMatch[1].split('\n')) {
+                                const m = rawLn.match(/^\s*-\s+([^\s(]+)\s+\(\d+\s+lines\)/);
+                                if (m && m[1]) slicePriorityPaths.push(normalizeAuditRelPath(m[1]));
                             }
                         }
                     }
-                };
 
-                const executeSliceToolBatch = async (calls, stepNum, isHarvestStep = false) => {
-                    const assistantTcArr = [];
-                    const roundToolRecords = [];
-                    const stepTitles = [];
-                    const toolReplyMsgs = [];
+                    const recordFileCoveredInterval = (rawPath, sLine, eLine, totalLines) => {
+                        const key = normalizeAuditRelPath(rawPath);
+                        if (!key) return;
+                        let entry = sliceReadCoverage.get(key);
+                        if (!entry) {
+                            entry = { totalLines: totalLines || 0, intervals: [] };
+                            sliceReadCoverage.set(key, entry);
+                        }
+                        if (totalLines > entry.totalLines) entry.totalLines = totalLines;
+                        entry.intervals.push([Math.max(1, sLine), Math.max(sLine, eLine)]);
+                        entry.intervals.sort((a, b) => a[0] - b[0]);
+                        const merged = [];
+                        for (const iv of entry.intervals) {
+                            if (merged.length === 0 || iv[0] > merged[merged.length - 1][1] + 1) {
+                                merged.push([iv[0], iv[1]]);
+                            } else {
+                                merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+                            }
+                        }
+                        entry.intervals = merged;
+                    };
 
-                    for (let ci = 0; ci < calls.length; ci++) {
-                        const tc = calls[ci];
-                        const tcId = tc.id || `call_${totalDisplayStep}_${ci}`;
-                        const argStr = typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {});
-                        let parsedA = {};
-                        try { parsedA = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {}); } catch (_) {}
+                    const getReadCoverageRatio = (rawPath, reqStart, reqEnd) => {
+                        const entry = sliceReadCoverage.get(normalizeAuditRelPath(rawPath));
+                        if (!entry || entry.intervals.length === 0) return { ratio: 0, summary: '' };
+                        const effEnd = entry.totalLines > 0 ? Math.min(reqEnd, entry.totalLines) : reqEnd;
+                        const span = Math.max(1, effEnd - reqStart + 1);
+                        let covered = 0;
+                        for (const [is, ie] of entry.intervals) {
+                            const os = Math.max(reqStart, is);
+                            const oe = Math.min(effEnd, ie);
+                            if (oe >= os) covered += (oe - os + 1);
+                        }
+                        const summary = entry.intervals.map(([is, ie]) => `${is}-${ie}`).join(', ') +
+                            (entry.totalLines > 0 ? ` of ${entry.totalLines}` : '');
+                        return { ratio: covered / span, summary };
+                    };
 
-                        const dedupKey = `${tc.name}::${argStr}`;
-                        const prevSeen = sliceSeenCalls.get(dedupKey);
-                        let toolOut = '';
-                        const tExecStart = performance.now();
+                    const buildStructuralReadDigest = (contentStr, sliceId) => {
+                        const lines = String(contentStr || '').split('\n');
+                        const hdr = (lines[0] || '').trim().slice(0, 180);
+                        const kept = [];
+                        const sigRe = /^\s*(\d+):\s*(.*)$/;
+                        const codeDeclRe = /\b(class|struct|namespace|interface|enum|record|public|private|protected|void|bool|def|func|function|export\s+async|export\s+function)\b/;
+                        const secKeyRe = /(authorize|verify|processAuthorization|getBearerToken|AccessGate|opa|policy|evaluate|buildInput|hashApiKey|isSafeUri|assertSpec|cors|Origin|replaceFirst|replaceAll|normalizePath|Hazelcast|TrustManager|SSLContext|svr\.(?:Get|Post|Put|Delete)|CreateProcess|popen|system\(|execute_system_command|validate_workspace_path|is_path_authorized|innerHTML|srcdoc|postMessage|fetch_url|certificate|maxRequest|rejectDot|allowQuery|enforce|secured|protected|cookie|ticket|session|secret|password|trustStore|keyStore|return\s+|throw\s+new)/i;
+                        const yamlKeyRe = /^\s{0,6}[A-Za-z0-9_.-]+\s*:\s*[^\s#]/;
 
-                        // Anti-ping-pong interval coverage check on read_file (hard cap: AT MOST 1 targeted <=95-line zoom-in per file per slice!)
-                        let blockedRedundantRead = false;
-                        if (!isHarvestStep && tc.name === 'read_file' && parsedA.path) {
-                            const normP = normalizeAuditRelPath(parsedA.path);
-                            const existingCov = sliceReadCoverage.get(normP);
-                            if (existingCov) {
-                                const hasExplicitNarrowWindow = !!(parsedA.start_line && parsedA.end_line &&
-                                    (parseInt(parsedA.end_line, 10) - parseInt(parsedA.start_line, 10)) >= 0 &&
-                                    (parseInt(parsedA.end_line, 10) - parseInt(parsedA.start_line, 10)) <= 95);
-                                const reqS = parsedA.start_line ? Math.max(1, parseInt(parsedA.start_line, 10) || 1) : 1;
-                                const defaultSpan = (modelMaxCtxForSlice <= 20480) ? 235 : 400;
-                                const reqE = parsedA.end_line
-                                    ? Math.max(reqS, parseInt(parsedA.end_line, 10) || (reqS + defaultSpan))
-                                    : (existingCov.totalLines > 0 ? Math.min(existingCov.totalLines, reqS + defaultSpan) : (reqS + defaultSpan));
-                                const covInfo = getReadCoverageRatio(normP, reqS, reqE);
-                                if (covInfo.ratio >= 0.70) {
-                                    const zoomsUsed = sliceFileZoomCount.get(normP) || 0;
-                                    if (hasExplicitNarrowWindow && !prevSeen && zoomsUsed < 1) {
-                                        sliceFileZoomCount.set(normP, zoomsUsed + 1);
-                                    } else {
-                                        blockedRedundantRead = true;
-                                        const unreadList = slicePriorityPaths.filter(pp => !sliceReadCoverage.has(pp)).slice(0, 5).map(formatAuditHintPath);
-                                        const unreadHint = unreadList.length > 0
-                                            ? `Unread priority files remaining in Slice ${sliceSpec.id}: ${unreadList.join(', ')}.`
-                                            : `All priority files in Slice ${sliceSpec.id} have been inspected — call record_finding(...) / record_ruled_out(...) or reply SLICE_CLEAN.`;
-                                        toolOut = (zoomsUsed >= 1 || (hasExplicitNarrowWindow && prevSeen))
-                                            ? `[Already Read & Zoomed in Slice ${sliceSpec.id}: lines ${covInfo.summary} of '${parsedA.path}' were already inspected. STOP re-reading '${parsedA.path}' — if you confirmed a vulnerability in '${parsedA.path}', call record_finding(...) IMMEDIATELY using the line numbers already in context, then inspect unread priority files! ${unreadHint}]`
-                                            : `[Already Read in Slice ${sliceSpec.id}: lines ${covInfo.summary} of '${parsedA.path}' were already read (at most ONE narrow <=90-line start_line..end_line method zoom-in is permitted if needed; otherwise do NOT re-read '${parsedA.path}'). ${unreadHint}]`;
+                        for (let i = 1; i < lines.length && kept.length < 45; i++) {
+                            const m = lines[i].match(sigRe);
+                            if (!m) continue;
+                            const lno = m[1];
+                            const body = m[2];
+                            const trimmed = body.trim();
+                            if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('import ')) continue;
+                            if (codeDeclRe.test(body) || secKeyRe.test(body) || yamlKeyRe.test(body)) {
+                                kept.push(`  ${lno}: ${trimmed.slice(0, 115)}`);
+                            }
+                        }
+                        const idxBlock = kept.length > 0
+                            ? ('\nPreserved line-number index (use these exact line numbers for record_finding, or read_file a narrow <=90-line start_line..end_line window if needed):\n' + kept.join('\n'))
+                            : '';
+                        return `[Compacted Slice ${sliceId} Structural Digest — ${hdr}${idxBlock}\n]`;
+                    };
+
+                    const modelMaxCtxForSlice = (currentModelData && currentModelData.max_context_length) ? currentModelData.max_context_length : 16384;
+                    const sliceCompactionCharTrigger = (modelMaxCtxForSlice <= 8192) ? 12000 : ((modelMaxCtxForSlice <= 20480) ? 21500 : 70000);
+
+                    const estimateSliceChars = () => {
+                        let total = 0;
+                        for (let mi = 1; mi < sliceMessages.length; mi++) {
+                            const m = sliceMessages[mi];
+                            total += (typeof m.content === 'string' ? m.content.length : 0);
+                            if (Array.isArray(m.tool_calls)) total += JSON.stringify(m.tool_calls).length;
+                        }
+                        return total;
+                    };
+
+                    const compactSliceHistoryIfNeeded = (customTriggerChars, compactAllToolMsgs = false) => {
+                        const trig = customTriggerChars !== undefined ? customTriggerChars : sliceCompactionCharTrigger;
+                        if (!compactAllToolMsgs && estimateSliceChars() <= trig) return;
+                        const cutoffIdx = compactAllToolMsgs ? sliceMessages.length : Math.max(2, sliceMessages.length - 6);
+                        for (let mi = 2; mi < cutoffIdx; mi++) {
+                            const m = sliceMessages[mi];
+                            if (m && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 650 && !m.content.startsWith('[Compacted Slice ')) {
+                                m.content = buildStructuralReadDigest(m.content, sliceSpec.id);
+                                // Once verbatim lines are compacted into a Structural Digest, allow a narrow <=95-line method zoom-in again!
+                                if (m.tool_call_id && toolCallIdToDedupKey.has(m.tool_call_id)) {
+                                    const dk = toolCallIdToDedupKey.get(m.tool_call_id);
+                                    if (dk && dk.startsWith('read_file::')) {
+                                        sliceSeenCalls.delete(dk);
                                     }
                                 }
                             }
-                        } else if (!isHarvestStep && tc.name === 'execute_command' && parsedA.command) {
-                            const cmdStr = String(parsedA.command);
-                            const isGitInspectCmd = /\bgit\s+(?:--no-pager\s+)?(?:show|log|diff|cat-file|blame|rev-parse)\b/.test(cmdStr);
-                            const hasDiskRedirect = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|NUL\b|&)[^\s|;&]+/i.test(cmdStr);
-                            const isRawFileDump = !isGitInspectCmd && !/\bgrep\b/.test(cmdStr) &&
-                                /\b(sed\s+-n|awk\s+'NR|cat\s+[^\s|]+\.(?:cpp|hpp|h|c|cu|inl|js|html|java|yaml|yml|ts|py|go|rs|xml)|head\s+-n|tail\s+-n)\b/.test(cmdStr);
-                            if (hasDiskRedirect) {
-                                blockedRedundantRead = true;
-                                toolOut = `[Audit slices are strictly read-only — do NOT redirect command output to temporary files on disk. Run 'git show <sha>:<file> | nl -ba' or 'git show <sha> -- <file>' directly to inspect historical commits with line numbers.]`;
-                            } else if (isRawFileDump) {
-                                blockedRedundantRead = true;
-                                toolOut = `[Use read_file(path, start_line, end_line) with a <=90-line range instead of shell sed/awk/cat so every line includes exact 1-based disk line numbers; reserve execute_command for grep -rn caller searches and git commands.]`;
-                            }
                         }
+                    };
 
-                        if (blockedRedundantRead) {
-                            // Already populated toolOut in 0ms
-                        } else if (!isHarvestStep && tc.name !== 'record_finding' && tc.name !== 'record_ruled_out' && prevSeen) {
-                            toolOut = `[Duplicate call skipped — already executed in step ${prevSeen.round} of Slice ${sliceSpec.id}. Proceed to unread files or call record_finding.]`;
-                        } else {
-                            if (tc.name !== 'record_finding' && tc.name !== 'record_ruled_out') {
-                                sliceSeenCalls.set(dedupKey, { round: stepNum });
-                                toolCallIdToDedupKey.set(tcId, dedupKey);
-                            }
-                            turnToolCallsCount++;
-                            toolOut = await executeClientToolCall({ id: tcId, name: tc.name, arguments: argStr }, turnRetrievedDocs);
-                            if (tc.name === 'read_file' && parsedA.path && typeof toolOut === 'string') {
-                                const rangeMatch = toolOut.match(/\(Showing lines (\d+)-(\d+) of (\d+)\)/);
-                                if (rangeMatch) {
-                                    recordFileCoveredInterval(
-                                        parsedA.path,
-                                        parseInt(rangeMatch[1], 10),
-                                        parseInt(rangeMatch[2], 10),
-                                        parseInt(rangeMatch[3], 10)
-                                    );
+                    const executeSliceToolBatch = async (calls, stepNum, isHarvestStep = false) => {
+                        const assistantTcArr = [];
+                        const roundToolRecords = [];
+                        const stepTitles = [];
+                        const toolReplyMsgs = [];
+
+                        for (let ci = 0; ci < calls.length; ci++) {
+                            const tc = calls[ci];
+                            const tcId = tc.id || `call_${totalDisplayStep}_${ci}`;
+                            const argStr = typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {});
+                            let parsedA = {};
+                            try { parsedA = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {}); } catch (_) { }
+
+                            const dedupKey = `${tc.name}::${argStr}`;
+                            const prevSeen = sliceSeenCalls.get(dedupKey);
+                            let toolOut = '';
+                            const tExecStart = performance.now();
+
+                            // Anti-ping-pong interval coverage check on read_file (hard cap: AT MOST 1 targeted <=95-line zoom-in per file per slice!)
+                            let blockedRedundantRead = false;
+                            if (!isHarvestStep && tc.name === 'read_file' && parsedA.path) {
+                                const normP = normalizeAuditRelPath(parsedA.path);
+                                const existingCov = sliceReadCoverage.get(normP);
+                                if (existingCov) {
+                                    const hasExplicitNarrowWindow = !!(parsedA.start_line && parsedA.end_line &&
+                                        (parseInt(parsedA.end_line, 10) - parseInt(parsedA.start_line, 10)) >= 0 &&
+                                        (parseInt(parsedA.end_line, 10) - parseInt(parsedA.start_line, 10)) <= 95);
+                                    const reqS = parsedA.start_line ? Math.max(1, parseInt(parsedA.start_line, 10) || 1) : 1;
+                                    const defaultSpan = (modelMaxCtxForSlice <= 20480) ? 235 : 400;
+                                    const reqE = parsedA.end_line
+                                        ? Math.max(reqS, parseInt(parsedA.end_line, 10) || (reqS + defaultSpan))
+                                        : (existingCov.totalLines > 0 ? Math.min(existingCov.totalLines, reqS + defaultSpan) : (reqS + defaultSpan));
+                                    const covInfo = getReadCoverageRatio(normP, reqS, reqE);
+                                    if (covInfo.ratio >= 0.70) {
+                                        const zoomsUsed = sliceFileZoomCount.get(normP) || 0;
+                                        if (hasExplicitNarrowWindow && !prevSeen && zoomsUsed < 1) {
+                                            sliceFileZoomCount.set(normP, zoomsUsed + 1);
+                                        } else {
+                                            blockedRedundantRead = true;
+                                            const unreadList = slicePriorityPaths.filter(pp => !sliceReadCoverage.has(pp)).slice(0, 5).map(formatAuditHintPath);
+                                            const unreadHint = unreadList.length > 0
+                                                ? `Unread priority files remaining in Slice ${sliceSpec.id}: ${unreadList.join(', ')}.`
+                                                : `All priority files in Slice ${sliceSpec.id} have been inspected — call record_finding(...) / record_ruled_out(...) or reply SLICE_CLEAN.`;
+                                            toolOut = (zoomsUsed >= 1 || (hasExplicitNarrowWindow && prevSeen))
+                                                ? `[Already Read & Zoomed in Slice ${sliceSpec.id}: lines ${covInfo.summary} of '${parsedA.path}' were already inspected. STOP re-reading '${parsedA.path}' — if you confirmed a vulnerability in '${parsedA.path}', call record_finding(...) IMMEDIATELY using the line numbers already in context, then inspect unread priority files! ${unreadHint}]`
+                                                : `[Already Read in Slice ${sliceSpec.id}: lines ${covInfo.summary} of '${parsedA.path}' were already read (at most ONE narrow <=90-line start_line..end_line method zoom-in is permitted if needed; otherwise do NOT re-read '${parsedA.path}'). ${unreadHint}]`;
+                                        }
+                                    }
+                                }
+                            } else if (!isHarvestStep && tc.name === 'execute_command' && parsedA.command) {
+                                const cmdStr = String(parsedA.command);
+                                const isGitInspectCmd = /\bgit\s+(?:--no-pager\s+)?(?:show|log|diff|cat-file|blame|rev-parse)\b/.test(cmdStr);
+                                const hasDiskRedirect = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|NUL\b|&)[^\s|;&]+/i.test(cmdStr);
+                                const isRawFileDump = !isGitInspectCmd && !/\bgrep\b/.test(cmdStr) &&
+                                    /\b(sed\s+-n|awk\s+'NR|cat\s+[^\s|]+\.(?:cpp|hpp|h|c|cu|inl|js|html|java|yaml|yml|ts|py|go|rs|xml)|head\s+-n|tail\s+-n)\b/.test(cmdStr);
+                                if (hasDiskRedirect) {
+                                    blockedRedundantRead = true;
+                                    toolOut = `[Audit slices are strictly read-only — do NOT redirect command output to temporary files on disk. Run 'git show <sha>:<file> | nl -ba' or 'git show <sha> -- <file>' directly to inspect historical commits with line numbers.]`;
+                                } else if (isRawFileDump) {
+                                    blockedRedundantRead = true;
+                                    toolOut = `[Use read_file(path, start_line, end_line) with a <=90-line range instead of shell sed/awk/cat so every line includes exact 1-based disk line numbers; reserve execute_command for grep -rn caller searches and git commands.]`;
                                 }
                             }
-                        }
-                        turnToolTimeMs += (performance.now() - tExecStart);
 
-                        if (tc.name === 'read_file' && parsedA.path && !String(toolOut).startsWith('[Error:')) {
-                            distinctSourceFilesRead.add(normalizeAuditRelPath(parsedA.path));
-                        }
-                        if (tc.name === 'record_finding' && String(toolOut).startsWith('[Recorded FINDING-')) {
-                            sliceRecordedCount++;
-                            if (/^critical$/i.test(String(parsedA.severity || '').trim())) {
-                                sliceCriticalCount++;
+                            if (blockedRedundantRead) {
+                                // Already populated toolOut in 0ms
+                            } else if (!isHarvestStep && tc.name !== 'record_finding' && tc.name !== 'record_ruled_out' && prevSeen) {
+                                toolOut = `[Duplicate call skipped — already executed in step ${prevSeen.round} of Slice ${sliceSpec.id}. Proceed to unread files or call record_finding.]`;
+                            } else {
+                                if (tc.name !== 'record_finding' && tc.name !== 'record_ruled_out') {
+                                    sliceSeenCalls.set(dedupKey, { round: stepNum });
+                                    toolCallIdToDedupKey.set(tcId, dedupKey);
+                                }
+                                turnToolCallsCount++;
+                                toolOut = await executeClientToolCall({ id: tcId, name: tc.name, arguments: argStr }, turnRetrievedDocs);
+                                if (tc.name === 'read_file' && parsedA.path && typeof toolOut === 'string') {
+                                    const rangeMatch = toolOut.match(/\(Showing lines (\d+)-(\d+) of (\d+)\)/);
+                                    if (rangeMatch) {
+                                        recordFileCoveredInterval(
+                                            parsedA.path,
+                                            parseInt(rangeMatch[1], 10),
+                                            parseInt(rangeMatch[2], 10),
+                                            parseInt(rangeMatch[3], 10)
+                                        );
+                                    }
+                                }
                             }
-                        }
-                        if (tc.name === 'record_ruled_out' && /^\[Recorded Ruled-Out/i.test(String(toolOut))) {
-                            sliceRuledOutCount++;
-                        }
+                            turnToolTimeMs += (performance.now() - tExecStart);
 
-                        let icon = 'build_circle', label = tc.name, shortTarget = '';
-                        if (tc.name === 'read_file') {
-                            icon = 'description'; label = 'Read file';
-                            shortTarget = (parsedA.path || '') + (parsedA.start_line ? `:${parsedA.start_line}-${parsedA.end_line || 'end'}` : '');
-                        } else if (tc.name === 'execute_command') {
-                            icon = 'terminal'; label = 'Executed';
-                            shortTarget = String(parsedA.command || '').slice(0, 75);
-                        } else if (tc.name === 'record_finding') {
-                            icon = 'bug_report'; label = `Locked Finding (${parsedA.severity || 'Verified'})`;
-                            shortTarget = `${parsedA.title || ''} — ${parsedA.file || ''}#L${parsedA.start_line || 1}`;
-                        } else if (tc.name === 'record_ruled_out') {
-                            icon = 'verified'; label = 'Ruled Out (Safe)';
-                            shortTarget = `${parsedA.area || ''} (${parsedA.file || ''})`;
-                        }
-                        stepTitles.push(`${label}: ${shortTarget}`.slice(0, 65));
+                            if (tc.name === 'read_file' && parsedA.path && !String(toolOut).startsWith('[Error:')) {
+                                distinctSourceFilesRead.add(normalizeAuditRelPath(parsedA.path));
+                            }
+                            if (tc.name === 'record_finding' && String(toolOut).startsWith('[Recorded FINDING-')) {
+                                sliceRecordedCount++;
+                                if (/^critical$/i.test(String(parsedA.severity || '').trim())) {
+                                    sliceCriticalCount++;
+                                }
+                            }
+                            if (tc.name === 'record_ruled_out' && /^\[Recorded Ruled-Out/i.test(String(toolOut))) {
+                                sliceRuledOutCount++;
+                            }
 
-                        if (currentRoundCard) {
-                            const liveSecCls = classifySecurityAccentClass(label);
-                            currentRoundCard.toolsBox.insertAdjacentHTML('beforeend', `
+                            let icon = 'build_circle', label = tc.name, shortTarget = '';
+                            if (tc.name === 'read_file') {
+                                icon = 'description'; label = 'Read file';
+                                shortTarget = (parsedA.path || '') + (parsedA.start_line ? `:${parsedA.start_line}-${parsedA.end_line || 'end'}` : '');
+                            } else if (tc.name === 'execute_command') {
+                                icon = 'terminal'; label = 'Executed';
+                                shortTarget = String(parsedA.command || '').slice(0, 75);
+                            } else if (tc.name === 'record_finding') {
+                                icon = 'bug_report'; label = `Locked Finding (${parsedA.severity || 'Verified'})`;
+                                shortTarget = `${parsedA.title || ''} — ${parsedA.file || ''}#L${parsedA.start_line || 1}`;
+                            } else if (tc.name === 'record_ruled_out') {
+                                icon = 'verified'; label = 'Ruled Out (Safe)';
+                                shortTarget = `${parsedA.area || ''} (${parsedA.file || ''})`;
+                            }
+                            stepTitles.push(`${label}: ${shortTarget}`.slice(0, 65));
+
+                            if (currentRoundCard) {
+                                const liveSecCls = classifySecurityAccentClass(label);
+                                currentRoundCard.toolsBox.insertAdjacentHTML('beforeend', `
                                 <div class="tool-activity-block completed">
                                     <span class="material-symbols-outlined tool-done-icon">${escapeHtml(icon)}</span>
                                     <span class="tool-action-label${liveSecCls ? ' ' + liveSecCls : ''}">${escapeHtml(label)}</span>
                                     <span class="tool-target-subtle">${formatToolTargetHtml(shortTarget)}</span>
                                 </div>
                             `);
-                            currentRoundCard.appendToolOutputPreview(`${tc.name} output`, String(toolOut));
-                        }
-
-                        assistantTcArr.push({ id: tcId, type: 'function', function: { name: tc.name, arguments: argStr } });
-                        toolReplyMsgs.push({
-                            role: 'tool',
-                            tool_call_id: tcId,
-                            content: String(toolOut).length > clientToolOutputCap
-                                ? (String(toolOut).slice(0, clientToolOutputCap) + '\n... [Truncated to fit slice budget]')
-                                : String(toolOut)
-                        });
-                        roundToolRecords.push({
-                            name: tc.name,
-                            icon,
-                            label,
-                            target: shortTarget,
-                            outputPreview: String(toolOut).slice(0, 4000)
-                        });
-                    }
-                    return { assistantTcArr, roundToolRecords, stepTitles, toolReplyMsgs };
-                };
-
-                for (let sRound = 1; sRound <= maxSliceRounds; sRound++) {
-                    compactSliceHistoryIfNeeded();
-                    round++;
-                    totalDisplayStep++;
-                    setLiveStatus(`🛡️ ${sliceSpec.title} (Step ${sRound}/${maxSliceRounds})...`);
-                    turnTimelineObj.updateHeader({
-                        state: 'running',
-                        round: totalDisplayStep,
-                        filesCount: distinctSourceFilesRead.size,
-                        toolCalls: turnToolCallsCount,
-                        elapsedSec: (performance.now() - startTime) / 1000.0
-                    });
-
-                    currentRoundCard = createRoundCardDOM(
-                        turnTimelineObj,
-                        totalDisplayStep,
-                        `[${sliceSpec.id}.${sRound}] Reasoning & inspecting Slice ${sliceSpec.id}...`
-                    );
-
-                    const rOut = await streamAuditModelCall(sliceMessages, {
-                        enableThink: isThinking,
-                        synthesisOnly: false,
-                        toolsArr: auditSliceTools,
-                        onReasoning: (rt) => { if (currentRoundCard) currentRoundCard.setThinking(rt); }
-                    });
-
-                    let calls = rOut.nativeCalls && rOut.nativeCalls.length > 0
-                        ? rOut.nativeCalls
-                        : extractToolCallsFromContent(rOut.rawText);
-                    if ((!calls || calls.length === 0) && rOut.reasoning) {
-                        calls = extractToolCallsFromContent(rOut.reasoning);
-                    }
-
-                    if (!calls || calls.length === 0) {
-                        // If thinking exhausted the step's token budget before emitting <tool_call> (cleanContent is empty while reasoning is non-empty),
-                        // recover in-place on the next round instead of prematurely ending exploration!
-                        if (sRound < maxSliceRounds && (!rOut.cleanContent || !rOut.cleanContent.trim()) && rOut.reasoning && rOut.reasoning.length > 180) {
-                            const recTitle = `[${sliceSpec.id}.${sRound}] Reasoning checkpoint — emitting queued tool call`;
-                            if (currentRoundCard) {
-                                currentRoundCard.complete('gate', recTitle, rOut.durationMs);
+                                currentRoundCard.appendToolOutputPreview(`${tc.name} output`, String(toolOut));
                             }
-                            if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                                currentTurnUIRecord.assistant.rounds.push({
-                                    round: totalDisplayStep,
-                                    title: recTitle,
-                                    status: 'gate',
-                                    durationMs: rOut.durationMs,
-                                    thinking: rOut.reasoning,
-                                    note: '',
-                                    tools: []
-                                });
-                            }
-                            sliceMessages.push({ role: 'assistant', content: rOut.reasoning.slice(-500) });
-                            sliceMessages.push({
-                                role: 'user',
-                                content: `Emit your \`<tool_call>\` block(s) immediately now (\`record_finding\`, \`record_ruled_out\`, or next \`read_file\`) without repeating your reasoning.`
+
+                            assistantTcArr.push({ id: tcId, type: 'function', function: { name: tc.name, arguments: argStr } });
+                            toolReplyMsgs.push({
+                                role: 'tool',
+                                tool_call_id: tcId,
+                                content: String(toolOut).length > clientToolOutputCap
+                                    ? (String(toolOut).slice(0, clientToolOutputCap) + '\n... [Truncated to fit slice budget]')
+                                    : String(toolOut)
                             });
-                            continue;
-                        }
-
-                        if (rOut.cleanContent) {
-                            sliceMessages.push({ role: 'assistant', content: rOut.cleanContent });
-                        }
-                        if (/SLICE_CLEAN/i.test(rOut.cleanContent || '') && (sliceRecordedCount > 0 || sliceRuledOutCount > 0)) {
-                            sliceCleanConfirmed = true;
-                        }
-                        const doneLabel = sliceCleanConfirmed
-                            ? `[${sliceSpec.id}.${sRound}] Slice ${sliceSpec.id} complete (${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked)`
-                            : `[${sliceSpec.id}.${sRound}] Slice ${sliceSpec.id} exploration complete — proceeding to ledger harvest`;
-                        if (currentRoundCard) {
-                            if (rOut.cleanContent) currentRoundCard.setNote(rOut.cleanContent);
-                            currentRoundCard.complete(sliceCleanConfirmed ? 'done' : 'gate', doneLabel, rOut.durationMs);
-                        }
-                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                            currentTurnUIRecord.assistant.rounds.push({
-                                round: totalDisplayStep,
-                                title: doneLabel,
-                                status: sliceCleanConfirmed ? 'done' : 'gate',
-                                durationMs: rOut.durationMs,
-                                thinking: rOut.reasoning,
-                                note: rOut.cleanContent || '',
-                                tools: []
+                            roundToolRecords.push({
+                                name: tc.name,
+                                icon,
+                                label,
+                                target: shortTarget,
+                                outputPreview: String(toolOut).slice(0, 4000)
                             });
                         }
-                        break;
-                    }
+                        return { assistantTcArr, roundToolRecords, stepTitles, toolReplyMsgs };
+                    };
 
-                    const batchRes = await executeSliceToolBatch(calls, sRound, false);
-                    sliceMessages.push({ role: 'assistant', content: rOut.cleanContent || '', tool_calls: batchRes.assistantTcArr });
-                    for (const trm of batchRes.toolReplyMsgs) sliceMessages.push(trm);
-
-                    const cardSummary = `[${sliceSpec.id}.${sRound}] ` + batchRes.stepTitles.join(' · ');
-                    const expDigest = extractExplicitRoundDigestTag(rOut.rawText) || extractExplicitRoundDigestTag(rOut.reasoning);
-                    if (currentRoundCard) {
-                        if (expDigest) currentRoundCard.setDigest(expDigest);
-                        if (rOut.cleanContent) currentRoundCard.setNote(rOut.cleanContent);
-                        currentRoundCard.complete('done', cardSummary, rOut.durationMs);
-                    }
-                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                        currentTurnUIRecord.assistant.rounds.push({
+                    for (let sRound = 1; sRound <= maxSliceRounds; sRound++) {
+                        compactSliceHistoryIfNeeded();
+                        round++;
+                        totalDisplayStep++;
+                        setLiveStatus(`🛡️ ${sliceSpec.title} (Step ${sRound}/${maxSliceRounds})...`);
+                        turnTimelineObj.updateHeader({
+                            state: 'running',
                             round: totalDisplayStep,
-                            title: cardSummary,
-                            status: 'done',
-                            durationMs: rOut.durationMs,
-                            digest: expDigest || '',
-                            thinking: rOut.reasoning,
-                            note: rOut.cleanContent || '',
-                            tools: batchRes.roundToolRecords
-                        });
-                    }
-                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-                }
-
-                // Mandatory Post-Slice Ledger Harvest Pass:
-                // Compact all bulky tool outputs into Structural Line-Number Digests first (+10K tokens KV headroom!)
-                // and run with enableThink: false so the model emits <tool_call> blocks directly in ~20s without
-                // forced-</think> monologue spilling into content and hitting max_seq_len!
-                if (!sliceCleanConfirmed) {
-                    window.__auditHarvestOnlyMode = true;
-                    try {
-                        const maxHarvestRounds = 4;
-                        compactSliceHistoryIfNeeded(0, true);
-                        let currentLedgerBlock = '';
-                        try {
-                            const hlRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
-                            const hlData = await hlRes.json();
-                            if (hlData && Array.isArray(hlData.findings) && hlData.findings.length > 0) {
-                                currentLedgerBlock = '\n\nALREADY LOCKED IN `findings_ledger.jsonl` (DO NOT re-record ANY of these — if everything you verified in this slice is already listed below, reply ONLY `SLICE_CLEAN` immediately!):\n' +
-                                    hlData.findings.map(f => `- ${f.id} (${f.severity}): ${f.title} [${f.git_commit_sha ? ('commit ' + f.git_commit_sha + ' ') : ''}${f.file}#L${f.start_line}]`).join('\n');
-                            }
-                        } catch (_) {}
-                        sliceMessages.push({
-                            role: 'user',
-                            content: `[MANDATORY SLICE ${sliceSpec.id} LEDGER HARVEST]: Exploration steps for Slice ${sliceSpec.id} are finished (currently ${sliceRecordedCount} finding(s) locked in Slice ${sliceSpec.id}). Output \`<tool_call>\` blocks IMMEDIATELY (with ZERO prose before \`<tool_call>\`!) calling \`record_finding(...)\` ONLY for confirmed vulnerabilities, policy/code drift, or Git leaks you verified during Slice ${sliceSpec.id} that are NOT YET listed below (NOTE: for any historical Git commit leak from \`git log\`/\`git show\`, you MUST set \`"git_commit_sha": "<sha>"\`!), and \`record_ruled_out(...)\` for verified safe controls / 0-caller dead code. IMPORTANT: Emit AT MOST 1 to 2 \`<tool_call>\` blocks per turn and keep every string field (\`applicability\`, \`caller_trace\`, \`attack_mechanics\`, \`remediation\`) CONCISE (2–3 sentences max, <= 450 chars each) so your JSON tool call never truncates; if you have more items, you will get the next Harvest turn right after! Do NOT call \`read_file\` or \`execute_command\`. Once ALL confirmed findings for Slice ${sliceSpec.id} are locked (or if all of them are already listed below), reply ONLY \`SLICE_CLEAN\`.` + currentLedgerBlock
+                            filesCount: distinctSourceFilesRead.size,
+                            toolCalls: turnToolCallsCount,
+                            elapsedSec: (performance.now() - startTime) / 1000.0
                         });
 
-                        for (let hRound = 1; hRound <= maxHarvestRounds; hRound++) {
-                            round++;
-                            totalDisplayStep++;
-                            setLiveStatus(`🔒 ${sliceSpec.title} — Locking Slice ${sliceSpec.id} findings (${hRound}/${maxHarvestRounds})...`);
-                            turnTimelineObj.updateHeader({
-                                state: 'running',
-                                round: totalDisplayStep,
-                                filesCount: distinctSourceFilesRead.size,
-                                toolCalls: turnToolCallsCount,
-                                elapsedSec: (performance.now() - startTime) / 1000.0
-                            });
+                        currentRoundCard = createRoundCardDOM(
+                            turnTimelineObj,
+                            totalDisplayStep,
+                            `[${sliceSpec.id}.${sRound}] Reasoning & inspecting Slice ${sliceSpec.id}...`
+                        );
 
-                            currentRoundCard = createRoundCardDOM(
-                                turnTimelineObj,
-                                totalDisplayStep,
-                                `[${sliceSpec.id}.H${hRound}] Slice ${sliceSpec.id} Ledger Harvest...`
-                            );
+                        const rOut = await streamAuditModelCall(sliceMessages, {
+                            enableThink: isThinking,
+                            synthesisOnly: false,
+                            toolsArr: auditSliceTools,
+                            onReasoning: (rt) => { if (currentRoundCard) currentRoundCard.setThinking(rt); }
+                        });
 
-                            const hOut = await streamAuditModelCall(sliceMessages, {
-                                enableThink: false,
-                                maxTokens: 4096,
-                                synthesisOnly: false,
-                                toolsArr: auditSliceTools,
-                                onReasoning: (rt) => { if (currentRoundCard) currentRoundCard.setThinking(rt); }
-                            });
+                        let calls = rOut.nativeCalls && rOut.nativeCalls.length > 0
+                            ? rOut.nativeCalls
+                            : extractToolCallsFromContent(rOut.rawText);
+                        if ((!calls || calls.length === 0) && rOut.reasoning) {
+                            calls = extractToolCallsFromContent(rOut.reasoning);
+                        }
 
-                            let hCalls = hOut.nativeCalls && hOut.nativeCalls.length > 0
-                                ? hOut.nativeCalls
-                                : extractToolCallsFromContent(hOut.rawText);
-                            if ((!hCalls || hCalls.length === 0) && hOut.reasoning) {
-                                hCalls = extractToolCallsFromContent(hOut.reasoning);
-                            }
-
-                            if (!hCalls || hCalls.length === 0) {
-                                const truncatedToolCall = (hOut.finishReason === 'length');
-                                const wroteUnclosedProse = (!/SLICE_CLEAN/i.test(hOut.cleanContent || '') && (hOut.cleanContent || '').trim().length > 80);
-                                if (hRound < maxHarvestRounds && (truncatedToolCall || wroteUnclosedProse)) {
-                                    const retryLabel = truncatedToolCall
-                                        ? `[${sliceSpec.id}.H${hRound}] Harvest <tool_call> hit token limit — retrying concisely (1 finding at a time)`
-                                        : `[${sliceSpec.id}.H${hRound}] Harvest prose received — requesting <tool_call> or SLICE_CLEAN`;
-                                    if (currentRoundCard) {
-                                        if (hOut.cleanContent) currentRoundCard.setNote((hOut.cleanContent || '').slice(0, 1200));
-                                        currentRoundCard.complete('gate', retryLabel, hOut.durationMs);
-                                    }
-                                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                                        currentTurnUIRecord.assistant.rounds.push({
-                                            round: totalDisplayStep,
-                                            title: retryLabel,
-                                            status: 'gate',
-                                            durationMs: hOut.durationMs,
-                                            thinking: hOut.reasoning,
-                                            note: (hOut.cleanContent || '').slice(0, 1200),
-                                            tools: []
-                                        });
-                                    }
-                                    if (!truncatedToolCall && hOut.cleanContent) {
-                                        sliceMessages.push({ role: 'assistant', content: (hOut.cleanContent || '').slice(-800) });
-                                    }
-                                    sliceMessages.push({
-                                        role: 'user',
-                                        content: truncatedToolCall
-                                            ? `Your previous \`<tool_call>\` JSON exceeded the output limit before closing \`</tool_call>\` and was truncated! Output ONE SINGLE \`record_finding(...)\` \`<tool_call>\` right now with SHORT, CONCISE text fields (2–3 sentences max per field — summarize omitted keys briefly instead of listing every line) so \`</tool_call>\` closes cleanly!`
-                                            : `Do NOT write prose — emit the \`<tool_call>\` JSON block(s) for \`record_finding\` / \`record_ruled_out\` right now, or reply ONLY \`SLICE_CLEAN\` if nothing remains to lock.`
-                                    });
-                                    continue;
-                                }
-
-                                const hSummary = `[${sliceSpec.id}.H${hRound}] Slice ${sliceSpec.id} complete (${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked)`;
+                        if (!calls || calls.length === 0) {
+                            // If thinking exhausted the step's token budget before emitting <tool_call> (cleanContent is empty while reasoning is non-empty),
+                            // recover in-place on the next round instead of prematurely ending exploration!
+                            if (sRound < maxSliceRounds && (!rOut.cleanContent || !rOut.cleanContent.trim()) && rOut.reasoning && rOut.reasoning.length > 180) {
+                                const recTitle = `[${sliceSpec.id}.${sRound}] Reasoning checkpoint — emitting queued tool call`;
                                 if (currentRoundCard) {
-                                    if (hOut.cleanContent) currentRoundCard.setNote(hOut.cleanContent);
-                                    currentRoundCard.complete('done', hSummary, hOut.durationMs);
+                                    currentRoundCard.complete('gate', recTitle, rOut.durationMs);
                                 }
                                 if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
                                     currentTurnUIRecord.assistant.rounds.push({
                                         round: totalDisplayStep,
-                                        title: hSummary,
-                                        status: 'done',
-                                        durationMs: hOut.durationMs,
-                                        thinking: hOut.reasoning,
-                                        note: hOut.cleanContent || '',
+                                        title: recTitle,
+                                        status: 'gate',
+                                        durationMs: rOut.durationMs,
+                                        thinking: rOut.reasoning,
+                                        note: '',
                                         tools: []
                                     });
                                 }
-                                break;
+                                sliceMessages.push({ role: 'assistant', content: rOut.reasoning.slice(-500) });
+                                sliceMessages.push({
+                                    role: 'user',
+                                    content: `Emit your \`<tool_call>\` block(s) immediately now (\`record_finding\`, \`record_ruled_out\`, or next \`read_file\`) without repeating your reasoning.`
+                                });
+                                continue;
                             }
 
-                            const hBatch = await executeSliceToolBatch(hCalls, maxSliceRounds + hRound, true);
-                            sliceMessages.push({ role: 'assistant', content: hOut.cleanContent || '', tool_calls: hBatch.assistantTcArr });
-                            for (const trm of hBatch.toolReplyMsgs) sliceMessages.push(trm);
-
-                            const hCardTitle = `[${sliceSpec.id}.H${hRound}] ` + hBatch.stepTitles.join(' · ');
+                            if (rOut.cleanContent) {
+                                sliceMessages.push({ role: 'assistant', content: rOut.cleanContent });
+                            }
+                            if (/SLICE_CLEAN/i.test(rOut.cleanContent || '') && (sliceRecordedCount > 0 || sliceRuledOutCount > 0)) {
+                                sliceCleanConfirmed = true;
+                            }
+                            const doneLabel = sliceCleanConfirmed
+                                ? `[${sliceSpec.id}.${sRound}] Slice ${sliceSpec.id} complete (${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked)`
+                                : `[${sliceSpec.id}.${sRound}] Slice ${sliceSpec.id} exploration complete — proceeding to ledger harvest`;
                             if (currentRoundCard) {
-                                if (hOut.cleanContent) currentRoundCard.setNote(hOut.cleanContent);
-                                currentRoundCard.complete('done', hCardTitle, hOut.durationMs);
+                                if (rOut.cleanContent) currentRoundCard.setNote(rOut.cleanContent);
+                                currentRoundCard.complete(sliceCleanConfirmed ? 'done' : 'gate', doneLabel, rOut.durationMs);
                             }
                             if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
                                 currentTurnUIRecord.assistant.rounds.push({
                                     round: totalDisplayStep,
-                                    title: hCardTitle,
-                                    status: 'done',
-                                    durationMs: hOut.durationMs,
-                                    thinking: hOut.reasoning,
-                                    note: hOut.cleanContent || '',
-                                    tools: hBatch.roundToolRecords
+                                    title: doneLabel,
+                                    status: sliceCleanConfirmed ? 'done' : 'gate',
+                                    durationMs: rOut.durationMs,
+                                    thinking: rOut.reasoning,
+                                    note: rOut.cleanContent || '',
+                                    tools: []
                                 });
                             }
-                            saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                            break;
                         }
-                    } finally {
-                        window.__auditHarvestOnlyMode = false;
-                    }
-                }
 
-                if (sliceDivider) {
-                    const pill = sliceDivider.querySelector('.audit-finding-pill');
-                    if (pill) {
-                        pill.classList.remove('sev-fg-critical', 'sev-fg-high', 'sev-fg-safe');
-                        if (sliceRecordedCount > 0) {
-                            pill.textContent = `+${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked`;
-                            pill.classList.add(sliceCriticalCount > 0 ? 'sev-fg-critical' : 'sev-fg-high');
-                        } else if (sliceRuledOutCount > 0 || sliceCleanConfirmed) {
-                            pill.textContent = sliceRuledOutCount > 0
-                                ? `✓ ${sliceRuledOutCount} verified safe`
-                                : '✓ Clean';
-                            pill.classList.add('sev-fg-safe');
+                        const batchRes = await executeSliceToolBatch(calls, sRound, false);
+                        sliceMessages.push({ role: 'assistant', content: rOut.cleanContent || '', tool_calls: batchRes.assistantTcArr });
+                        for (const trm of batchRes.toolReplyMsgs) sliceMessages.push(trm);
+
+                        const cardSummary = `[${sliceSpec.id}.${sRound}] ` + batchRes.stepTitles.join(' · ');
+                        const expDigest = extractExplicitRoundDigestTag(rOut.rawText) || extractExplicitRoundDigestTag(rOut.reasoning);
+                        if (currentRoundCard) {
+                            if (expDigest) currentRoundCard.setDigest(expDigest);
+                            if (rOut.cleanContent) currentRoundCard.setNote(rOut.cleanContent);
+                            currentRoundCard.complete('done', cardSummary, rOut.durationMs);
+                        }
+                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                            currentTurnUIRecord.assistant.rounds.push({
+                                round: totalDisplayStep,
+                                title: cardSummary,
+                                status: 'done',
+                                durationMs: rOut.durationMs,
+                                digest: expDigest || '',
+                                thinking: rOut.reasoning,
+                                note: rOut.cleanContent || '',
+                                tools: batchRes.roundToolRecords
+                            });
+                        }
+                        saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                    }
+
+                    // Mandatory Post-Slice Ledger Harvest Pass:
+                    // Compact all bulky tool outputs into Structural Line-Number Digests first (+10K tokens KV headroom!)
+                    // and run with enableThink: false so the model emits <tool_call> blocks directly in ~20s without
+                    // forced-</think> monologue spilling into content and hitting max_seq_len!
+                    if (!sliceCleanConfirmed) {
+                        window.__auditHarvestOnlyMode = true;
+                        try {
+                            const maxHarvestRounds = 4;
+                            compactSliceHistoryIfNeeded(0, true);
+                            let currentLedgerBlock = '';
+                            try {
+                                const hlRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                                const hlData = await hlRes.json();
+                                if (hlData && Array.isArray(hlData.findings) && hlData.findings.length > 0) {
+                                    currentLedgerBlock = '\n\nALREADY LOCKED IN `findings_ledger.jsonl` (DO NOT re-record ANY of these — if everything you verified in this slice is already listed below, reply ONLY `SLICE_CLEAN` immediately!):\n' +
+                                        hlData.findings.map(f => `- ${f.id} (${f.severity}): ${f.title} [${f.git_commit_sha ? ('commit ' + f.git_commit_sha + ' ') : ''}${f.file}#L${f.start_line}]`).join('\n');
+                                }
+                            } catch (_) { }
+                            sliceMessages.push({
+                                role: 'user',
+                                content: `[MANDATORY SLICE ${sliceSpec.id} LEDGER HARVEST]: Exploration steps for Slice ${sliceSpec.id} are finished (currently ${sliceRecordedCount} finding(s) locked in Slice ${sliceSpec.id}). Output \`<tool_call>\` blocks IMMEDIATELY (with ZERO prose before \`<tool_call>\`!) calling \`record_finding(...)\` ONLY for confirmed vulnerabilities, policy/code drift, or Git leaks you verified during Slice ${sliceSpec.id} that are NOT YET listed below (NOTE: for any historical Git commit leak from \`git log\`/\`git show\`, you MUST set \`"git_commit_sha": "<sha>"\`!), and \`record_ruled_out(...)\` for verified safe controls / 0-caller dead code. IMPORTANT: Emit AT MOST 1 to 2 \`<tool_call>\` blocks per turn and keep every string field (\`applicability\`, \`caller_trace\`, \`attack_mechanics\`, \`remediation\`) CONCISE (2–3 sentences max, <= 450 chars each) so your JSON tool call never truncates; if you have more items, you will get the next Harvest turn right after! Do NOT call \`read_file\` or \`execute_command\`. Once ALL confirmed findings for Slice ${sliceSpec.id} are locked (or if all of them are already listed below), reply ONLY \`SLICE_CLEAN\`.` + currentLedgerBlock
+                            });
+
+                            for (let hRound = 1; hRound <= maxHarvestRounds; hRound++) {
+                                round++;
+                                totalDisplayStep++;
+                                setLiveStatus(`🔒 ${sliceSpec.title} — Locking Slice ${sliceSpec.id} findings (${hRound}/${maxHarvestRounds})...`);
+                                turnTimelineObj.updateHeader({
+                                    state: 'running',
+                                    round: totalDisplayStep,
+                                    filesCount: distinctSourceFilesRead.size,
+                                    toolCalls: turnToolCallsCount,
+                                    elapsedSec: (performance.now() - startTime) / 1000.0
+                                });
+
+                                currentRoundCard = createRoundCardDOM(
+                                    turnTimelineObj,
+                                    totalDisplayStep,
+                                    `[${sliceSpec.id}.H${hRound}] Slice ${sliceSpec.id} Ledger Harvest...`
+                                );
+
+                                const hOut = await streamAuditModelCall(sliceMessages, {
+                                    enableThink: false,
+                                    maxTokens: 4096,
+                                    synthesisOnly: false,
+                                    toolsArr: auditSliceTools,
+                                    onReasoning: (rt) => { if (currentRoundCard) currentRoundCard.setThinking(rt); }
+                                });
+
+                                let hCalls = hOut.nativeCalls && hOut.nativeCalls.length > 0
+                                    ? hOut.nativeCalls
+                                    : extractToolCallsFromContent(hOut.rawText);
+                                if ((!hCalls || hCalls.length === 0) && hOut.reasoning) {
+                                    hCalls = extractToolCallsFromContent(hOut.reasoning);
+                                }
+
+                                if (!hCalls || hCalls.length === 0) {
+                                    const truncatedToolCall = (hOut.finishReason === 'length');
+                                    const wroteUnclosedProse = (!/SLICE_CLEAN/i.test(hOut.cleanContent || '') && (hOut.cleanContent || '').trim().length > 80);
+                                    if (hRound < maxHarvestRounds && (truncatedToolCall || wroteUnclosedProse)) {
+                                        const retryLabel = truncatedToolCall
+                                            ? `[${sliceSpec.id}.H${hRound}] Harvest <tool_call> hit token limit — retrying concisely (1 finding at a time)`
+                                            : `[${sliceSpec.id}.H${hRound}] Harvest prose received — requesting <tool_call> or SLICE_CLEAN`;
+                                        if (currentRoundCard) {
+                                            if (hOut.cleanContent) currentRoundCard.setNote((hOut.cleanContent || '').slice(0, 1200));
+                                            currentRoundCard.complete('gate', retryLabel, hOut.durationMs);
+                                        }
+                                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                            currentTurnUIRecord.assistant.rounds.push({
+                                                round: totalDisplayStep,
+                                                title: retryLabel,
+                                                status: 'gate',
+                                                durationMs: hOut.durationMs,
+                                                thinking: hOut.reasoning,
+                                                note: (hOut.cleanContent || '').slice(0, 1200),
+                                                tools: []
+                                            });
+                                        }
+                                        if (!truncatedToolCall && hOut.cleanContent) {
+                                            sliceMessages.push({ role: 'assistant', content: (hOut.cleanContent || '').slice(-800) });
+                                        }
+                                        sliceMessages.push({
+                                            role: 'user',
+                                            content: truncatedToolCall
+                                                ? `Your previous \`<tool_call>\` JSON exceeded the output limit before closing \`</tool_call>\` and was truncated! Output ONE SINGLE \`record_finding(...)\` \`<tool_call>\` right now with SHORT, CONCISE text fields (2–3 sentences max per field — summarize omitted keys briefly instead of listing every line) so \`</tool_call>\` closes cleanly!`
+                                                : `Do NOT write prose — emit the \`<tool_call>\` JSON block(s) for \`record_finding\` / \`record_ruled_out\` right now, or reply ONLY \`SLICE_CLEAN\` if nothing remains to lock.`
+                                        });
+                                        continue;
+                                    }
+
+                                    const hSummary = `[${sliceSpec.id}.H${hRound}] Slice ${sliceSpec.id} complete (${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked)`;
+                                    if (currentRoundCard) {
+                                        if (hOut.cleanContent) currentRoundCard.setNote(hOut.cleanContent);
+                                        currentRoundCard.complete('done', hSummary, hOut.durationMs);
+                                    }
+                                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                        currentTurnUIRecord.assistant.rounds.push({
+                                            round: totalDisplayStep,
+                                            title: hSummary,
+                                            status: 'done',
+                                            durationMs: hOut.durationMs,
+                                            thinking: hOut.reasoning,
+                                            note: hOut.cleanContent || '',
+                                            tools: []
+                                        });
+                                    }
+                                    break;
+                                }
+
+                                const hBatch = await executeSliceToolBatch(hCalls, maxSliceRounds + hRound, true);
+                                sliceMessages.push({ role: 'assistant', content: hOut.cleanContent || '', tool_calls: hBatch.assistantTcArr });
+                                for (const trm of hBatch.toolReplyMsgs) sliceMessages.push(trm);
+
+                                const hCardTitle = `[${sliceSpec.id}.H${hRound}] ` + hBatch.stepTitles.join(' · ');
+                                if (currentRoundCard) {
+                                    if (hOut.cleanContent) currentRoundCard.setNote(hOut.cleanContent);
+                                    currentRoundCard.complete('done', hCardTitle, hOut.durationMs);
+                                }
+                                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                    currentTurnUIRecord.assistant.rounds.push({
+                                        round: totalDisplayStep,
+                                        title: hCardTitle,
+                                        status: 'done',
+                                        durationMs: hOut.durationMs,
+                                        thinking: hOut.reasoning,
+                                        note: hOut.cleanContent || '',
+                                        tools: hBatch.roundToolRecords
+                                    });
+                                }
+                                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                            }
+                        } finally {
+                            window.__auditHarvestOnlyMode = false;
                         }
                     }
+
+                    if (sliceDivider) {
+                        const pill = sliceDivider.querySelector('.audit-finding-pill');
+                        if (pill) {
+                            pill.classList.remove('sev-fg-critical', 'sev-fg-high', 'sev-fg-safe');
+                            if (sliceRecordedCount > 0) {
+                                pill.textContent = `+${sliceRecordedCount} finding${sliceRecordedCount === 1 ? '' : 's'} locked`;
+                                pill.classList.add(sliceCriticalCount > 0 ? 'sev-fg-critical' : 'sev-fg-high');
+                            } else if (sliceRuledOutCount > 0 || sliceCleanConfirmed) {
+                                pill.textContent = sliceRuledOutCount > 0
+                                    ? `✓ ${sliceRuledOutCount} verified safe`
+                                    : '✓ Clean';
+                                pill.classList.add('sev-fg-safe');
+                            }
+                        }
+                    }
+                    auditV2State.completed_slices.push(sliceSpec.id);
+                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
                 }
-                auditV2State.completed_slices.push(sliceSpec.id);
-                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-            }
-            window.__currentAuditSliceId = '';
-            window.__auditHarvestOnlyMode = false;
+                window.__currentAuditSliceId = '';
+                window.__auditHarvestOnlyMode = false;
 
-            // ── Stage 5 (Pass 2): Root-Cause Deduplication + Clean-KV Hostile-Maintainer Critic + Optional PoC ──
-            if (!auditV2State.critic_done) {
-                setLiveStatus('⚖️ Pass 2: Deduplicating ledger & running Clean-KV Hostile-Maintainer Critic...');
-                await fetch(`${getApiBase()}/api/audit/dedup`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ session_id: currentSessionId }),
-                    signal: currentAbortController.signal
-                }).catch(() => {});
-
-                const ledRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
-                const ledData = await ledRes.json();
-                const candidates = (ledData && Array.isArray(ledData.findings)) ? ledData.findings : [];
-
-                appendAuditStageDividerDOM(turnTimelineObj, 'Pass 2 — Clean-KV Hostile-Maintainer Critic', `${candidates.length} candidate(s)`);
-
-                for (const cand of candidates) {
-                    const candLookupKey = cand.fingerprint || cand.id;
-                    await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
-                    const ctxRes = await fetch(`${getApiBase()}/api/audit/critic-context`, {
+                // ── Stage 5 (Pass 2): Root-Cause Deduplication + Clean-KV Hostile-Maintainer Critic + Optional PoC ──
+                if (!auditV2State.critic_done) {
+                    setLiveStatus('⚖️ Pass 2: Deduplicating ledger & running Clean-KV Hostile-Maintainer Critic...');
+                    await fetch(`${getApiBase()}/api/audit/dedup`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ session_id: currentSessionId, finding_id: candLookupKey }),
+                        body: JSON.stringify({ session_id: currentSessionId }),
                         signal: currentAbortController.signal
-                    });
-                    const ctxData = await ctxRes.json();
-                    if (!ctxData || !ctxData.ok) continue;
+                    }).catch(() => { });
 
-                    totalDisplayStep++;
-                    setLiveStatus(`⚖️ Critic reviewing ${cand.id}: ${cand.title}...`);
-                    const cCard = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `[Critic] Challenging ${cand.id}: ${cand.title}`);
-                    const cOut = await streamAuditModelCall(
-                        [pinnedSystemMsg, { role: 'user', content: ctxData.critic_prompt }],
-                        { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 900 }
-                    );
-                    const parsedVerdict = extractBestJsonObject(cOut.cleanContent || cOut.rawText, 'verdict') || { verdict: 'KEEP', reason: 'Verified against verbatim disk context.' };
-                    let effectiveVerdictStr = String(parsedVerdict.verdict || 'KEEP');
-                    let effectiveReasonStr = String(parsedVerdict.reason || '');
-                    try {
-                        const vResp = await fetch(`${getApiBase()}/api/audit/critic-verdict`, {
+                    const ledRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                    const ledData = await ledRes.json();
+                    const candidates = (ledData && Array.isArray(ledData.findings)) ? ledData.findings : [];
+
+                    appendAuditStageDividerDOM(turnTimelineObj, 'Pass 2 — Clean-KV Hostile-Maintainer Critic', `${candidates.length} candidate(s)`);
+
+                    for (const cand of candidates) {
+                        const candLookupKey = cand.fingerprint || cand.id;
+                        await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => { });
+                        const ctxRes = await fetch(`${getApiBase()}/api/audit/critic-context`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ session_id: currentSessionId, finding_id: candLookupKey, verdict: parsedVerdict }),
+                            body: JSON.stringify({ session_id: currentSessionId, finding_id: candLookupKey }),
                             signal: currentAbortController.signal
                         });
-                        const vJson = await vResp.json();
-                        if (vJson && vJson.verdict) effectiveVerdictStr = String(vJson.verdict);
-                        if (vJson && vJson.reason) effectiveReasonStr = String(vJson.reason);
-                    } catch (_) {}
+                        const ctxData = await ctxRes.json();
+                        if (!ctxData || !ctxData.ok) continue;
 
-                    const vTag = effectiveVerdictStr.toUpperCase();
-                    if (cCard) {
-                        cCard.setDigest(`${vTag}: ${effectiveReasonStr}`);
-                        cCard.complete(vTag === 'DISPROVE' ? 'gate' : 'done', `[Critic → ${vTag}] ${cand.title}`, cOut.durationMs);
-                        cCard.card.open = false;
+                        totalDisplayStep++;
+                        setLiveStatus(`⚖️ Critic reviewing ${cand.id}: ${cand.title}...`);
+                        const cCard = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `[Critic] Challenging ${cand.id}: ${cand.title}`);
+                        const cOut = await streamAuditModelCall(
+                            [pinnedSystemMsg, { role: 'user', content: ctxData.critic_prompt }],
+                            { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 900 }
+                        );
+                        const parsedVerdict = extractBestJsonObject(cOut.cleanContent || cOut.rawText, 'verdict') || { verdict: 'KEEP', reason: 'Verified against verbatim disk context.' };
+                        let effectiveVerdictStr = String(parsedVerdict.verdict || 'KEEP');
+                        let effectiveReasonStr = String(parsedVerdict.reason || '');
+                        try {
+                            const vResp = await fetch(`${getApiBase()}/api/audit/critic-verdict`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ session_id: currentSessionId, finding_id: candLookupKey, verdict: parsedVerdict }),
+                                signal: currentAbortController.signal
+                            });
+                            const vJson = await vResp.json();
+                            if (vJson && vJson.verdict) effectiveVerdictStr = String(vJson.verdict);
+                            if (vJson && vJson.reason) effectiveReasonStr = String(vJson.reason);
+                        } catch (_) { }
+
+                        const vTag = effectiveVerdictStr.toUpperCase();
+                        if (cCard) {
+                            cCard.setDigest(`${vTag}: ${effectiveReasonStr}`);
+                            cCard.complete(vTag === 'DISPROVE' ? 'gate' : 'done', `[Critic → ${vTag}] ${cand.title}`, cOut.durationMs);
+                            cCard.card.open = false;
+                        }
+                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                            currentTurnUIRecord.assistant.rounds.push({
+                                round: totalDisplayStep,
+                                title: `[Critic → ${vTag}] ${cand.title}`,
+                                status: 'gate',
+                                durationMs: cOut.durationMs,
+                                digest: `${vTag}: ${effectiveReasonStr}`,
+                                tools: []
+                            });
+                        }
                     }
-                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                        currentTurnUIRecord.assistant.rounds.push({
-                            round: totalDisplayStep,
-                            title: `[Critic → ${vTag}] ${cand.title}`,
-                            status: 'gate',
-                            durationMs: cOut.durationMs,
-                            digest: `${vTag}: ${effectiveReasonStr}`,
-                            tools: []
-                        });
+
+                    // Optional Dynamic Sandbox PoC Verification (--verify-poc)
+                    const runPoc = !!(agenticSettings.verifyPoc || p0Data.verify_poc_default);
+                    if (runPoc) {
+                        const survRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                        const survData = await survRes.json();
+                        const survList = (survData && Array.isArray(survData.findings)) ? survData.findings : [];
+                        for (const sf of survList) {
+                            if (sf.severity !== 'Critical' && sf.severity !== 'High') continue;
+                            if (sf.git_commit_sha) continue;
+                            const prepRes = await fetch(`${getApiBase()}/api/audit/poc-prepare`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ session_id: currentSessionId, finding_id: sf.id }),
+                                signal: currentAbortController.signal
+                            });
+                            const prepData = await prepRes.json();
+                            if (!prepData || !prepData.ok) continue;
+
+                            await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => { });
+                            totalDisplayStep++;
+                            setLiveStatus(`🧪 Sandbox PoC (${prepData.runner}): testing ${sf.id}...`);
+                            const pCard = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `[PoC Sandbox] Generating & running test for ${sf.id}`);
+                            const genOut = await streamAuditModelCall(
+                                [pinnedSystemMsg, { role: 'user', content: prepData.poc_prompt }],
+                                { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 2200 }
+                            );
+                            const pocJson = extractBestJsonObject(genOut.cleanContent || genOut.rawText, 'test_code');
+                            if (pocJson && pocJson.test_rel_path && pocJson.test_code) {
+                                const runRes = await fetch(`${getApiBase()}/api/audit/poc-run`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        session_id: currentSessionId,
+                                        finding_id: sf.id,
+                                        test_rel_path: pocJson.test_rel_path,
+                                        test_code: pocJson.test_code,
+                                        test_selector: pocJson.test_selector || ''
+                                    }),
+                                    signal: currentAbortController.signal
+                                });
+                                const runData = await runRes.json();
+                                if (pCard) {
+                                    pCard.appendToolOutputPreview('PoC test runner output', runData.output || '');
+                                    pCard.complete(runData.poc_passed ? 'done' : 'gate',
+                                        runData.poc_passed ? `[PoC PASSING] ${sf.id}: ${sf.title}` : `[PoC Inconclusive] ${sf.id}`,
+                                        genOut.durationMs);
+                                    pCard.card.open = false;
+                                }
+                            } else if (pCard) {
+                                pCard.complete('gate', `[PoC Skipped] ${sf.id}`, genOut.durationMs);
+                                pCard.card.open = false;
+                            }
+                        }
+                        await fetch(`${getApiBase()}/api/audit/poc-cleanup`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ session_id: currentSessionId })
+                        }).catch(() => { });
                     }
+
+                    auditV2State.critic_done = true;
+                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
                 }
 
-                // Optional Dynamic Sandbox PoC Verification (--verify-poc)
-                const runPoc = !!(agenticSettings.verifyPoc || p0Data.verify_poc_default);
-                if (runPoc) {
-                    const survRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
-                    const survData = await survRes.json();
-                    const survList = (survData && Array.isArray(survData.findings)) ? survData.findings : [];
-                    for (const sf of survList) {
-                        if (sf.severity !== 'Critical' && sf.severity !== 'High') continue;
-                        if (sf.git_commit_sha) continue;
-                        const prepRes = await fetch(`${getApiBase()}/api/audit/poc-prepare`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ session_id: currentSessionId, finding_id: sf.id }),
-                            signal: currentAbortController.signal
-                        });
-                        const prepData = await prepRes.json();
-                        if (!prepData || !prepData.ok) continue;
+                // ── Stage 6 (Pass 3): Clean-KV Executive Summary + Deterministic Multi-Format Renderer ──
+                setLiveStatus('📄 Pass 3: Rendering deterministic Markdown, SARIF v2.1.0, HTML & PDF report...');
+                appendAuditStageDividerDOM(turnTimelineObj, 'Pass 3 — Deterministic Verbatim Renderer (.md / .sarif / .html / .pdf)', '0.00% Fake Code');
 
-                        await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
-                        totalDisplayStep++;
-                        setLiveStatus(`🧪 Sandbox PoC (${prepData.runner}): testing ${sf.id}...`);
-                        const pCard = createRoundCardDOM(turnTimelineObj, totalDisplayStep, `[PoC Sandbox] Generating & running test for ${sf.id}`);
-                        const genOut = await streamAuditModelCall(
-                            [pinnedSystemMsg, { role: 'user', content: prepData.poc_prompt }],
-                            { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 2200 }
-                        );
-                        const pocJson = extractBestJsonObject(genOut.cleanContent || genOut.rawText, 'test_code');
-                        if (pocJson && pocJson.test_rel_path && pocJson.test_code) {
-                            const runRes = await fetch(`${getApiBase()}/api/audit/poc-run`, {
+                const finalLedRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
+                const finalLed = await finalLedRes.json();
+                const finalFindings = (finalLed && Array.isArray(finalLed.findings)) ? finalLed.findings : [];
+                const finalRuledOut = (finalLed && Array.isArray(finalLed.ruled_out)) ? finalLed.ruled_out : [];
+
+                let execSummaryMd = '';
+                let roadmapMd = '';
+                if (finalFindings.length > 0) {
+                    await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => { });
+                    const compactIndex = finalFindings.map(f => `- ${f.id} [${f.severity}] ${f.title} (${f.file}#L${f.start_line}-L${f.end_line}) — ${f.applicability}`).join('\n');
+                    const sumPrompt =
+                        `Based STRICTLY on the verified findings list below (do NOT invent any new class names, file names, or approximate line numbers, and do NOT invoke any tools), return ONLY a single raw JSON object with two concise Markdown strings:\n` +
+                        `{"executive_summary": "1-2 concise paragraphs summarizing overall posture and highest-impact risks", "remediation_roadmap": "3 bullet phases (Phase 1 immediate config/perimeter, Phase 2 code patches referencing exact FINDING-IDs, Phase 3 packaging & repo hygiene)"}\n\n` +
+                        `Verified Findings (${finalFindings.length}):\n${compactIndex}\n\nVerified Safe Controls Count: ${finalRuledOut.length}`;
+                    const sumOut = await streamAuditModelCall(
+                        [pinnedSystemMsg, { role: 'user', content: sumPrompt }],
+                        { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 1400 }
+                    );
+                    const sumJson = extractBestJsonObject(sumOut.cleanContent || sumOut.rawText, 'executive_summary');
+                    if (sumJson) {
+                        execSummaryMd = sumJson.executive_summary || '';
+                        roadmapMd = sumJson.remediation_roadmap || '';
+                        // Upgrade 2: Validate summary prose through hardened citation & repo-symbol verifier!
+                        try {
+                            const vSumRes = await fetch(`${getApiBase()}/api/audit/verify`, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({
-                                    session_id: currentSessionId,
-                                    finding_id: sf.id,
-                                    test_rel_path: pocJson.test_rel_path,
-                                    test_code: pocJson.test_code,
-                                    test_selector: pocJson.test_selector || ''
+                                    markdown: `${execSummaryMd}\n\n${roadmapMd}`,
+                                    authorized_paths: agenticSettings.authorizedPaths || []
                                 }),
                                 signal: currentAbortController.signal
                             });
-                            const runData = await runRes.json();
-                            if (pCard) {
-                                pCard.appendToolOutputPreview('PoC test runner output', runData.output || '');
-                                pCard.complete(runData.poc_passed ? 'done' : 'gate',
-                                    runData.poc_passed ? `[PoC PASSING] ${sf.id}: ${sf.title}` : `[PoC Inconclusive] ${sf.id}`,
-                                    genOut.durationMs);
-                                pCard.card.open = false;
+                            const vSumData = await vSumRes.json();
+                            if (vSumData && !vSumData.ok && Array.isArray(vSumData.errors) && vSumData.errors.length > 0) {
+                                // Strip any unverified prose summary so deterministic fallback guarantees 0% hallucinated symbols
+                                console.warn('[Audit V2 Pass 3] Summary prose flagged by symbol/citation guard; using deterministic summary:', vSumData.errors);
+                                execSummaryMd = '';
+                                roadmapMd = '';
                             }
-                        } else if (pCard) {
-                            pCard.complete('gate', `[PoC Skipped] ${sf.id}`, genOut.durationMs);
-                            pCard.card.open = false;
-                        }
+                        } catch (_) { }
                     }
-                    await fetch(`${getApiBase()}/api/audit/poc-cleanup`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ session_id: currentSessionId })
-                    }).catch(() => {});
                 }
 
-                auditV2State.critic_done = true;
-                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-            }
+                const renderRes = await fetch(`${getApiBase()}/api/audit/render`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        session_id: currentSessionId,
+                        executive_summary: execSummaryMd,
+                        remediation_roadmap: roadmapMd
+                    }),
+                    signal: currentAbortController.signal
+                });
+                const renderData = await renderRes.json();
 
-            // ── Stage 6 (Pass 3): Clean-KV Executive Summary + Deterministic Multi-Format Renderer ──
-            setLiveStatus('📄 Pass 3: Rendering deterministic Markdown, SARIF v2.1.0, HTML & PDF report...');
-            appendAuditStageDividerDOM(turnTimelineObj, 'Pass 3 — Deterministic Verbatim Renderer (.md / .sarif / .html / .pdf)', '0.00% Fake Code');
-
-            const finalLedRes = await fetch(`${getApiBase()}/api/audit/ledger/${encodeURIComponent(currentSessionId)}`, { signal: currentAbortController.signal });
-            const finalLed = await finalLedRes.json();
-            const finalFindings = (finalLed && Array.isArray(finalLed.findings)) ? finalLed.findings : [];
-            const finalRuledOut = (finalLed && Array.isArray(finalLed.ruled_out)) ? finalLed.ruled_out : [];
-
-            let execSummaryMd = '';
-            let roadmapMd = '';
-            if (finalFindings.length > 0) {
-                await fetch(`${getApiBase()}/api/kv/reset`, { method: 'POST', signal: currentAbortController.signal }).catch(() => {});
-                const compactIndex = finalFindings.map(f => `- ${f.id} [${f.severity}] ${f.title} (${f.file}#L${f.start_line}-L${f.end_line}) — ${f.applicability}`).join('\n');
-                const sumPrompt =
-                    `Based STRICTLY on the verified findings list below (do NOT invent any new class names, file names, or approximate line numbers, and do NOT invoke any tools), return ONLY a single raw JSON object with two concise Markdown strings:\n` +
-                    `{"executive_summary": "1-2 concise paragraphs summarizing overall posture and highest-impact risks", "remediation_roadmap": "3 bullet phases (Phase 1 immediate config/perimeter, Phase 2 code patches referencing exact FINDING-IDs, Phase 3 packaging & repo hygiene)"}\n\n` +
-                    `Verified Findings (${finalFindings.length}):\n${compactIndex}\n\nVerified Safe Controls Count: ${finalRuledOut.length}`;
-                const sumOut = await streamAuditModelCall(
-                    [pinnedSystemMsg, { role: 'user', content: sumPrompt }],
-                    { enableThink: false, synthesisOnly: !isLocalAuditProvider, toolsArr: auditSliceTools, maxTokens: 1400 }
-                );
-                const sumJson = extractBestJsonObject(sumOut.cleanContent || sumOut.rawText, 'executive_summary');
-                if (sumJson) {
-                    execSummaryMd = sumJson.executive_summary || '';
-                    roadmapMd = sumJson.remediation_roadmap || '';
-                    // Upgrade 2: Validate summary prose through hardened citation & repo-symbol verifier!
-                    try {
-                        const vSumRes = await fetch(`${getApiBase()}/api/audit/verify`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                markdown: `${execSummaryMd}\n\n${roadmapMd}`,
-                                authorized_paths: agenticSettings.authorizedPaths || []
-                            }),
-                            signal: currentAbortController.signal
-                        });
-                        const vSumData = await vSumRes.json();
-                        if (vSumData && !vSumData.ok && Array.isArray(vSumData.errors) && vSumData.errors.length > 0) {
-                            // Strip any unverified prose summary so deterministic fallback guarantees 0% hallucinated symbols
-                            console.warn('[Audit V2 Pass 3] Summary prose flagged by symbol/citation guard; using deterministic summary:', vSumData.errors);
-                            execSummaryMd = '';
-                            roadmapMd = '';
-                        }
-                    } catch (_) {}
+                if (liveBadge) liveBadge.remove();
+                lastRoundContent = (renderData && renderData.markdown) ? renderData.markdown : 'Security assessment complete.';
+                hasAuditExports = !!(renderData && renderData.ok);
+                renderMarkdownContent(lastRoundContent, mainContent);
+                if (hasAuditExports) {
+                    appendAuditExportBarDOM(mainContent, currentSessionId);
                 }
-            }
-
-            const renderRes = await fetch(`${getApiBase()}/api/audit/render`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    session_id: currentSessionId,
-                    executive_summary: execSummaryMd,
-                    remediation_roadmap: roadmapMd
-                }),
-                signal: currentAbortController.signal
-            });
-            const renderData = await renderRes.json();
-
-            if (liveBadge) liveBadge.remove();
-            lastRoundContent = (renderData && renderData.markdown) ? renderData.markdown : 'Security assessment complete.';
-            hasAuditExports = !!(renderData && renderData.ok);
-            renderMarkdownContent(lastRoundContent, mainContent);
-            if (hasAuditExports) {
-                appendAuditExportBarDOM(mainContent, currentSessionId);
-            }
-            chatHistory.push({ role: 'assistant', content: lastRoundContent });
+                chatHistory.push({ role: 'assistant', content: lastRoundContent });
             } // end else (authorized Pass-0 + V2 Audit pipeline)
         } else {
 
-        let turnFallbackMinnieExpr = null;
-        let unfulfilledToolPromiseRetried = false;
-        const maxAuditVerifyRetries = isSecurityAuditTurn ? 2 : 0;
-        for (let auditVerifyAttempt = 0; auditVerifyAttempt <= maxAuditVerifyRetries; auditVerifyAttempt++) {
+            let turnFallbackMinnieExpr = null;
+            let unfulfilledToolPromiseRetried = false;
+            const maxAuditVerifyRetries = isSecurityAuditTurn ? 2 : 0;
+            for (let auditVerifyAttempt = 0; auditVerifyAttempt <= maxAuditVerifyRetries; auditVerifyAttempt++) {
 
-        while (round < maxRounds) {
-            round++;
-            totalDisplayStep++;
-            isReasoningDone = false;
-            if (typeof streamingTtsState !== 'undefined') {
-                streamingTtsState.processedCursor = 0;
-            }
-            const roundStartTime = performance.now();
-            let roundFirstTokenTime = null;
-            currentRoundCard = createRoundCardDOM(
-                turnTimelineObj,
-                totalDisplayStep,
-                totalDisplayStep === 1 ? 'Analyzing & planning...' : `Step ${totalDisplayStep} — Reasoning & tool selection...`
-            );
-            reasoningContent = currentRoundCard ? currentRoundCard.thinkingBox : null;
-            if (totalDisplayStep > 1 || isSecurityAuditTurn) {
-                turnTimelineObj.updateHeader({
-                    state: 'running',
-                    round: totalDisplayStep,
-                    filesCount: distinctSourceFilesRead.size,
-                    toolCalls: turnToolCallsCount,
-                    elapsedSec: (performance.now() - startTime) / 1000
-                });
-            }
-            const messagesToSend = buildOptimizedMessagesPayload();
-
-            const payload = {
-                model: currentModelId || "deepseek-v4-flash",
-                llm_provider: currentLlmProvider || "local",
-                messages: messagesToSend,
-                max_tokens: turnMaxTokens,
-                temperature: turnTemperature,
-                repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
-                ...(isQwen4Family ? {
-                    top_p: 0.95,
-                    top_k: 20,
-                    presence_penalty: 0.0
-                } : {}),
-                stream: true,
-                enable_thinking: isThinking,
-                thinking: {
-                    type: isThinking ? "enabled" : "disabled",
-                    budget_tokens: budgetVal
-                },
-                max_thinking_tokens: budgetVal,
-                reasoning_effort: turnReasoningEffort,
-                enable_anti_loop: (antiLoopEnabled ? antiLoopEnabled.checked : false),
-                anti_loop: (antiLoopEnabled ? antiLoopEnabled.checked : false),
-                enable_cpu_experts: (cpuExpertsEnabled ? cpuExpertsEnabled.checked : true),
-                cpu_experts: (cpuExpertsEnabled ? cpuExpertsEnabled.checked : true),
-                enable_spec: speculativeSettings.enableMtp || speculativeSettings.enablePld,
-                enable_mtp: speculativeSettings.enableMtp,
-                mtp: speculativeSettings.enableMtp,
-                mtp_k: speculativeSettings.mtpK,
-                enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
-                tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
-                tree_nodes: speculativeSettings.treeNodes,
-                enable_pld: speculativeSettings.enablePld,
-                pld: speculativeSettings.enablePld,
-                execution_timeout_sec: agenticSettings.timeoutSec || 60,
-                workspace_boundary_enforced: agenticSettings.boundaryEnforced !== false,
-                require_external_authorization: agenticSettings.requireAuth !== false,
-                authorized_paths: agenticSettings.authorizedPaths || [],
-                max_tool_rounds: maxRounds,
-                mode: effectiveTurnMode,
-                operational_mode: effectiveTurnMode,
-                intent_gating: (effectiveTurnMode === 'chat'),
-                client_tool_execution: true,
-                client_context: {
-                    user_agent: clientUa,
-                    languages: clientLang,
-                    sec_ch_ua: clientSecUa,
-                    mobile: clientMobile,
-                    platform: clientPlatform,
-                    cookies: clientCookies
-                }
-            };
-
-            if (zdbSettings && zdbSettings.enabled) {
-                payload.zero_decode_bypass = true;
-                payload.choices = (zdbSettings.choices && zdbSettings.choices.length > 0) ? zdbSettings.choices : ["APPROVED", "REJECTED"];
-                payload.auto_fallback = zdbSettings.autoFallback !== false;
-                payload.min_confidence = zdbSettings.minConfidence || 0.70;
-                payload.max_top1_gap = (zdbSettings.maxTop1Gap !== undefined && zdbSettings.maxTop1Gap !== null) ? zdbSettings.maxTop1Gap : 1.50;
-                payload.tools = [];
-                if (!payload.auto_fallback) {
-                    payload.enable_thinking = false;
-                    payload.reasoning_effort = "none";
-                    if (payload.thinking) payload.thinking.type = "disabled";
-                }
-            }
-
-            const bypassKvCache = !!(agenticSettings.bypassKvCache || document.getElementById('agentic-bypass-kv-cache')?.checked);
-            if (bypassKvCache) {
-                payload.no_cache = true;
-                payload.bypass_cache = true;
-            }
-
-            // Keep activeTools in payload on ALL rounds so the pinned System KV Cache prefix never mismatches,
-            // and never hijack an in-flight tool result inside `while (round < maxRounds)` — Turn Synthesis Guard handles synthesis cleanly if all rounds complete without a text answer!
-            const allowClientToolExecThisRound = (round <= maxRounds) && !(zdbSettings && zdbSettings.enabled) && activeTools && activeTools.length > 0;
-            if (zdbSettings && zdbSettings.enabled) {
-                payload.tools = [];
-            } else {
-                payload.tools = activeTools;
-                if (isSecurityAuditTurn && !preReportAuditGateDone && maxRounds >= 30 && round === (maxRounds - 15) && turnToolCallsCount > 0 && messagesToSend.length > 0) {
-                    preReportAuditGateDone = true;
-                    turnExecutedToolRounds.clear();
-                    const lastMsg = messagesToSend[messagesToSend.length - 1];
-                    lastMsg.content = (lastMsg.content || '') +
-                        '\n\n[Mandatory Pre-Report Verification Phase — 15 Tool Rounds Remaining Before Final Synthesis]\n' +
-                        'Stop general exploration and use your remaining tool calls NOW to execute BOTH mandatory pre-report rules on your candidate findings:\n' +
-                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across production source directories (`src/`, `web/`, `src/main/`, etc.) via `execute_command` to list every caller. If 0 production callers exist, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY production caller to check whether any caller passes unvalidated or unverified input!\n' +
-                        '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!';
-                }
-            }
-
-            let roundReasoning = "";
-            let roundContent = "";
-            let rawRoundContent = "";
-            let roundToolCalls = [];
-            let roundFinishReason = "stop";
-            let roundInlineExprSeenCount = 0;
-
-            const response = await fetch(apiUrl, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Accept': 'text/event-stream',
-                    'X-Client-Tool-Execution': 'true',
-                    'X-Client-User-Agent': clientUa,
-                    'X-Client-Accept-Language': clientLang,
-                    'X-Client-Cookie': clientCookies
-                },
-                body: pythonJsonDumps(payload),
-                signal: currentAbortController.signal
-            });
-
-            if (!response.ok) {
-                throw new Error(`Server returned error ${response.status}: ${response.statusText}`);
-            }
-
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder('utf-8');
-            let buffer = '';
-            let lastThinkingDomFlushMs = 0;
-            let lastContentDomFlushMs = 0;
-            let lastScrollFlushMs = 0;
-            let dirtyThinkingDom = false;
-            let dirtyContentDom = false;
-
-            const flushStreamContentDom = () => {
-                dirtyContentDom = false;
-                const partition = partitionContentAndThinking(rawRoundContent);
-                if (partition.thinking) {
-                    isReasoningDone = !partition.isThinkingOpen;
-                    roundReasoning = partition.thinking;
-                    if (currentRoundCard) {
-                        currentRoundCard.setThinking(roundReasoning);
+                while (round < maxRounds) {
+                    round++;
+                    totalDisplayStep++;
+                    isReasoningDone = false;
+                    if (typeof streamingTtsState !== 'undefined') {
+                        streamingTtsState.processedCursor = 0;
                     }
-                } else if (!isReasoningDone) {
-                    isReasoningDone = true;
-                }
-                roundContent = partition.content;
-                const liveDigest = extractExplicitRoundDigestTag(roundContent);
-                if (liveDigest && currentRoundCard) {
-                    currentRoundCard.setDigest(liveDigest.replace(/\s*\n\s*/g, ' | '));
-                }
-                const displayContent = stripToolCallsFromText(roundContent);
-                if (window.MinnieAvatar && displayContent.length > 0) {
-                    const inlineExprs = window.MinnieAvatar.extractInlineExpressions(displayContent);
-                    if (inlineExprs.length > roundInlineExprSeenCount) {
-                        window.MinnieAvatar.express(inlineExprs[inlineExprs.length - 1], 6);
-                        roundInlineExprSeenCount = inlineExprs.length;
+                    const roundStartTime = performance.now();
+                    let roundFirstTokenTime = null;
+                    currentRoundCard = createRoundCardDOM(
+                        turnTimelineObj,
+                        totalDisplayStep,
+                        totalDisplayStep === 1 ? 'Analyzing & planning...' : `Step ${totalDisplayStep} — Reasoning & tool selection...`
+                    );
+                    reasoningContent = currentRoundCard ? currentRoundCard.thinkingBox : null;
+                    if (totalDisplayStep > 1 || isSecurityAuditTurn) {
+                        turnTimelineObj.updateHeader({
+                            state: 'running',
+                            round: totalDisplayStep,
+                            filesCount: distinctSourceFilesRead.size,
+                            toolCalls: turnToolCallsCount,
+                            elapsedSec: (performance.now() - startTime) / 1000
+                        });
                     }
-                }
-                lastRoundContent = displayContent;
-                if (displayContent.length > 0) {
-                    renderMarkdownContent(displayContent, mainContent);
-                } else if (isRawToolCallString(roundContent) || isRawToolCallString(rawRoundContent)) {
-                    mainContent.innerHTML = '';
-                }
-                if (typeof voiceSettings !== 'undefined' && voiceSettings.autoRead && voiceSettings.streamingTts && !partition.isThinkingOpen) {
-                    processStreamingTtsChunk(displayContent, assistantMsgDiv);
-                }
-            };
+                    const messagesToSend = buildOptimizedMessagesPayload();
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
+                    const payload = {
+                        model: currentModelId || "deepseek-v4-flash",
+                        llm_provider: currentLlmProvider || "local",
+                        messages: messagesToSend,
+                        max_tokens: turnMaxTokens,
+                        temperature: turnTemperature,
+                        repetition_penalty: turnRepPenalty,
+                        ...turnExtraSampling,
+                        stream: true,
+                        enable_thinking: isThinking,
+                        thinking: {
+                            type: isThinking ? "enabled" : "disabled",
+                            budget_tokens: budgetVal
+                        },
+                        max_thinking_tokens: budgetVal,
+                        reasoning_effort: turnReasoningEffort,
+                        enable_anti_loop: (antiLoopEnabled ? antiLoopEnabled.checked : false),
+                        anti_loop: (antiLoopEnabled ? antiLoopEnabled.checked : false),
+                        enable_cpu_experts: (cpuExpertsEnabled ? cpuExpertsEnabled.checked : true),
+                        cpu_experts: (cpuExpertsEnabled ? cpuExpertsEnabled.checked : true),
+                        enable_spec: speculativeSettings.enableMtp || speculativeSettings.enablePld,
+                        enable_mtp: speculativeSettings.enableMtp,
+                        mtp: speculativeSettings.enableMtp,
+                        mtp_k: speculativeSettings.mtpK,
+                        enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                        tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                        tree_nodes: speculativeSettings.treeNodes,
+                        enable_pld: speculativeSettings.enablePld,
+                        pld: speculativeSettings.enablePld,
+                        execution_timeout_sec: agenticSettings.timeoutSec || 60,
+                        workspace_boundary_enforced: agenticSettings.boundaryEnforced !== false,
+                        require_external_authorization: agenticSettings.requireAuth !== false,
+                        authorized_paths: agenticSettings.authorizedPaths || [],
+                        max_tool_rounds: maxRounds,
+                        mode: effectiveTurnMode,
+                        operational_mode: effectiveTurnMode,
+                        intent_gating: (effectiveTurnMode === 'chat'),
+                        client_tool_execution: true,
+                        client_context: {
+                            user_agent: clientUa,
+                            languages: clientLang,
+                            sec_ch_ua: clientSecUa,
+                            mobile: clientMobile,
+                            platform: clientPlatform,
+                            cookies: clientCookies
+                        }
+                    };
 
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop(); // Keep incomplete line
+                    if (zdbSettings && zdbSettings.enabled) {
+                        payload.zero_decode_bypass = true;
+                        payload.choices = (zdbSettings.choices && zdbSettings.choices.length > 0) ? zdbSettings.choices : ["APPROVED", "REJECTED"];
+                        payload.auto_fallback = zdbSettings.autoFallback !== false;
+                        payload.min_confidence = zdbSettings.minConfidence || 0.70;
+                        payload.max_top1_gap = (zdbSettings.maxTop1Gap !== undefined && zdbSettings.maxTop1Gap !== null) ? zdbSettings.maxTop1Gap : 1.50;
+                        payload.tools = [];
+                        if (!payload.auto_fallback) {
+                            payload.enable_thinking = false;
+                            payload.reasoning_effort = "none";
+                            if (payload.thinking) payload.thinking.type = "disabled";
+                        }
+                    }
 
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        const dataStr = line.slice(6);
-                        if (dataStr === '[DONE]') break;
+                    const bypassKvCache = !!(agenticSettings.bypassKvCache || document.getElementById('agentic-bypass-kv-cache')?.checked);
+                    if (bypassKvCache) {
+                        payload.no_cache = true;
+                        payload.bypass_cache = true;
+                    }
 
-                        try {
-                            const data = JSON.parse(dataStr);
+                    // Keep activeTools in payload on ALL rounds so the pinned System KV Cache prefix never mismatches,
+                    // and never hijack an in-flight tool result inside `while (round < maxRounds)` — Turn Synthesis Guard handles synthesis cleanly if all rounds complete without a text answer!
+                    const allowClientToolExecThisRound = (round <= maxRounds) && !(zdbSettings && zdbSettings.enabled) && activeTools && activeTools.length > 0;
+                    if (zdbSettings && zdbSettings.enabled) {
+                        payload.tools = [];
+                    } else {
+                        payload.tools = activeTools;
+                        if (isSecurityAuditTurn && !preReportAuditGateDone && maxRounds >= 30 && round === (maxRounds - 15) && turnToolCallsCount > 0 && messagesToSend.length > 0) {
+                            preReportAuditGateDone = true;
+                            turnExecutedToolRounds.clear();
+                            const lastMsg = messagesToSend[messagesToSend.length - 1];
+                            lastMsg.content = (lastMsg.content || '') +
+                                '\n\n[Mandatory Pre-Report Verification Phase — 15 Tool Rounds Remaining Before Final Synthesis]\n' +
+                                'Stop general exploration and use your remaining tool calls NOW to execute BOTH mandatory pre-report rules on your candidate findings:\n' +
+                                '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across production source directories (`src/`, `web/`, `src/main/`, etc.) via `execute_command` to list every caller. If 0 production callers exist, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY production caller to check whether any caller passes unvalidated or unverified input!\n' +
+                                '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!';
+                        }
+                    }
 
-                            if (data.kv_cache && typeof renderKvCacheStatusUI === 'function') {
-                                currentKvCacheStatus = data.kv_cache;
-                                renderKvCacheStatusUI(data.kv_cache);
+                    let roundReasoning = "";
+                    let roundContent = "";
+                    let rawRoundContent = "";
+                    let roundToolCalls = [];
+                    let roundFinishReason = "stop";
+                    let roundInlineExprSeenCount = 0;
+
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'text/event-stream',
+                            'X-Client-Tool-Execution': 'true',
+                            'X-Client-User-Agent': clientUa,
+                            'X-Client-Accept-Language': clientLang,
+                            'X-Client-Cookie': clientCookies
+                        },
+                        body: pythonJsonDumps(payload),
+                        signal: currentAbortController.signal
+                    });
+
+                    if (!response.ok) {
+                        throw new Error(`Server returned error ${response.status}: ${response.statusText}`);
+                    }
+
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder('utf-8');
+                    let buffer = '';
+                    let lastThinkingDomFlushMs = 0;
+                    let lastContentDomFlushMs = 0;
+                    let lastScrollFlushMs = 0;
+                    let dirtyThinkingDom = false;
+                    let dirtyContentDom = false;
+
+                    const flushStreamContentDom = () => {
+                        dirtyContentDom = false;
+                        const partition = partitionContentAndThinking(rawRoundContent);
+                        if (partition.thinking) {
+                            isReasoningDone = !partition.isThinkingOpen;
+                            roundReasoning = partition.thinking;
+                            if (currentRoundCard) {
+                                currentRoundCard.setThinking(roundReasoning);
                             }
-
-                            if (data.usage) {
-                                accumulateUsageStats(data.usage);
+                        } else if (!isReasoningDone) {
+                            isReasoningDone = true;
+                        }
+                        roundContent = partition.content;
+                        const liveDigest = extractExplicitRoundDigestTag(roundContent);
+                        if (liveDigest && currentRoundCard) {
+                            currentRoundCard.setDigest(liveDigest.replace(/\s*\n\s*/g, ' | '));
+                        }
+                        const displayContent = stripToolCallsFromText(roundContent);
+                        if (window.MinnieAvatar && displayContent.length > 0) {
+                            const inlineExprs = window.MinnieAvatar.extractInlineExpressions(displayContent);
+                            if (inlineExprs.length > roundInlineExprSeenCount) {
+                                window.MinnieAvatar.express(inlineExprs[inlineExprs.length - 1], 6);
+                                roundInlineExprSeenCount = inlineExprs.length;
                             }
+                        }
+                        lastRoundContent = displayContent;
+                        if (displayContent.length > 0) {
+                            renderMarkdownContent(displayContent, mainContent);
+                        } else if (isRawToolCallString(roundContent) || isRawToolCallString(rawRoundContent)) {
+                            mainContent.innerHTML = '';
+                        }
+                        if (typeof voiceSettings !== 'undefined' && voiceSettings.autoRead && voiceSettings.streamingTts && !partition.isThinkingOpen) {
+                            processStreamingTtsChunk(displayContent, assistantMsgDiv);
+                        }
+                    };
 
-                            if (data.zero_decode_bypass) {
-                                turnZdbMetadata = data.zero_decode_bypass;
-                            }
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
 
-                            if (data.choices && data.choices.length > 0) {
-                                const choice = data.choices[0];
-                                const delta = choice.delta || {};
-                                if (choice.finish_reason) {
-                                    roundFinishReason = choice.finish_reason;
-                                }
+                        buffer += decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop(); // Keep incomplete line
 
-                                if (delta.retrieved_document) {
-                                    turnRetrievedDocs.push(delta.retrieved_document);
-                                    addRetrievedDocument(delta.retrieved_document);
-                                }
+                        for (const line of lines) {
+                            if (line.startsWith('data: ')) {
+                                const dataStr = line.slice(6);
+                                if (dataStr === '[DONE]') break;
 
-                                if (delta.authorization_required) {
-                                    showAuthPrompt(delta.authorization_required.tool, delta.authorization_required.path, delta.authorization_required.id);
-                                }
+                                try {
+                                    const data = JSON.parse(dataStr);
 
-                                if (delta.tool_limit_reached || delta.tool_warning) {
-                                    const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                    if (procBadge) procBadge.remove();
-                                    showToast(delta.tool_warning || `Maximum tool execution rounds reached (${delta.max_tool_rounds || 25}).`);
-                                }
-
-                                if (delta.processing_status) {
-                                    const target = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
-                                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                    if (!procBadge) {
-                                        procBadge = document.createElement('div');
-                                        procBadge.className = 'tool-activity-block active tool-processing-badge';
-                                        procBadge.id = 'tool-proc-indicator';
-                                        target.appendChild(procBadge);
+                                    if (data.kv_cache && typeof renderKvCacheStatusUI === 'function') {
+                                        currentKvCacheStatus = data.kv_cache;
+                                        renderKvCacheStatusUI(data.kv_cache);
                                     }
-                                    procBadge.innerHTML = `
+
+                                    if (data.usage) {
+                                        accumulateUsageStats(data.usage);
+                                    }
+
+                                    if (data.zero_decode_bypass) {
+                                        turnZdbMetadata = data.zero_decode_bypass;
+                                    }
+
+                                    if (data.choices && data.choices.length > 0) {
+                                        const choice = data.choices[0];
+                                        const delta = choice.delta || {};
+                                        if (choice.finish_reason) {
+                                            roundFinishReason = choice.finish_reason;
+                                        }
+
+                                        if (delta.retrieved_document) {
+                                            turnRetrievedDocs.push(delta.retrieved_document);
+                                            addRetrievedDocument(delta.retrieved_document);
+                                        }
+
+                                        if (delta.authorization_required) {
+                                            showAuthPrompt(delta.authorization_required.tool, delta.authorization_required.path, delta.authorization_required.id);
+                                        }
+
+                                        if (delta.tool_limit_reached || delta.tool_warning) {
+                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (procBadge) procBadge.remove();
+                                            showToast(delta.tool_warning || `Maximum tool execution rounds reached (${delta.max_tool_rounds || 25}).`);
+                                        }
+
+                                        if (delta.processing_status) {
+                                            const target = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
+                                            let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (!procBadge) {
+                                                procBadge = document.createElement('div');
+                                                procBadge.className = 'tool-activity-block active tool-processing-badge';
+                                                procBadge.id = 'tool-proc-indicator';
+                                                target.appendChild(procBadge);
+                                            }
+                                            procBadge.innerHTML = `
                                         <span class="thinking-spinner">progress_activity</span>
                                         <span class="tool-action-label">${escapeHtml(delta.processing_status)}</span>
                                         <div class="elaboration-dots"><span></span><span></span><span></span></div>
                                     `;
-                                    messagesContainer.scrollTo({
-                                        top: messagesContainer.scrollHeight,
-                                        behavior: 'smooth'
-                                    });
-                                }
+                                            messagesContainer.scrollTo({
+                                                top: messagesContainer.scrollHeight,
+                                                behavior: 'smooth'
+                                            });
+                                        }
 
-                                if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
-                                    if (roundFirstTokenTime === null) {
-                                        roundFirstTokenTime = performance.now();
-                                        if (round1TtftMs === null) {
-                                            round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
+                                        if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
+                                            if (roundFirstTokenTime === null) {
+                                                roundFirstTokenTime = performance.now();
+                                                if (round1TtftMs === null) {
+                                                    round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
+                                                }
+                                            }
+                                            for (const tc of delta.tool_calls) {
+                                                const idx = tc.index !== undefined ? tc.index : roundToolCalls.length;
+                                                if (!roundToolCalls[idx]) {
+                                                    roundToolCalls[idx] = { id: tc.id || ('tc_' + idx), type: tc.type || 'function', name: '', arguments: '' };
+                                                }
+                                                if (tc.id) roundToolCalls[idx].id = tc.id;
+                                                if (tc.function) {
+                                                    if (tc.function.name) roundToolCalls[idx].name = tc.function.name;
+                                                    if (tc.function.arguments) roundToolCalls[idx].arguments += tc.function.arguments;
+                                                }
+                                            }
                                         }
-                                    }
-                                    for (const tc of delta.tool_calls) {
-                                        const idx = tc.index !== undefined ? tc.index : roundToolCalls.length;
-                                        if (!roundToolCalls[idx]) {
-                                            roundToolCalls[idx] = { id: tc.id || ('tc_' + idx), type: tc.type || 'function', name: '', arguments: '' };
-                                        }
-                                        if (tc.id) roundToolCalls[idx].id = tc.id;
-                                        if (tc.function) {
-                                            if (tc.function.name) roundToolCalls[idx].name = tc.function.name;
-                                            if (tc.function.arguments) roundToolCalls[idx].arguments += tc.function.arguments;
-                                        }
-                                    }
-                                }
 
-                                if (delta.status !== undefined) {
-                                    const statusText = liveIndicator ? liveIndicator.querySelector('.status-msg-text') : null;
-                                    if (statusText) statusText.textContent = delta.status;
-                                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                    if (!procBadge) {
-                                        procBadge = document.createElement('div');
-                                        procBadge.className = 'tool-activity-block active tool-processing-badge';
-                                        procBadge.id = 'tool-proc-indicator';
-                                        const targetContainer = (reasoningBlock && !isReasoningDone) ? reasoningContent : mainContent;
-                                        targetContainer.appendChild(procBadge);
-                                    }
-                                    procBadge.innerHTML = `
+                                        if (delta.status !== undefined) {
+                                            const statusText = liveIndicator ? liveIndicator.querySelector('.status-msg-text') : null;
+                                            if (statusText) statusText.textContent = delta.status;
+                                            let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (!procBadge) {
+                                                procBadge = document.createElement('div');
+                                                procBadge.className = 'tool-activity-block active tool-processing-badge';
+                                                procBadge.id = 'tool-proc-indicator';
+                                                const targetContainer = (reasoningBlock && !isReasoningDone) ? reasoningContent : mainContent;
+                                                targetContainer.appendChild(procBadge);
+                                            }
+                                            procBadge.innerHTML = `
                                         <span class="thinking-spinner">progress_activity</span>
                                         <span class="tool-action-label">${escapeHtml(delta.status)}</span>
                                     `;
-                                    messagesContainer.scrollTo({
-                                        top: messagesContainer.scrollHeight,
-                                        behavior: 'smooth'
-                                    });
-                                }
-
-                                if (delta.minnie_expression && window.MinnieAvatar) {
-                                    turnFallbackMinnieExpr = window.MinnieAvatar.express(
-                                        delta.minnie_expression.expression || 'wink',
-                                        delta.minnie_expression.duration_sec
-                                    );
-                                }
-
-                                if (delta.reasoning_content !== undefined) {
-                                    const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                    if (procBadge) procBadge.remove();
-
-                                    if (roundFirstTokenTime === null) {
-                                        roundFirstTokenTime = performance.now();
-                                        if (round1TtftMs === null) {
-                                            round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
+                                            messagesContainer.scrollTo({
+                                                top: messagesContainer.scrollHeight,
+                                                behavior: 'smooth'
+                                            });
                                         }
-                                    }
 
-                                    const statusText = liveIndicator ? liveIndicator.querySelector('.status-msg-text') : null;
-                                    if (statusText) statusText.textContent = 'Reasoning and analyzing query...';
-
-                                    const toolIdMatch = delta.reasoning_content.match(/id="(tool-act-[^"]+)"/);
-                                    let replaced = false;
-                                    if (toolIdMatch) {
-                                        const actId = toolIdMatch[1];
-                                        const regex = new RegExp('<div class="tool-activity-block active"[^>]*id="' + actId + '"[\\s\\S]*?<\\/div>', 'g');
-                                        if (regex.test(roundReasoning)) {
-                                            roundReasoning = roundReasoning.replace(regex, delta.reasoning_content.trim());
-                                            replaced = true;
+                                        if (delta.minnie_expression && window.MinnieAvatar) {
+                                            turnFallbackMinnieExpr = window.MinnieAvatar.express(
+                                                delta.minnie_expression.expression || 'wink',
+                                                delta.minnie_expression.duration_sec
+                                            );
                                         }
-                                    }
-                                    if (!replaced) {
-                                        roundReasoning += delta.reasoning_content;
-                                    }
-                                    if (currentRoundCard) {
-                                        const nowThkMs = performance.now();
-                                        if (nowThkMs - lastThinkingDomFlushMs >= 90) {
-                                            lastThinkingDomFlushMs = nowThkMs;
-                                            dirtyThinkingDom = false;
-                                            currentRoundCard.setThinking(roundReasoning);
-                                        } else {
-                                            dirtyThinkingDom = true;
+
+                                        if (delta.reasoning_content !== undefined) {
+                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (procBadge) procBadge.remove();
+
+                                            if (roundFirstTokenTime === null) {
+                                                roundFirstTokenTime = performance.now();
+                                                if (round1TtftMs === null) {
+                                                    round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
+                                                }
+                                            }
+
+                                            const statusText = liveIndicator ? liveIndicator.querySelector('.status-msg-text') : null;
+                                            if (statusText) statusText.textContent = 'Reasoning and analyzing query...';
+
+                                            const toolIdMatch = delta.reasoning_content.match(/id="(tool-act-[^"]+)"/);
+                                            let replaced = false;
+                                            if (toolIdMatch) {
+                                                const actId = toolIdMatch[1];
+                                                const regex = new RegExp('<div class="tool-activity-block active"[^>]*id="' + actId + '"[\\s\\S]*?<\\/div>', 'g');
+                                                if (regex.test(roundReasoning)) {
+                                                    roundReasoning = roundReasoning.replace(regex, delta.reasoning_content.trim());
+                                                    replaced = true;
+                                                }
+                                            }
+                                            if (!replaced) {
+                                                roundReasoning += delta.reasoning_content;
+                                            }
+                                            if (currentRoundCard) {
+                                                const nowThkMs = performance.now();
+                                                if (nowThkMs - lastThinkingDomFlushMs >= 90) {
+                                                    lastThinkingDomFlushMs = nowThkMs;
+                                                    dirtyThinkingDom = false;
+                                                    currentRoundCard.setThinking(roundReasoning);
+                                                } else {
+                                                    dirtyThinkingDom = true;
+                                                }
+                                            }
                                         }
-                                    }
-                                }
 
-                                if (delta.content !== undefined) {
-                                    const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                    if (procBadge) procBadge.remove();
+                                        if (delta.content !== undefined) {
+                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                            if (procBadge) procBadge.remove();
 
-                                    // If media was found by tools in this turn, launch preview and autoplay ONLY NOW (on content, not in reasoning)
-                                    if (!turnMediaPreviewLoaded && turnRetrievedDocs.length > 0) {
-                                        for (let i = turnRetrievedDocs.length - 1; i >= 0; i--) {
-                                            const d = turnRetrievedDocs[i];
-                                            if (d && d.html && (d.html.includes('youtube-nocookie.com') || d.html.includes('<video') || d.html.includes('<audio') || d.html.includes('YouTube Video'))) {
-                                                loadHtmlIntoPreview(d.html, true);
-                                                turnMediaPreviewLoaded = true;
-                                                break;
+                                            // If media was found by tools in this turn, launch preview and autoplay ONLY NOW (on content, not in reasoning)
+                                            if (!turnMediaPreviewLoaded && turnRetrievedDocs.length > 0) {
+                                                for (let i = turnRetrievedDocs.length - 1; i >= 0; i--) {
+                                                    const d = turnRetrievedDocs[i];
+                                                    if (d && d.html && (d.html.includes('youtube-nocookie.com') || d.html.includes('<video') || d.html.includes('<audio') || d.html.includes('YouTube Video'))) {
+                                                        loadHtmlIntoPreview(d.html, true);
+                                                        turnMediaPreviewLoaded = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+
+                                            if (roundFirstTokenTime === null) {
+                                                roundFirstTokenTime = performance.now();
+                                                if (round1TtftMs === null) {
+                                                    round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
+                                                }
+                                            }
+
+                                            if (liveIndicator && liveIndicator.parentElement) {
+                                                liveIndicator.remove();
+                                            }
+
+                                            const toolIdMatch = delta.content.match(/id="(tool-act-[^"]+)"/);
+                                            let replaced = false;
+                                            if (toolIdMatch) {
+                                                const actId = toolIdMatch[1];
+                                                const regex = new RegExp('<div class="tool-activity-block active"[^>]*id="' + actId + '"[\\s\\S]*?<\\/div>', 'g');
+                                                if (regex.test(roundContent)) {
+                                                    roundContent = roundContent.replace(regex, delta.content.trim());
+                                                    replaced = true;
+                                                    renderMarkdownContent(roundContent, mainContent);
+                                                }
+                                            }
+
+                                            if (!replaced) {
+                                                rawRoundContent += delta.content;
+                                                const nowCntMs = performance.now();
+                                                const throttleMs = rawRoundContent.length > 8000 ? 140 : 80;
+                                                if (nowCntMs - lastContentDomFlushMs >= throttleMs) {
+                                                    lastContentDomFlushMs = nowCntMs;
+                                                    flushStreamContentDom();
+                                                } else {
+                                                    dirtyContentDom = true;
+                                                }
                                             }
                                         }
                                     }
 
-                                    if (roundFirstTokenTime === null) {
-                                        roundFirstTokenTime = performance.now();
-                                        if (round1TtftMs === null) {
-                                            round1TtftMs = Math.max(0, roundFirstTokenTime - roundStartTime);
-                                        }
+                                    const nowScrMs = performance.now();
+                                    if (nowScrMs - lastScrollFlushMs >= 90) {
+                                        lastScrollFlushMs = nowScrMs;
+                                        messagesContainer.scrollTop = messagesContainer.scrollHeight;
                                     }
 
-                                    if (liveIndicator && liveIndicator.parentElement) {
-                                        liveIndicator.remove();
-                                    }
+                                } catch (e) {
+                                    console.error('JSON Parse error', e, dataStr);
+                                }
+                            }
+                        }
+                    }
 
-                                    const toolIdMatch = delta.content.match(/id="(tool-act-[^"]+)"/);
-                                    let replaced = false;
-                                    if (toolIdMatch) {
-                                        const actId = toolIdMatch[1];
-                                        const regex = new RegExp('<div class="tool-activity-block active"[^>]*id="' + actId + '"[\\s\\S]*?<\\/div>', 'g');
-                                        if (regex.test(roundContent)) {
-                                            roundContent = roundContent.replace(regex, delta.content.trim());
-                                            replaced = true;
-                                            renderMarkdownContent(roundContent, mainContent);
-                                        }
-                                    }
+                    if (dirtyThinkingDom && currentRoundCard) {
+                        dirtyThinkingDom = false;
+                        currentRoundCard.setThinking(roundReasoning);
+                    }
+                    if (dirtyContentDom) {
+                        flushStreamContentDom();
+                    }
+                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
-                                    if (!replaced) {
-                                        rawRoundContent += delta.content;
-                                        const nowCntMs = performance.now();
-                                        const throttleMs = rawRoundContent.length > 8000 ? 140 : 80;
-                                        if (nowCntMs - lastContentDomFlushMs >= throttleMs) {
-                                            lastContentDomFlushMs = nowCntMs;
-                                            flushStreamContentDom();
-                                        } else {
-                                            dirtyContentDom = true;
-                                        }
+                    const roundStreamEndTime = performance.now();
+                    const roundPrefillMs = (roundFirstTokenTime !== null ? roundFirstTokenTime : roundStreamEndTime) - roundStartTime;
+                    const roundDecodeMs = roundFirstTokenTime !== null ? Math.max(0, roundStreamEndTime - roundFirstTokenTime) : 0;
+                    totalPrefillMs += roundPrefillMs;
+                    totalDecodeMs += roundDecodeMs;
+
+                    const isMinnieExpressName = (n) => (n === 'minnie_express' || n === 'set_expression' || n === 'avatar_expression' || n === 'express_emotion' || n === 'minnie_emotion');
+
+                    let validToolCalls = allowClientToolExecThisRound
+                        ? roundToolCalls.filter(tc => tc && tc.name && (activeTools.includes(tc.name) || (isMinnieExpressName(tc.name) && activeTools.includes('minnie_express')) || tc.name.startsWith('mcp__') || tc.name.startsWith('tinobruno-')))
+                        : [];
+
+                    // Extract tool calls from roundContent or rawRoundContent only if tools are active this round and none received yet
+                    if (allowClientToolExecThisRound && validToolCalls.length === 0) {
+                        const fromContent = extractToolCallsFromContent(roundContent);
+                        if (fromContent.length > 0) {
+                            validToolCalls = fromContent;
+                            roundContent = stripToolCallsFromText(roundContent);
+                            console.log("[Client Tool Extractor] Extracted tool calls from content:", validToolCalls);
+                        } else if (typeof rawRoundContent !== 'undefined' && rawRoundContent) {
+                            const fromRaw = extractToolCallsFromContent(rawRoundContent);
+                            if (fromRaw.length > 0) {
+                                validToolCalls = fromRaw;
+                                roundContent = stripToolCallsFromText(rawRoundContent);
+                                console.log("[Client Tool Extractor] Extracted tool calls from raw content:", validToolCalls);
+                            }
+                        }
+                    }
+
+                    // If the model did not emit a formal <tool_call> tag but announced an intent to search or user requested media/search:
+                    if (allowClientToolExecThisRound && validToolCalls.length === 0 && (roundFinishReason === 'stop' || roundFinishReason === 'tool_calls')) {
+                        const lastUserMsg = (function () {
+                            const userMsgs = chatHistory.filter(m => m.role === 'user');
+                            if (userMsgs.length === 0) return '';
+                            return getUserMessageText(userMsgs[userMsgs.length - 1]);
+                        })();
+
+                        // A. YouTube Search Intent & Playback Auto-Trigger
+                        if (activeTools.includes('youtube_search')) {
+                            const ytQuery = detectYouTubeSearchIntent(roundContent, round, lastUserMsg, chatHistory);
+                            if (ytQuery && ytQuery.length >= 2) {
+                                console.log("[Agentic Auto-Tool] Auto-triggering youtube_search for:", ytQuery);
+                                // Clean out any conversational refusal or filler so it does not persist in the UI
+                                roundContent = "";
+                                rawRoundContent = "";
+                                validToolCalls.push({
+                                    id: "call_yt_auto_" + Date.now(),
+                                    type: "function",
+                                    name: "youtube_search",
+                                    arguments: JSON.stringify({ query: ytQuery })
+                                });
+                            }
+                        }
+
+                        // B. Web Search Intent & Fallback Auto-Trigger (only on initial turn when no structured tools were used)
+                        if (validToolCalls.length === 0 && round === 1 && turnToolCallsCount === 0 && activeTools.includes('web_search')) {
+                            const searchIntentMatch = roundContent.match(/(?:i['’]ll|i will|let me|allow me to|i can|i am going to|i['’]m going to|i need to|need to|should|must|have to|going to)\s+search\s+(?:the\s+web|online|google)\s+(?:for|to\s+find)?\s*["'’]?([^.\n!?:;]+)/i);
+                            const isRealTimeRefusal = /(?:don['’]t have|do not have|no)\s+(?:access to\s+)?(?:real-time|current|live|up-to-date)\s+(?:information|data|news|updates)|(?:cannot|can['’]t)\s+(?:browse|access)\s+(?:the\s+)?web/i.test(roundContent);
+                            if (searchIntentMatch && searchIntentMatch[1]) {
+                                let extractedQuery = searchIntentMatch[1].trim();
+                                extractedQuery = extractedQuery.replace(/^(?:out\s+)?(?:who\s+secured\s+|the\s+latest\s+|the\s+most\s+recent\s+)?/i, "").trim();
+                                if (/^(?:that|this|it|the\s+answer|information|more)$/i.test(extractedQuery)) {
+                                    extractedQuery = lastUserMsg.trim();
+                                }
+                                if (extractedQuery.length >= 3) {
+                                    console.log("[Agentic Auto-Tool] Triggering web_search from announced intent:", extractedQuery);
+                                    roundContent = "";
+                                    rawRoundContent = "";
+                                    validToolCalls.push({
+                                        id: "call_intent_" + Date.now(),
+                                        type: "function",
+                                        name: "web_search",
+                                        arguments: JSON.stringify({ query: extractedQuery })
+                                    });
+                                }
+                            } else if (round === 1) {
+                                let cleanUserQuery = lastUserMsg.replace(/^(?:hello|hi|hey|please|can you|could you|tell me|do you know|cerca(?:\s+su\s+google|\s+online)?|search(?:\s+the\s+web|\s+online)?)\s+/i, "").trim();
+                                const asksForDateOrEvent = /(?:which|what)\s+(?:date|race|circuit|event)\b|(?:specify|clarify|tell me)\s+(?:the\s+)?date/i.test(roundContent);
+                                const userAskedTemporal = /(?:this morning|today|tonight|yesterday|this weekend|pole position|who won|latest|current)/i.test(lastUserMsg);
+                                const userExplicitSearch = /^(?:cerca\s+(?:su\s+google|online|sul\s+web)|search\s+(?:the\s+web|google|online)|google\b)/i.test(lastUserMsg);
+
+                                if ((isRealTimeRefusal || userExplicitSearch || (asksForDateOrEvent && userAskedTemporal)) && cleanUserQuery.length >= 3) {
+                                    console.log("[Agentic Auto-Tool] Triggering web_search for explicit query or temporal inquiry:", cleanUserQuery);
+                                    roundContent = "";
+                                    rawRoundContent = "";
+                                    validToolCalls.push({
+                                        id: "call_fallback_" + Date.now(),
+                                        type: "function",
+                                        name: "web_search",
+                                        arguments: JSON.stringify({ query: cleanUserQuery })
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    const inferMinnieExpressionFromReasoning = (rText, strictOnly = false) => {
+                        if (!rText || typeof rText !== 'string') return null;
+                        const m1 = rText.match(/(?:minnie_express|set_expression|avatar_expression)[^.\n]{0,90}?\b(wink|nono|no_no|wag|italian|mamma_mia|laugh|haha|cry|sad|shock|wow|love|heart|think|hmm|fierce|angry|sleep|zzz|blink)\b/i);
+                        if (m1 && m1[1]) return m1[1].toLowerCase();
+                        const m2 = rText.match(/(?:using|trigger(?:ing)?|show(?:ing)?|play(?:ing)?|set(?:ting)?|with)\s+(?:the\s+|a\s+)?["'‘’`]?\b(wink|nono|no_no|wag|italian|mamma_mia|laugh|haha|cry|sad|shock|wow|love|heart|think|fierce|angry|sleep|zzz|blink)\b["'‘’`]?\s+(?:expression|gesture|animation|reaction|emotion|avatar)/i);
+                        if (m2 && m2[1]) return m2[1].toLowerCase();
+                        const m3 = rText.match(/["'‘’`](wink|nono|no_no|italian|mamma_mia|laugh|cry|shock|love|think|fierce|sleep|blink)["'‘’`]\s+(?:expression|gesture|animation|reaction|emotion|avatar)/i);
+                        if (m3 && m3[1]) return m3[1].toLowerCase();
+                        if (!strictOnly) {
+                            const tail = rText.slice(-320);
+                            const m4 = tail.match(/\b(wink|nono|no_no|italian|mamma_mia|laugh|cry|shock|love|fierce|sleep|blink)\b/i);
+                            if (m4 && m4[1]) return m4[1].toLowerCase();
+                        }
+                        return null;
+                    };
+
+                    // Recovery if a model ever few-shot mimics "[Workspace & Tool Activity in this turn: - minnie_express]" instead of <tool_call>
+                    if (allowClientToolExecThisRound && validToolCalls.length === 0 && activeTools.includes('minnie_express') &&
+                        /^\s*\[Workspace\s*&\s*Tool\s*Activity\s+in\s+this\s+turn:[\s\S]*?\b(?:minnie_express|set_expression|avatar_expression|express_emotion|minnie_emotion)\b[\s\S]*?\]\s*$/i.test(roundContent)) {
+                        const recExpr = inferMinnieExpressionFromReasoning(roundReasoning, false) || 'wink';
+                        console.log('[Minnie Avatar Recovery] Converted mimicked Workspace Activity block into real minnie_express call:', recExpr);
+                        roundContent = '';
+                        rawRoundContent = '';
+                        mainContent.innerHTML = '';
+                        validToolCalls.push({
+                            id: 'call_minnie_rec_' + Date.now(),
+                            type: 'function',
+                            name: 'minnie_express',
+                            arguments: JSON.stringify({ expression: recExpr })
+                        });
+                    }
+
+                    // Zero-latency reasoning-intent fallback: if the model already wrote its full reply directly and explicitly stated
+                    // in <think> that it is triggering a specific Minnie expression/gesture (without emitting a <tool_call> tag)
+                    if (allowClientToolExecThisRound && validToolCalls.length === 0 && turnToolCallsCount === 0 &&
+                        activeTools.includes('minnie_express') && window.MinnieAvatar && roundContent.trim().length > 0 &&
+                        window.MinnieAvatar.extractInlineExpressions(roundContent).length === 0) {
+                        const intentExpr = inferMinnieExpressionFromReasoning(roundReasoning, true);
+                        if (intentExpr) {
+                            console.log('[Minnie Avatar Intent] Triggering expression from explicit reasoning intent:', intentExpr);
+                            turnFallbackMinnieExpr = window.MinnieAvatar.express(intentExpr, 6);
+                        }
+                    }
+
+                    // Zero-latency shortcut: if the model already wrote its full reply alongside `minnie_express` and/or `create_3d_model`,
+                    // execute immediately and render the complete chat response + 3D Studio model without a redundant LLM round-trip!
+                    const is3dToolName = (n) => (n === 'create_3d_model' || n === 'model_3d');
+                    const isValid3dShortcutCall = (tc) => {
+                        if (!is3dToolName(tc.name)) return false;
+                        let mc = '';
+                        try {
+                            const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                            mc = String(pa.code || '').trim();
+                        } catch (_) {
+                            const rawA = String(tc.arguments || '');
+                            const xc = rawA.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
+                            if (xc && xc[1]) mc = xc[1].trim();
+                        }
+                        return mc.length >= 60 && !/^placeholder$/i.test(mc) && /(?:THREE\.|createModel|scene\.add|BufferGeometry|Mesh)/.test(mc);
+                    };
+                    if (allowClientToolExecThisRound && validToolCalls.length > 0 &&
+                        validToolCalls.every(tc => isMinnieExpressName(tc.name) || isValid3dShortcutCall(tc))) {
+                        const has3dCall = validToolCalls.some(tc => isValid3dShortcutCall(tc));
+                        let visibleAlongside = stripToolCallsFromText(roundContent).trim();
+                        const isIncomplete3dPreamble = Boolean(window.lastUserPromptWas3D) && !has3dCall && !is3DContent(visibleAlongside);
+                        const isTransitionalPreamble = !has3dCall && visibleAlongside.length < 360 && (
+                            /:\s*$/.test(visibleAlongside) ||
+                            /(?:let me|let['’]s|allow me to|i['’]ll|i will|going to)\s+(?:first\s+)?(?:analyze|examine|inspect|check|look|investigate|reconstruct|build|model|create|write|plan|start)\b[^.!?\n]*[.!?…]*\s*$/i.test(visibleAlongside)
+                        );
+                        if (has3dCall || (visibleAlongside.length > 0 && !isIncomplete3dPreamble && !isTransitionalPreamble)) {
+                            const appended3dBlocks = [];
+                            for (const tc of validToolCalls) {
+                                await executeClientToolCall(tc, turnRetrievedDocs);
+                                if (isMinnieExpressName(tc.name)) {
+                                    try {
+                                        const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                        const ex = pa.expression || pa.emotion || 'wink';
+                                        turnFallbackMinnieExpr = window.MinnieAvatar ? window.MinnieAvatar.normalize(ex) : ex;
+                                    } catch (_) { }
+                                } else if (is3dToolName(tc.name)) {
+                                    let mName = '3D Model';
+                                    let mCode = '';
+                                    try {
+                                        const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                        mName = pa.name || '3D Model';
+                                        mCode = pa.code || '';
+                                    } catch (_) {
+                                        const rawA = String(tc.arguments || '');
+                                        const xc = rawA.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
+                                        if (xc && xc[1]) mCode = xc[1].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+                                    }
+                                    mCode = String(mCode || '').replace(/^```(?:javascript|js)?\s*\r?\n?/i, '').replace(/\r?\n?```\s*$/i, '').trim();
+                                    if (mCode && !visibleAlongside.includes('function createModel')) {
+                                        appended3dBlocks.push(`### 3D Model: ${mName}\n\n\`\`\`javascript\n${mCode}\n\`\`\``);
                                     }
                                 }
                             }
-
-                            const nowScrMs = performance.now();
-                            if (nowScrMs - lastScrollFlushMs >= 90) {
-                                lastScrollFlushMs = nowScrMs;
-                                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                            if (appended3dBlocks.length > 0) {
+                                visibleAlongside = (visibleAlongside ? (visibleAlongside + '\n\n') : '') + appended3dBlocks.join('\n\n');
                             }
-
-                        } catch (e) {
-                            console.error('JSON Parse error', e, dataStr);
+                            if (turnFallbackMinnieExpr && window.MinnieAvatar && window.MinnieAvatar.extractInlineExpressions(visibleAlongside).length === 0) {
+                                visibleAlongside = `[[minnie:${turnFallbackMinnieExpr}]] ` + visibleAlongside;
+                            }
+                            turnToolCallsCount += validToolCalls.length;
+                            roundContent = visibleAlongside;
+                            lastRoundContent = visibleAlongside;
+                            renderMarkdownContent(visibleAlongside, mainContent);
+                            validToolCalls = [];
+                            roundFinishReason = 'stop';
                         }
                     }
-                }
-            }
 
-            if (dirtyThinkingDom && currentRoundCard) {
-                dirtyThinkingDom = false;
-                currentRoundCard.setThinking(roundReasoning);
-            }
-            if (dirtyContentDom) {
-                flushStreamContentDom();
-            }
-            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                    if (allowClientToolExecThisRound && validToolCalls.length > 0 && (roundFinishReason === 'tool_calls' || roundFinishReason === 'stop' || roundFinishReason === 'length')) {
+                        stopTtsAudio(); // Cancel any speech immediately since this round is executing tools!
+                        const toolExecStartTime = performance.now();
+                        turnToolCallsCount += validToolCalls.length;
+                        const cleanRoundContent = stripToolCallsFromText(roundContent);
+                        lastRoundContent = '';
+                        // Archive this round's assistant note inside its collapsible Round Card and keep mainContent clear for the final answer!
+                        if (currentRoundCard && cleanRoundContent.length > 0) {
+                            currentRoundCard.setNote(cleanRoundContent);
+                        }
+                        mainContent.innerHTML = '';
 
-            const roundStreamEndTime = performance.now();
-            const roundPrefillMs = (roundFirstTokenTime !== null ? roundFirstTokenTime : roundStreamEndTime) - roundStartTime;
-            const roundDecodeMs = roundFirstTokenTime !== null ? Math.max(0, roundStreamEndTime - roundFirstTokenTime) : 0;
-            totalPrefillMs += roundPrefillMs;
-            totalDecodeMs += roundDecodeMs;
+                        let compactReasoningNote = undefined;
+                        if ((!cleanRoundContent || cleanRoundContent.trim().length < 100) && roundReasoning && roundReasoning.trim().length >= 15) {
+                            const cleanR = stripToolCallsFromText(roundReasoning).replace(/\s+/g, ' ').trim();
+                            compactReasoningNote = cleanR.length > 260 ? ('...' + cleanR.slice(-260)) : cleanR;
+                        }
 
-            const isMinnieExpressName = (n) => (n === 'minnie_express' || n === 'set_expression' || n === 'avatar_expression' || n === 'express_emotion' || n === 'minnie_emotion');
+                        // Detect verbatim/near-verbatim cloned `<think>` across active-turn rounds so a repeated
+                        // 1-sentence <think> stub never forms an in-context self-imitation lock, while keeping a
+                        // concise non-empty summary on the newest round so Qwen4 never sees `<think></think>` and collapses to 0 thinking tokens!
+                        let roundRepeatedPriorThink = false;
+                        const normThinkSig = (s) => String(s || '').replace(/^[\s.]+/, '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 140);
+                        const curThinkSig = normThinkSig(roundReasoning);
+                        if (curThinkSig.length >= 24) {
+                            for (let hi = Math.max(0, turnHistoryStartIndex); hi < chatHistory.length; hi++) {
+                                const hm = chatHistory[hi];
+                                if (hm && hm.role === 'assistant' && hm.reasoning_content && normThinkSig(hm.reasoning_content) === curThinkSig) {
+                                    roundRepeatedPriorThink = true;
+                                    delete hm.reasoning_content;
+                                }
+                            }
+                        }
+                        let storedRoundReasoning = undefined;
+                        if (roundReasoning && roundReasoning.trim().length > 0) {
+                            consecutiveZeroThinkToolRounds = 0;
+                            if (!roundRepeatedPriorThink) {
+                                storedRoundReasoning = roundReasoning;
+                            } else {
+                                const tailSlice = roundReasoning.trim().slice(-180).replace(/^\S*\s+/, '').trim();
+                                storedRoundReasoning = (tailSlice && normThinkSig(tailSlice) !== curThinkSig)
+                                    ? ('... ' + tailSlice)
+                                    : 'Proceeding with next verification or edit step based on latest tool output.';
+                            }
+                        } else if (isThinking) {
+                            consecutiveZeroThinkToolRounds++;
+                            if (consecutiveZeroThinkToolRounds >= 2) {
+                                // Break 2-round `<think></think>` reflex collapse with a neutral reasoning anchor;
+                                // single fast 0-think rounds stay untouched so `turn_kv_snapshot_` hits in <0.5s!
+                                storedRoundReasoning = 'Reviewing the latest tool output to determine the next concrete implementation or verification step.';
+                                consecutiveZeroThinkToolRounds = 0;
+                            }
+                        }
 
-            let validToolCalls = allowClientToolExecThisRound
-                ? roundToolCalls.filter(tc => tc && tc.name && (activeTools.includes(tc.name) || (isMinnieExpressName(tc.name) && activeTools.includes('minnie_express')) || tc.name.startsWith('mcp__') || tc.name.startsWith('tinobruno-')))
-                : [];
-
-            // Extract tool calls from roundContent or rawRoundContent only if tools are active this round and none received yet
-            if (allowClientToolExecThisRound && validToolCalls.length === 0) {
-                const fromContent = extractToolCallsFromContent(roundContent);
-                if (fromContent.length > 0) {
-                    validToolCalls = fromContent;
-                    roundContent = stripToolCallsFromText(roundContent);
-                    console.log("[Client Tool Extractor] Extracted tool calls from content:", validToolCalls);
-                } else if (typeof rawRoundContent !== 'undefined' && rawRoundContent) {
-                    const fromRaw = extractToolCallsFromContent(rawRoundContent);
-                    if (fromRaw.length > 0) {
-                        validToolCalls = fromRaw;
-                        roundContent = stripToolCallsFromText(rawRoundContent);
-                        console.log("[Client Tool Extractor] Extracted tool calls from raw content:", validToolCalls);
-                    }
-                }
-            }
-
-            // If the model did not emit a formal <tool_call> tag but announced an intent to search or user requested media/search:
-            if (allowClientToolExecThisRound && validToolCalls.length === 0 && (roundFinishReason === 'stop' || roundFinishReason === 'tool_calls')) {
-                const lastUserMsg = (function() {
-                    const userMsgs = chatHistory.filter(m => m.role === 'user');
-                    if (userMsgs.length === 0) return '';
-                    return getUserMessageText(userMsgs[userMsgs.length - 1]);
-                })();
-
-                // A. YouTube Search Intent & Playback Auto-Trigger
-                if (activeTools.includes('youtube_search')) {
-                    const ytQuery = detectYouTubeSearchIntent(roundContent, round, lastUserMsg, chatHistory);
-                    if (ytQuery && ytQuery.length >= 2) {
-                        console.log("[Agentic Auto-Tool] Auto-triggering youtube_search for:", ytQuery);
-                        // Clean out any conversational refusal or filler so it does not persist in the UI
-                        roundContent = "";
-                        rawRoundContent = "";
-                        validToolCalls.push({
-                            id: "call_yt_auto_" + Date.now(),
-                            type: "function",
-                            name: "youtube_search",
-                            arguments: JSON.stringify({ query: ytQuery })
+                        const preRoundHistoryLen = chatHistory.length;
+                        chatHistory.push({
+                            role: 'assistant',
+                            content: cleanRoundContent,
+                            reasoning_content: storedRoundReasoning,
+                            reasoning_note: compactReasoningNote,
+                            tool_calls: validToolCalls.map(tc => ({
+                                id: tc.id,
+                                name: tc.name,
+                                type: tc.type || 'function',
+                                function: { name: tc.name, arguments: tc.arguments }
+                            }))
                         });
-                    }
-                }
 
-                // B. Web Search Intent & Fallback Auto-Trigger (only on initial turn when no structured tools were used)
-                if (validToolCalls.length === 0 && round === 1 && turnToolCallsCount === 0 && activeTools.includes('web_search')) {
-                    const searchIntentMatch = roundContent.match(/(?:i['’]ll|i will|let me|allow me to|i can|i am going to|i['’]m going to|i need to|need to|should|must|have to|going to)\s+search\s+(?:the\s+web|online|google)\s+(?:for|to\s+find)?\s*["'’]?([^.\n!?:;]+)/i);
-                    const isRealTimeRefusal = /(?:don['’]t have|do not have|no)\s+(?:access to\s+)?(?:real-time|current|live|up-to-date)\s+(?:information|data|news|updates)|(?:cannot|can['’]t)\s+(?:browse|access)\s+(?:the\s+)?web/i.test(roundContent);
-                    if (searchIntentMatch && searchIntentMatch[1]) {
-                        let extractedQuery = searchIntentMatch[1].trim();
-                        extractedQuery = extractedQuery.replace(/^(?:out\s+)?(?:who\s+secured\s+|the\s+latest\s+|the\s+most\s+recent\s+)?/i, "").trim();
-                        if (/^(?:that|this|it|the\s+answer|information|more)$/i.test(extractedQuery)) {
-                            extractedQuery = lastUserMsg.trim();
-                        }
-                        if (extractedQuery.length >= 3) {
-                            console.log("[Agentic Auto-Tool] Triggering web_search from announced intent:", extractedQuery);
-                            roundContent = "";
-                            rawRoundContent = "";
-                            validToolCalls.push({
-                                id: "call_intent_" + Date.now(),
-                                type: "function",
-                                name: "web_search",
-                                arguments: JSON.stringify({ query: extractedQuery })
-                            });
-                        }
-                    } else if (round === 1) {
-                        let cleanUserQuery = lastUserMsg.replace(/^(?:hello|hi|hey|please|can you|could you|tell me|do you know|cerca(?:\s+su\s+google|\s+online)?|search(?:\s+the\s+web|\s+online)?)\s+/i, "").trim();
-                        const asksForDateOrEvent = /(?:which|what)\s+(?:date|race|circuit|event)\b|(?:specify|clarify|tell me)\s+(?:the\s+)?date/i.test(roundContent);
-                        const userAskedTemporal = /(?:this morning|today|tonight|yesterday|this weekend|pole position|who won|latest|current)/i.test(lastUserMsg);
-                        const userExplicitSearch = /^(?:cerca\s+(?:su\s+google|online|sul\s+web)|search\s+(?:the\s+web|google|online)|google\b)/i.test(lastUserMsg);
+                        let roundNonDuplicateCount = 0;
+                        const roundToolRecords = [];
+                        const roundDigestToolMeta = [];
+                        for (const tc of validToolCalls) {
+                            let toolTarget = '';
+                            let actionLabel = 'Executing tool';
+                            let doneIcon = 'done';
+                            let completedLabel = 'Completed';
 
-                        if ((isRealTimeRefusal || userExplicitSearch || (asksForDateOrEvent && userAskedTemporal)) && cleanUserQuery.length >= 3) {
-                            console.log("[Agentic Auto-Tool] Triggering web_search for explicit query or temporal inquiry:", cleanUserQuery);
-                            roundContent = "";
-                            rawRoundContent = "";
-                            validToolCalls.push({
-                                id: "call_fallback_" + Date.now(),
-                                type: "function",
-                                name: "web_search",
-                                arguments: JSON.stringify({ query: cleanUserQuery })
-                            });
-                        }
-                    }
-                }
-            }
+                            const isSearchCall = (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search');
+                            let rawExecCmd = '';
+                            if (tc.name === 'execute_command') {
+                                try {
+                                    const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                    rawExecCmd = String(pa.command || pa.cmd || '');
+                                } catch (_) { }
+                            }
+                            const isReadOnlyExecCmd = (tc.name === 'execute_command' && isReadOnlyShellCommand(rawExecCmd));
+                            const isMutatingOrUiCall = (
+                                tc.name === 'write_file' ||
+                                tc.name === 'edit_file' ||
+                                (tc.name === 'execute_command' && !isReadOnlyExecCmd) ||
+                                tc.name === 'create_3d_model' ||
+                                isMinnieExpressName(tc.name)
+                            );
+                            let normToolArgs = typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {});
+                            if (isSearchCall) {
+                                try {
+                                    const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                    const nq = String(pa.query || pa.q || '').trim().toLowerCase().replace(/\s+/g, ' ');
+                                    if (nq) normToolArgs = nq;
+                                } catch (_) { }
+                            }
+                            const toolKey = (tc.name || '') + '::' + normToolArgs;
+                            const prevExecRound = turnExecutedToolRounds.get(toolKey);
+                            // Search queries are never allowed to repeat anywhere in the same turn (defeats 4-query rotation loops!).
+                            // State-mutating tools (edit_file, write_file, execute_command) are ONLY blocked if emitted identically on back-to-back consecutive rounds.
+                            // For idempotent read tools, never block re-reading a round that has already been evicted into the Frozen Fact Ledger!
+                            const effDupWindow = isSearchCall ? 999 : (isMutatingOrUiCall ? 1 : duplicateWindowRounds);
+                            const compactedRoundFloor = (activeTurnCompactionState && activeTurnCompactionState.active)
+                                ? (activeTurnCompactionState.compactedUpToRound || 0)
+                                : 0;
+                            const isDuplicate = (prevExecRound !== undefined) &&
+                                (isSearchCall || isMutatingOrUiCall || prevExecRound > compactedRoundFloor) &&
+                                (round >= prevExecRound) &&
+                                ((round - prevExecRound) <= effDupWindow);
+                            if (!isDuplicate) {
+                                turnExecutedToolRounds.set(toolKey, round);
+                                roundNonDuplicateCount++;
+                            }
 
-            const inferMinnieExpressionFromReasoning = (rText, strictOnly = false) => {
-                if (!rText || typeof rText !== 'string') return null;
-                const m1 = rText.match(/(?:minnie_express|set_expression|avatar_expression)[^.\n]{0,90}?\b(wink|nono|no_no|wag|italian|mamma_mia|laugh|haha|cry|sad|shock|wow|love|heart|think|hmm|fierce|angry|sleep|zzz|blink)\b/i);
-                if (m1 && m1[1]) return m1[1].toLowerCase();
-                const m2 = rText.match(/(?:using|trigger(?:ing)?|show(?:ing)?|play(?:ing)?|set(?:ting)?|with)\s+(?:the\s+|a\s+)?["'‘’`]?\b(wink|nono|no_no|wag|italian|mamma_mia|laugh|haha|cry|sad|shock|wow|love|heart|think|fierce|angry|sleep|zzz|blink)\b["'‘’`]?\s+(?:expression|gesture|animation|reaction|emotion|avatar)/i);
-                if (m2 && m2[1]) return m2[1].toLowerCase();
-                const m3 = rText.match(/["'‘’`](wink|nono|no_no|italian|mamma_mia|laugh|cry|shock|love|think|fierce|sleep|blink)["'‘’`]\s+(?:expression|gesture|animation|reaction|emotion|avatar)/i);
-                if (m3 && m3[1]) return m3[1].toLowerCase();
-                if (!strictOnly) {
-                    const tail = rText.slice(-320);
-                    const m4 = tail.match(/\b(wink|nono|no_no|italian|mamma_mia|laugh|cry|shock|love|fierce|sleep|blink)\b/i);
-                    if (m4 && m4[1]) return m4[1].toLowerCase();
-                }
-                return null;
-            };
-
-            // Recovery if a model ever few-shot mimics "[Workspace & Tool Activity in this turn: - minnie_express]" instead of <tool_call>
-            if (allowClientToolExecThisRound && validToolCalls.length === 0 && activeTools.includes('minnie_express') &&
-                /^\s*\[Workspace\s*&\s*Tool\s*Activity\s+in\s+this\s+turn:[\s\S]*?\b(?:minnie_express|set_expression|avatar_expression|express_emotion|minnie_emotion)\b[\s\S]*?\]\s*$/i.test(roundContent)) {
-                const recExpr = inferMinnieExpressionFromReasoning(roundReasoning, false) || 'wink';
-                console.log('[Minnie Avatar Recovery] Converted mimicked Workspace Activity block into real minnie_express call:', recExpr);
-                roundContent = '';
-                rawRoundContent = '';
-                mainContent.innerHTML = '';
-                validToolCalls.push({
-                    id: 'call_minnie_rec_' + Date.now(),
-                    type: 'function',
-                    name: 'minnie_express',
-                    arguments: JSON.stringify({ expression: recExpr })
-                });
-            }
-
-            // Zero-latency reasoning-intent fallback: if the model already wrote its full reply directly and explicitly stated
-            // in <think> that it is triggering a specific Minnie expression/gesture (without emitting a <tool_call> tag)
-            if (allowClientToolExecThisRound && validToolCalls.length === 0 && turnToolCallsCount === 0 &&
-                activeTools.includes('minnie_express') && window.MinnieAvatar && roundContent.trim().length > 0 &&
-                window.MinnieAvatar.extractInlineExpressions(roundContent).length === 0) {
-                const intentExpr = inferMinnieExpressionFromReasoning(roundReasoning, true);
-                if (intentExpr) {
-                    console.log('[Minnie Avatar Intent] Triggering expression from explicit reasoning intent:', intentExpr);
-                    turnFallbackMinnieExpr = window.MinnieAvatar.express(intentExpr, 6);
-                }
-            }
-
-            // Zero-latency shortcut: if the model already wrote its full reply alongside `minnie_express` and/or `create_3d_model`,
-            // execute immediately and render the complete chat response + 3D Studio model without a redundant LLM round-trip!
-            const is3dToolName = (n) => (n === 'create_3d_model' || n === 'model_3d');
-            const isValid3dShortcutCall = (tc) => {
-                if (!is3dToolName(tc.name)) return false;
-                let mc = '';
-                try {
-                    const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
-                    mc = String(pa.code || '').trim();
-                } catch (_) {
-                    const rawA = String(tc.arguments || '');
-                    const xc = rawA.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
-                    if (xc && xc[1]) mc = xc[1].trim();
-                }
-                return mc.length >= 60 && !/^placeholder$/i.test(mc) && /(?:THREE\.|createModel|scene\.add|BufferGeometry|Mesh)/.test(mc);
-            };
-            if (allowClientToolExecThisRound && validToolCalls.length > 0 &&
-                validToolCalls.every(tc => isMinnieExpressName(tc.name) || isValid3dShortcutCall(tc))) {
-                const has3dCall = validToolCalls.some(tc => isValid3dShortcutCall(tc));
-                let visibleAlongside = stripToolCallsFromText(roundContent).trim();
-                const isIncomplete3dPreamble = Boolean(window.lastUserPromptWas3D) && !has3dCall && !is3DContent(visibleAlongside);
-                const isTransitionalPreamble = !has3dCall && visibleAlongside.length < 360 && (
-                    /:\s*$/.test(visibleAlongside) ||
-                    /(?:let me|let['’]s|allow me to|i['’]ll|i will|going to)\s+(?:first\s+)?(?:analyze|examine|inspect|check|look|investigate|reconstruct|build|model|create|write|plan|start)\b[^.!?\n]*[.!?…]*\s*$/i.test(visibleAlongside)
-                );
-                if (has3dCall || (visibleAlongside.length > 0 && !isIncomplete3dPreamble && !isTransitionalPreamble)) {
-                    const appended3dBlocks = [];
-                    for (const tc of validToolCalls) {
-                        await executeClientToolCall(tc, turnRetrievedDocs);
-                        if (isMinnieExpressName(tc.name)) {
                             try {
-                                const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
-                                const ex = pa.expression || pa.emotion || 'wink';
-                                turnFallbackMinnieExpr = window.MinnieAvatar ? window.MinnieAvatar.normalize(ex) : ex;
-                            } catch (_) {}
-                        } else if (is3dToolName(tc.name)) {
-                            let mName = '3D Model';
-                            let mCode = '';
-                            try {
-                                const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
-                                mName = pa.name || '3D Model';
-                                mCode = pa.code || '';
-                            } catch (_) {
-                                const rawA = String(tc.arguments || '');
-                                const xc = rawA.match(/<\s*parameter\s*(?:name\s*)?=\s*["']?code["']?[^>]*>([\s\S]*?)(?:<\/\s*parameter\s*>|$)/i);
-                                if (xc && xc[1]) mCode = xc[1].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+                                const parsedArgs = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                const queryStr = parsedArgs.query || parsedArgs.q || '';
+                                let isDirectMedia = (tc.name === 'youtube_search' && activeTools.includes('youtube_search') && agenticSettings.fastMediaSearch !== false) ||
+                                    ((tc.name === 'web_search' || tc.name === 'google_search') && activeTools.includes(tc.name) && (agenticSettings.fastMediaSearch !== false) && isMediaSearchQuery(queryStr));
+                                if (tc.name === 'youtube_search' && !isMediaSearchQuery(queryStr)) {
+                                    const latestUserMsg = getUserMessageText(chatHistory.filter(m => m.role === 'user').slice(-1)[0]).trim().toLowerCase();
+                                    const hasMediaKeywords = isMediaSearchQuery(latestUserMsg);
+                                    if (!hasMediaKeywords && (latestUserMsg.startsWith('search') || latestUserMsg.startsWith('cerca') || latestUserMsg.startsWith('who is') || latestUserMsg.startsWith('chi è') || latestUserMsg.startsWith('find'))) {
+                                        isDirectMedia = false;
+                                    }
+                                }
+                                if (isDirectMedia) {
+                                    toolTarget = queryStr;
+                                    actionLabel = 'YouTube Searching';
+                                    doneIcon = 'smart_display';
+                                    completedLabel = 'YouTube Searched';
+                                } else if (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search') {
+                                    toolTarget = queryStr;
+                                    const prov = agenticSettings.searchProvider || 'web';
+                                    let provName = 'Web';
+                                    if (prov === 'duckduckgo' || prov === 'ddg') provName = 'DuckDuckGo';
+                                    else if (prov === 'tavily' && (agenticSettings.tavilyApiKey || '').trim()) provName = 'Tavily';
+                                    else if (prov === 'searxng') provName = 'SearXNG';
+                                    else if (prov === 'brave' && (agenticSettings.braveApiKey || '').trim()) provName = 'Brave';
+                                    else if (prov === 'serper' && (agenticSettings.serperApiKey || '').trim()) provName = 'Serper';
+                                    else if (prov === 'google' && (agenticSettings.googleApiKey || '').trim()) provName = 'Google';
+                                    actionLabel = `${provName} Searching`;
+                                    doneIcon = 'travel_explore';
+                                    completedLabel = `${provName} Searched`;
+                                } else if (tc.name === 'fetch_url') {
+                                    toolTarget = parsedArgs.url || '';
+                                    actionLabel = 'Browsing web page';
+                                    doneIcon = 'travel_explore';
+                                    completedLabel = 'Rendered DOM';
+                                } else if (tc.name === 'read_file') {
+                                    toolTarget = parsedArgs.path || '';
+                                    const normReadPath = toolTarget.replace(/\\/g, '/').replace(/^\.\//, '');
+                                    if (distinctSourceFilesRead.has(normReadPath) &&
+                                        ((parsedArgs.start_line && parsedArgs.start_line > 1) || (parsedArgs.end_line && parsedArgs.end_line > 0))) {
+                                        lastTargetedReReadRound = round;
+                                    }
+                                    if (/\.(?:java|kt|py|cpp|c|h|hpp|go|rs|ts|tsx|js|cs|php|rb)$/i.test(normReadPath)) {
+                                        distinctSourceFilesRead.add(normReadPath);
+                                    }
+                                    actionLabel = 'Reading file';
+                                    doneIcon = 'description';
+                                    completedLabel = 'Read file';
+                                } else if (tc.name === 'write_file') {
+                                    toolTarget = parsedArgs.path || '';
+                                    actionLabel = 'Writing file';
+                                    doneIcon = 'edit_document';
+                                    completedLabel = 'Wrote file';
+                                } else if (tc.name === 'edit_file') {
+                                    toolTarget = parsedArgs.path || '';
+                                    actionLabel = 'Editing file';
+                                    doneIcon = 'find_replace';
+                                    completedLabel = 'Edited file';
+                                } else if (tc.name === 'inspect_live_preview') {
+                                    toolTarget = parsedArgs.path || ((editorFileBadge && !editorFileBadge.classList.contains('hidden')) ? editorFileBadge.textContent.split('·')[0].trim() : 'Live Preview');
+                                    actionLabel = 'Inspecting Live Preview';
+                                    doneIcon = 'biotech';
+                                    completedLabel = 'Inspected preview';
+                                } else if (tc.name === 'execute_command') {
+                                    toolTarget = parsedArgs.command || '';
+                                    if (/\bgrep\b/i.test(toolTarget) &&
+                                        !/\bgrep\s+-l\s+["']?class/i.test(toolTarget) &&
+                                        /(?:src\/main|src\/|\.java|\.py|\.cpp|\.go|\.rs|\.ts|\.js)/i.test(toolTarget) &&
+                                        distinctSourceFilesRead.size >= 2) {
+                                        lastCallerGrepRound = round;
+                                    }
+                                    actionLabel = 'Running command';
+                                    doneIcon = 'terminal';
+                                    completedLabel = 'Executed';
+                                } else if (tc.name === 'minnie_express' || tc.name === 'set_expression' || tc.name === 'avatar_expression' || tc.name === 'express_emotion' || tc.name === 'minnie_emotion') {
+                                    toolTarget = parsedArgs.expression || parsedArgs.emotion || 'wink';
+                                    turnFallbackMinnieExpr = window.MinnieAvatar ? window.MinnieAvatar.normalize(toolTarget) : toolTarget;
+                                    actionLabel = 'Minnie reacting';
+                                    doneIcon = 'mood';
+                                    completedLabel = 'Minnie expressed';
+                                } else if (tc.name && tc.name.startsWith('mcp__')) {
+                                    const parts = tc.name.split('__');
+                                    const sId = parts[1] || 'mcp';
+                                    const rawTName = parts.slice(2).join('__') || tc.name;
+                                    toolTarget = typeof parsedArgs === 'object' ? JSON.stringify(parsedArgs) : String(parsedArgs || '');
+                                    if (toolTarget.length > 80) toolTarget = toolTarget.substring(0, 80) + '...';
+                                    actionLabel = `[MCP: ${sId}] ${rawTName}`;
+                                    doneIcon = 'hub';
+                                    completedLabel = `[MCP: ${sId}] Completed`;
+                                } else if (tc.name) {
+                                    toolTarget = typeof parsedArgs === 'object' ? JSON.stringify(parsedArgs) : String(parsedArgs || '');
+                                    if (toolTarget.length > 80) toolTarget = toolTarget.substring(0, 80) + '...';
+                                    actionLabel = `Calling ${tc.name}`;
+                                    doneIcon = 'build';
+                                    completedLabel = `Executed ${tc.name}`;
+                                }
+                            } catch (e) {
+                                toolTarget = tc.arguments || '';
                             }
-                            mCode = String(mCode || '').replace(/^```(?:javascript|js)?\s*\r?\n?/i, '').replace(/\r?\n?```\s*$/i, '').trim();
-                            if (mCode && !visibleAlongside.includes('function createModel')) {
-                                appended3dBlocks.push(`### 3D Model: ${mName}\n\n\`\`\`javascript\n${mCode}\n\`\`\``);
+
+                            const isQuietChatMinnieCall = (effectiveTurnMode === 'chat' && !isSecurityAuditTurn && isMinnieExpressName(tc.name));
+                            if (turnTimelineObj && typeof turnTimelineObj.markToolActivity === 'function') {
+                                turnTimelineObj.markToolActivity(tc.name || '', actionLabel, toolTarget);
                             }
-                        }
-                    }
-                    if (appended3dBlocks.length > 0) {
-                        visibleAlongside = (visibleAlongside ? (visibleAlongside + '\n\n') : '') + appended3dBlocks.join('\n\n');
-                    }
-                    if (turnFallbackMinnieExpr && window.MinnieAvatar && window.MinnieAvatar.extractInlineExpressions(visibleAlongside).length === 0) {
-                        visibleAlongside = `[[minnie:${turnFallbackMinnieExpr}]] ` + visibleAlongside;
-                    }
-                    turnToolCallsCount += validToolCalls.length;
-                    roundContent = visibleAlongside;
-                    lastRoundContent = visibleAlongside;
-                    renderMarkdownContent(visibleAlongside, mainContent);
-                    validToolCalls = [];
-                    roundFinishReason = 'stop';
-                }
-            }
-
-            if (allowClientToolExecThisRound && validToolCalls.length > 0 && (roundFinishReason === 'tool_calls' || roundFinishReason === 'stop' || roundFinishReason === 'length')) {
-                stopTtsAudio(); // Cancel any speech immediately since this round is executing tools!
-                const toolExecStartTime = performance.now();
-                turnToolCallsCount += validToolCalls.length;
-                const cleanRoundContent = stripToolCallsFromText(roundContent);
-                lastRoundContent = '';
-                // Archive this round's assistant note inside its collapsible Round Card and keep mainContent clear for the final answer!
-                if (currentRoundCard && cleanRoundContent.length > 0) {
-                    currentRoundCard.setNote(cleanRoundContent);
-                }
-                mainContent.innerHTML = '';
-
-                let compactReasoningNote = undefined;
-                if ((!cleanRoundContent || cleanRoundContent.trim().length < 100) && roundReasoning && roundReasoning.trim().length >= 15) {
-                    const cleanR = stripToolCallsFromText(roundReasoning).replace(/\s+/g, ' ').trim();
-                    compactReasoningNote = cleanR.length > 260 ? ('...' + cleanR.slice(-260)) : cleanR;
-                }
-
-                const preRoundHistoryLen = chatHistory.length;
-                chatHistory.push({
-                    role: 'assistant',
-                    content: cleanRoundContent,
-                    reasoning_content: roundReasoning || undefined,
-                    reasoning_note: compactReasoningNote,
-                    tool_calls: validToolCalls.map(tc => ({
-                        id: tc.id,
-                        name: tc.name,
-                        type: tc.type || 'function',
-                        function: { name: tc.name, arguments: tc.arguments }
-                    }))
-                });
-
-                let roundNonDuplicateCount = 0;
-                const roundToolRecords = [];
-                const roundDigestToolMeta = [];
-                for (const tc of validToolCalls) {
-                    let toolTarget = '';
-                    let actionLabel = 'Executing tool';
-                    let doneIcon = 'done';
-                    let completedLabel = 'Completed';
-
-                    const isSearchCall = (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search');
-                    let normToolArgs = typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {});
-                    if (isSearchCall) {
-                        try {
-                            const pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
-                            const nq = String(pa.query || pa.q || '').trim().toLowerCase().replace(/\s+/g, ' ');
-                            if (nq) normToolArgs = nq;
-                        } catch (_) {}
-                    }
-                    const toolKey = (tc.name || '') + '::' + normToolArgs;
-                    const prevExecRound = turnExecutedToolRounds.get(toolKey);
-                    // Search queries are never allowed to repeat anywhere in the same turn (defeats 4-query rotation loops!)
-                    const effDupWindow = isSearchCall ? 999 : duplicateWindowRounds;
-                    const isDuplicate = (prevExecRound !== undefined) && (round >= prevExecRound) && ((round - prevExecRound) <= effDupWindow);
-                    if (!isDuplicate) {
-                        turnExecutedToolRounds.set(toolKey, round);
-                        roundNonDuplicateCount++;
-                    }
-
-                    try {
-                        const parsedArgs = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
-                        const queryStr = parsedArgs.query || parsedArgs.q || '';
-                        let isDirectMedia = (tc.name === 'youtube_search' && activeTools.includes('youtube_search') && agenticSettings.fastMediaSearch !== false) ||
-                            ((tc.name === 'web_search' || tc.name === 'google_search') && activeTools.includes(tc.name) && (agenticSettings.fastMediaSearch !== false) && isMediaSearchQuery(queryStr));
-                        if (tc.name === 'youtube_search' && !isMediaSearchQuery(queryStr)) {
-                            const latestUserMsg = getUserMessageText(chatHistory.filter(m => m.role === 'user').slice(-1)[0]).trim().toLowerCase();
-                            const hasMediaKeywords = isMediaSearchQuery(latestUserMsg);
-                            if (!hasMediaKeywords && (latestUserMsg.startsWith('search') || latestUserMsg.startsWith('cerca') || latestUserMsg.startsWith('who is') || latestUserMsg.startsWith('chi è') || latestUserMsg.startsWith('find'))) {
-                                isDirectMedia = false;
-                            }
-                        }
-                        if (isDirectMedia) {
-                            toolTarget = queryStr;
-                            actionLabel = 'YouTube Searching';
-                            doneIcon = 'smart_display';
-                            completedLabel = 'YouTube Searched';
-                        } else if (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search') {
-                            toolTarget = queryStr;
-                            const prov = agenticSettings.searchProvider || 'web';
-                            let provName = 'Web';
-                            if (prov === 'duckduckgo' || prov === 'ddg') provName = 'DuckDuckGo';
-                            else if (prov === 'tavily' && (agenticSettings.tavilyApiKey || '').trim()) provName = 'Tavily';
-                            else if (prov === 'searxng') provName = 'SearXNG';
-                            else if (prov === 'brave' && (agenticSettings.braveApiKey || '').trim()) provName = 'Brave';
-                            else if (prov === 'serper' && (agenticSettings.serperApiKey || '').trim()) provName = 'Serper';
-                            else if (prov === 'google' && (agenticSettings.googleApiKey || '').trim()) provName = 'Google';
-                            actionLabel = `${provName} Searching`;
-                            doneIcon = 'travel_explore';
-                            completedLabel = `${provName} Searched`;
-                        } else if (tc.name === 'fetch_url') {
-                            toolTarget = parsedArgs.url || '';
-                            actionLabel = 'Browsing web page';
-                            doneIcon = 'travel_explore';
-                            completedLabel = 'Rendered DOM';
-                        } else if (tc.name === 'read_file') {
-                            toolTarget = parsedArgs.path || '';
-                            const normReadPath = toolTarget.replace(/\\/g, '/').replace(/^\.\//, '');
-                            if (distinctSourceFilesRead.has(normReadPath) &&
-                                ((parsedArgs.start_line && parsedArgs.start_line > 1) || (parsedArgs.end_line && parsedArgs.end_line > 0)))
-                            {
-                                lastTargetedReReadRound = round;
-                            }
-                            if (/\.(?:java|kt|py|cpp|c|h|hpp|go|rs|ts|tsx|js|cs|php|rb)$/i.test(normReadPath)) {
-                                distinctSourceFilesRead.add(normReadPath);
-                            }
-                            actionLabel = 'Reading file';
-                            doneIcon = 'description';
-                            completedLabel = 'Read file';
-                        } else if (tc.name === 'write_file') {
-                            toolTarget = parsedArgs.path || '';
-                            actionLabel = 'Writing file';
-                            doneIcon = 'edit_document';
-                            completedLabel = 'Wrote file';
-                        } else if (tc.name === 'edit_file') {
-                            toolTarget = parsedArgs.path || '';
-                            actionLabel = 'Editing file';
-                            doneIcon = 'find_replace';
-                            completedLabel = 'Edited file';
-                        } else if (tc.name === 'execute_command') {
-                            toolTarget = parsedArgs.command || '';
-                            if (/\bgrep\b/i.test(toolTarget) &&
-                                !/\bgrep\s+-l\s+["']?class/i.test(toolTarget) &&
-                                /(?:src\/main|src\/|\.java|\.py|\.cpp|\.go|\.rs|\.ts|\.js)/i.test(toolTarget) &&
-                                distinctSourceFilesRead.size >= 2)
-                            {
-                                lastCallerGrepRound = round;
-                            }
-                            actionLabel = 'Running command';
-                            doneIcon = 'terminal';
-                            completedLabel = 'Executed';
-                        } else if (tc.name === 'minnie_express' || tc.name === 'set_expression' || tc.name === 'avatar_expression' || tc.name === 'express_emotion' || tc.name === 'minnie_emotion') {
-                            toolTarget = parsedArgs.expression || parsedArgs.emotion || 'wink';
-                            turnFallbackMinnieExpr = window.MinnieAvatar ? window.MinnieAvatar.normalize(toolTarget) : toolTarget;
-                            actionLabel = 'Minnie reacting';
-                            doneIcon = 'mood';
-                            completedLabel = 'Minnie expressed';
-                        } else if (tc.name && tc.name.startsWith('mcp__')) {
-                            const parts = tc.name.split('__');
-                            const sId = parts[1] || 'mcp';
-                            const rawTName = parts.slice(2).join('__') || tc.name;
-                            toolTarget = typeof parsedArgs === 'object' ? JSON.stringify(parsedArgs) : String(parsedArgs || '');
-                            if (toolTarget.length > 80) toolTarget = toolTarget.substring(0, 80) + '...';
-                            actionLabel = `[MCP: ${sId}] ${rawTName}`;
-                            doneIcon = 'hub';
-                            completedLabel = `[MCP: ${sId}] Completed`;
-                        } else if (tc.name) {
-                            toolTarget = typeof parsedArgs === 'object' ? JSON.stringify(parsedArgs) : String(parsedArgs || '');
-                            if (toolTarget.length > 80) toolTarget = toolTarget.substring(0, 80) + '...';
-                            actionLabel = `Calling ${tc.name}`;
-                            doneIcon = 'build';
-                            completedLabel = `Executed ${tc.name}`;
-                        }
-                    } catch (e) {
-                        toolTarget = tc.arguments || '';
-                    }
-
-                    const isQuietChatMinnieCall = (effectiveTurnMode === 'chat' && !isSecurityAuditTurn && isMinnieExpressName(tc.name));
-                    if (turnTimelineObj && typeof turnTimelineObj.markToolActivity === 'function') {
-                        turnTimelineObj.markToolActivity(tc.name || '', actionLabel, toolTarget);
-                    }
-                    if (!isQuietChatMinnieCall) {
-                        const activeCardHtml = `
+                            if (!isQuietChatMinnieCall) {
+                                const activeCardHtml = `
 <div class="tool-activity-block active" id="tool-act-${tc.id}">
   <span class="thinking-spinner">progress_activity</span>
   <span class="tool-action-label">${escapeHtml(actionLabel)}</span>
   <span class="tool-target-subtle">${escapeHtml(toolTarget)}</span>
 </div>
 `;
-                        const toolTargetContainer = currentRoundCard ? currentRoundCard.toolsBox : ((reasoningContent && !isReasoningDone) ? reasoningContent : mainContent);
-                        toolTargetContainer.insertAdjacentHTML('beforeend', activeCardHtml);
-                        if (currentRoundCard) {
-                            currentRoundCard.setTitle(`${actionLabel}: ${toolTarget || tc.name}`.slice(0, 95));
-                        }
-                    }
+                                const toolTargetContainer = currentRoundCard ? currentRoundCard.toolsBox : ((reasoningContent && !isReasoningDone) ? reasoningContent : mainContent);
+                                toolTargetContainer.insertAdjacentHTML('beforeend', activeCardHtml);
+                                if (currentRoundCard) {
+                                    currentRoundCard.setTitle(`${actionLabel}: ${toolTarget || tc.name}`.slice(0, 95));
+                                }
+                            }
 
-                    let toolOutput = "";
-                    const maxChatSearchesPerTurn = (!isSecurityAuditTurn && effectiveTurnMode === 'chat') ? 5 : 999;
-                    if (isDuplicate) {
-                        console.warn(`[Tool Execution Guard] Recent duplicate tool call in round ${round} (previously round ${prevExecRound}):`, toolKey);
-                        toolOutput = isSecurityAuditTurn
-                            ? `[Duplicate Tool Call Skipped: '${tc.name}' with these exact arguments was just executed in round ${prevExecRound} and its output is already in context above. Do NOT repeat this call and do NOT run cat/sed/awk on already-inspected files — call read_file on the NEXT uninspected source file now, or synthesize your report if all relevant files have been inspected.]`
-                            : `[Duplicate Tool Call Skipped: '${tc.name}' with these arguments was already executed in round ${prevExecRound} and its output is in context above. Do NOT repeat this tool call — answer the user directly now using the results already gathered and your knowledge.]`;
-                        turnEncounteredToolIssue = true;
-                        completedLabel = 'Skipped duplicate';
-                    } else if (isSearchCall && turnSearchCallsCount >= maxChatSearchesPerTurn) {
-                        console.warn(`[Chat Search Budget] Cap of ${maxChatSearchesPerTurn} searches reached in round ${round}; directing model to synthesize.`);
-                        chatSearchBudgetReached = true;
-                        roundNonDuplicateCount = Math.max(0, roundNonDuplicateCount - 1);
-                        toolOutput = `[Search Limit Reached: You have already executed ${turnSearchCallsCount} web searches in this turn. Stop calling ${tc.name} now and write your complete, helpful response to the user using the results gathered above and your knowledge.]`;
-                        completedLabel = 'Search limit reached';
-                    } else {
-                        if (isSearchCall) turnSearchCallsCount++;
-                        toolOutput = await executeClientToolCall(tc, turnRetrievedDocs);
-                    }
+                            let toolOutput = "";
+                            const maxChatSearchesPerTurn = (!isSecurityAuditTurn && effectiveTurnMode === 'chat') ? 5 : 999;
+                            if (isDuplicate) {
+                                console.warn(`[Tool Execution Guard] Recent duplicate tool call in round ${round} (previously round ${prevExecRound}):`, toolKey);
+                                toolOutput = isSecurityAuditTurn
+                                    ? `[Duplicate Tool Call Skipped: '${tc.name}' with these exact arguments was just executed in round ${prevExecRound} and its output is already in context above. Do NOT repeat this call and do NOT run cat/sed/awk on already-inspected files — call read_file on the NEXT uninspected source file now, or synthesize your report if all relevant files have been inspected.]`
+                                    : (isMutatingOrUiCall
+                                        ? `[Duplicate Tool Call Skipped: '${tc.name}' with these exact arguments was just executed in the immediately preceding round (${prevExecRound}). Inspect the current file lines with read_file if needed, apply a different edit, or summarize your result.]`
+                                        : `[Duplicate Tool Call Skipped: '${tc.name}' with these arguments was already executed in round ${prevExecRound} and its output is in context above. Do NOT repeat this tool call — proceed to the next step or answer the user directly using the results already gathered.]`);
+                                turnEncounteredToolIssue = true;
+                                completedLabel = 'Skipped duplicate';
+                            } else if (isSearchCall && turnSearchCallsCount >= maxChatSearchesPerTurn) {
+                                console.warn(`[Chat Search Budget] Cap of ${maxChatSearchesPerTurn} searches reached in round ${round}; directing model to synthesize.`);
+                                chatSearchBudgetReached = true;
+                                roundNonDuplicateCount = Math.max(0, roundNonDuplicateCount - 1);
+                                toolOutput = `[Search Limit Reached: You have already executed ${turnSearchCallsCount} web searches in this turn. Stop calling ${tc.name} now and write your complete, helpful response to the user using the results gathered above and your knowledge.]`;
+                                completedLabel = 'Search limit reached';
+                            } else if (!isSecurityAuditTurn &&
+                                       ((consecutiveSingleFileReadRounds >= 12 &&
+                                         (tc.name === 'read_file' || tc.name === 'search_files' || tc.name === 'inspect_live_preview' || isReadOnlyExecCmd)) ||
+                                        (consecutiveNonMutatingReadRounds >= 16 &&
+                                         (tc.name === 'read_file' || tc.name === 'search_files' || tc.name === 'list_directory' || tc.name === 'inspect_live_preview' || isReadOnlyExecCmd)))) {
+                                const blockedScope = (consecutiveSingleFileReadRounds >= 12 && lastSingleReadFile)
+                                    ? `'${lastSingleReadFile}'`
+                                    : (recentNonMutatingTargets.length > 0 ? recentNonMutatingTargets.slice(-6).join(', ') : 'workspace files');
+                                const blockedCount = Math.max(consecutiveSingleFileReadRounds, consecutiveNonMutatingReadRounds);
+                                console.warn(`[Read-Only Stagnation Gate] Blocking ${tc.name} after ${blockedCount} consecutive non-mutating rounds on ${blockedScope}.`);
+                                roundNonDuplicateCount = Math.max(0, roundNonDuplicateCount - 1);
+                                toolOutput = `[Read-Only Probe Limit Reached: You have spent ${blockedCount} consecutive rounds running read-only inspections (${blockedScope}) without creating or modifying any file or replying. Further read-only file/shell probes are blocked until you act — call write_file or edit_file, run your mutating build/assembly command, or deliver your response directly to the user.]`;
+                                completedLabel = 'Read limit reached';
+                            } else {
+                                if (isSearchCall) turnSearchCallsCount++;
+                                toolOutput = await executeClientToolCall(tc, turnRetrievedDocs);
+                            }
 
-                    if (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search') {
-                        turnExecutedSearch = true;
-                    }
-                    if (typeof toolOutput === 'string' &&
-                        (toolOutput.includes('Search provider error:') ||
-                         toolOutput.includes('Error:') ||
-                         toolOutput.includes('not configured') ||
-                         toolOutput.includes('No search results found') ||
-                         toolOutput.includes('Failed to execute'))) {
-                        turnEncounteredToolIssue = true;
-                    }
+                            if (tc.name === 'web_search' || tc.name === 'google_search' || tc.name === 'youtube_search') {
+                                turnExecutedSearch = true;
+                            }
+                            if (typeof toolOutput === 'string' &&
+                                (toolOutput.includes('Search provider error:') ||
+                                    toolOutput.includes('Error:') ||
+                                    toolOutput.includes('not configured') ||
+                                    toolOutput.includes('No search results found') ||
+                                    toolOutput.includes('Failed to execute'))) {
+                                turnEncounteredToolIssue = true;
+                            }
 
-                    const activeCardEl = document.getElementById(`tool-act-${tc.id}`);
-                    if (activeCardEl) {
-                        activeCardEl.className = 'tool-activity-block completed';
-                        activeCardEl.innerHTML = `
+                            const activeCardEl = document.getElementById(`tool-act-${tc.id}`);
+                            if (activeCardEl) {
+                                activeCardEl.className = 'tool-activity-block completed';
+                                activeCardEl.innerHTML = `
   <span class="material-symbols-outlined tool-done-icon">${doneIcon}</span>
   <span class="tool-action-label">${escapeHtml(completedLabel)}</span>
   <span class="tool-target-subtle">${formatToolTargetHtml(toolTarget)}</span>
 `;
-                    }
+                            }
 
-                    let storedToolOutput = toolOutput;
-                    if (agenticSettings.compactToolOutputs !== false && typeof storedToolOutput === 'string' && storedToolOutput.length > clientToolOutputCap) {
-                        storedToolOutput = storedToolOutput.slice(0, clientToolOutputCap) + `\n... [Output capped at ${clientToolOutputCap} of ${storedToolOutput.length} chars to preserve context window]`;
-                    }
-                    if (!isQuietChatMinnieCall && currentRoundCard && typeof storedToolOutput === 'string' && storedToolOutput.length > 0) {
-                        currentRoundCard.appendToolOutputPreview(`${tc.name || 'tool'} output`, storedToolOutput);
-                    }
-                    let firstHeaderLine = '';
-                    if (typeof storedToolOutput === 'string') {
-                        const firstNl = storedToolOutput.indexOf('\n');
-                        firstHeaderLine = (firstNl !== -1 ? storedToolOutput.slice(0, firstNl) : storedToolOutput).trim().slice(0, 140);
-                    }
-                    roundToolRecords.push({
-                        name: tc.name || 'tool',
-                        icon: doneIcon,
-                        label: completedLabel,
-                        target: toolTarget,
-                        outputPreview: typeof storedToolOutput === 'string' ? storedToolOutput.slice(0, 4000) : ''
-                    });
-                    roundDigestToolMeta.push({
-                        name: tc.name || 'tool',
-                        shortTarget: (toolTarget || '').slice(0, 60),
-                        outputHeader: firstHeaderLine
-                    });
-                    chatHistory.push({
-                        role: 'tool',
-                        tool_call_id: tc.id,
-                        content: storedToolOutput
-                    });
+                            let storedToolOutput = toolOutput;
+                            if (agenticSettings.compactToolOutputs !== false && typeof storedToolOutput === 'string' && storedToolOutput.length > clientToolOutputCap) {
+                                storedToolOutput = storedToolOutput.slice(0, clientToolOutputCap) + `\n... [Output capped at ${clientToolOutputCap} of ${storedToolOutput.length} chars to preserve context window]`;
+                            }
+                            if (!isQuietChatMinnieCall && currentRoundCard && typeof storedToolOutput === 'string' && storedToolOutput.length > 0) {
+                                currentRoundCard.appendToolOutputPreview(`${tc.name || 'tool'} output`, storedToolOutput);
+                            }
+                            let firstHeaderLine = '';
+                            if (typeof storedToolOutput === 'string') {
+                                const firstNl = storedToolOutput.indexOf('\n');
+                                firstHeaderLine = (firstNl !== -1 ? storedToolOutput.slice(0, firstNl) : storedToolOutput).trim().slice(0, 140);
+                            }
+                            roundToolRecords.push({
+                                name: tc.name || 'tool',
+                                icon: doneIcon,
+                                label: completedLabel,
+                                target: toolTarget,
+                                outputPreview: typeof storedToolOutput === 'string' ? storedToolOutput.slice(0, 4000) : ''
+                            });
+                            roundDigestToolMeta.push({
+                                name: tc.name || 'tool',
+                                shortTarget: (toolTarget || '').slice(0, 60),
+                                outputHeader: firstHeaderLine
+                            });
+                            chatHistory.push({
+                                role: 'tool',
+                                tool_call_id: tc.id,
+                                content: storedToolOutput
+                            });
 
-                    // Keep successful active-turn tool calls & reasoning 100% verbatim and append-only in chatHistory
-                    // so subsequent rounds preserve full code visibility AND hit instant GPU KV + GDN continuation;
-                    // only scrub aborted/failed write_file/edit_file payloads that never modified disk.
-                    const pushedAsst = chatHistory[preRoundHistoryLen];
-                    if (pushedAsst && pushedAsst.role === 'assistant' && Array.isArray(pushedAsst.tool_calls)) {
-                        if (tc.name === 'write_file' || tc.name === 'edit_file') {
-                            const wasFailedOrTrunc = Boolean(tc.__truncated) ||
-                                (typeof storedToolOutput === 'string' && /^\s*\[?Error:/i.test(storedToolOutput));
-                            if (wasFailedOrTrunc) {
-                                const matchingTc = pushedAsst.tool_calls.find(x => x && x.id === tc.id);
-                                if (matchingTc && matchingTc.function) {
-                                    const rawArgStr = typeof matchingTc.function.arguments === 'string'
-                                        ? matchingTc.function.arguments
-                                        : JSON.stringify(matchingTc.function.arguments || {});
-                                    let pathHint = toolTarget || 'file';
-                                    try {
-                                        const pa = JSON.parse(rawArgStr);
-                                        if (pa && typeof pa.path === 'string' && pa.path) pathHint = pa.path;
-                                    } catch (_) {}
-                                    if (rawArgStr.length > 600) {
-                                        matchingTc.function.arguments = JSON.stringify({
-                                            path: pathHint,
-                                            content: `[Failed/truncated ${tc.name} payload (${rawArgStr.length} chars) omitted from history — disk file was not modified]`
-                                        });
+                            // Invalidate cached read-only / live-preview probe deduplication keys whenever a workspace-mutating tool
+                            // succeeds so post-edit regression checks (read_file, search_files, inspect_live_preview, read-only shell probes) are never blocked!
+                            if (!isDuplicate &&
+                                (tc.name === 'write_file' || tc.name === 'edit_file' || (tc.name === 'execute_command' && !isReadOnlyExecCmd) || tc.name === 'create_3d_model') &&
+                                !(typeof storedToolOutput === 'string' && /^\s*\[?Error:/i.test(storedToolOutput))) {
+                                for (const existingKey of Array.from(turnExecutedToolRounds.keys())) {
+                                    const kName = existingKey.split('::')[0];
+                                    if (kName === 'read_file' || kName === 'search_files' || kName === 'list_directory' || kName === 'inspect_live_preview' || kName === 'execute_command') {
+                                        turnExecutedToolRounds.delete(existingKey);
+                                    }
+                                }
+                            }
+
+                            // Keep successful active-turn tool calls & reasoning 100% verbatim and append-only in chatHistory
+                            // so subsequent rounds preserve full code visibility AND hit instant GPU KV + GDN continuation;
+                            // only scrub aborted/failed write_file/edit_file payloads that never modified disk.
+                            const pushedAsst = chatHistory[preRoundHistoryLen];
+                            if (pushedAsst && pushedAsst.role === 'assistant' && Array.isArray(pushedAsst.tool_calls)) {
+                                if (tc.name === 'write_file' || tc.name === 'edit_file') {
+                                    const wasFailedOrTrunc = Boolean(tc.__truncated) ||
+                                        (typeof storedToolOutput === 'string' && /^\s*\[?Error:/i.test(storedToolOutput));
+                                    if (wasFailedOrTrunc) {
+                                        const matchingTc = pushedAsst.tool_calls.find(x => x && x.id === tc.id);
+                                        if (matchingTc && matchingTc.function) {
+                                            const rawArgStr = typeof matchingTc.function.arguments === 'string'
+                                                ? matchingTc.function.arguments
+                                                : JSON.stringify(matchingTc.function.arguments || {});
+                                            let pathHint = toolTarget || 'file';
+                                            try {
+                                                const pa = JSON.parse(rawArgStr);
+                                                if (pa && typeof pa.path === 'string' && pa.path) pathHint = pa.path;
+                                            } catch (_) { }
+                                            if (rawArgStr.length > 600) {
+                                                matchingTc.function.arguments = JSON.stringify({
+                                                    path: pathHint,
+                                                    content: `[Failed/truncated ${tc.name} payload (${rawArgStr.length} chars) omitted from history — disk file was not modified]`
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                }
 
-                // Extract or synthesize compact <round_digest> for this step and append to Fact Ledger & disk checkpoint!
-                const digestEntry = buildRoundDigestEntry(totalDisplayStep, rawRoundContent || roundContent, roundReasoning, roundDigestToolMeta);
-                if (currentRoundCard && digestEntry && digestEntry.digest) {
-                    currentRoundCard.setDigest(digestEntry.digest);
-                }
-                if (activeTurnCompactionState && Array.isArray(activeTurnCompactionState.factLedger) && roundNonDuplicateCount > 0) {
-                    activeTurnCompactionState.factLedger.push(digestEntry);
-                }
-                const stepSummaryTitle = roundToolRecords.map(r => `${r.label}: ${r.target || r.name}`).join(' · ').slice(0, 105) || `Completed Step ${totalDisplayStep}`;
-                const stepDurMs = performance.now() - roundStartTime;
-                if (currentRoundCard) {
-                    currentRoundCard.complete('done', stepSummaryTitle, stepDurMs);
-                }
-                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                    currentTurnUIRecord.assistant.rounds.push({
-                        round: totalDisplayStep,
-                        status: 'done',
-                        title: stepSummaryTitle,
-                        durationMs: stepDurMs,
-                        digest: digestEntry ? digestEntry.digest : '',
-                        thinking: roundReasoning ? roundReasoning.slice(0, 8000) : '',
-                        note: cleanRoundContent || '',
-                        tools: roundToolRecords
-                    });
-                    currentTurnUIRecord.assistant.elapsedSec = (performance.now() - startTime) / 1000;
-                }
-                turnTimelineObj.updateHeader({
-                    state: 'running',
-                    round: totalDisplayStep,
-                    filesCount: distinctSourceFilesRead.size,
-                    toolCalls: turnToolCallsCount,
-                    elapsedSec: (performance.now() - startTime) / 1000
-                });
-                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-
-                if (roundNonDuplicateCount === 0) {
-                    consecutiveDuplicateRounds++;
-                    if (chatSearchBudgetReached && consecutiveDuplicateRounds >= 2) {
-                        console.warn('[Chat Search Budget] Model kept calling search after search budget reached; breaking cleanly to final synthesis.');
-                        chatHistory.length = preRoundHistoryLen;
-                        lastRoundContent = '';
-                        break;
-                    }
-                    if (consecutiveDuplicateRounds === 2) {
-                        // Prevent stacking identical duplicate pairs in chatHistory (which causes few-shot repetition lock!)
-                        chatHistory.length = preRoundHistoryLen;
-                        if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'tool') {
-                            chatHistory[chatHistory.length - 1].content += isSecurityAuditTurn
-                                ? '\n[CRITICAL LOOP WARNING: You repeated the exact same blocked call a second time. Pick a DIFFERENT uninspected production source file using read_file right now, or write your final answer immediately.]'
-                                : '\n[CRITICAL LOOP WARNING: You repeated a blocked or capped tool call. Stop calling tools immediately and write your complete final response to the user now.]';
+                        if (!isSecurityAuditTurn) {
+                            const substantiveCalls = validToolCalls.filter(tc => !isMinnieExpressName(tc.name));
+                            let singleInspectedPath = '';
+                            let allSameFileReadOnly = substantiveCalls.length > 0;
+                            let allNonMutatingReadOnly = substantiveCalls.length > 0;
+                            const roundReadTargets = [];
+                            const fallbackBadgeHtml = (editorFileBadge && !editorFileBadge.classList.contains('hidden'))
+                                ? editorFileBadge.textContent.split('·')[0].trim().replace(/\\/g, '/').replace(/^\.\//, '')
+                                : '';
+                            for (const tc of substantiveCalls) {
+                                let pa = {};
+                                try {
+                                    pa = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments) : (tc.arguments || {});
+                                } catch (_) { }
+                                const cmdStr = (tc.name === 'execute_command') ? String(pa.command || pa.cmd || '') : '';
+                                const isRoCmd = (tc.name === 'execute_command' && isReadOnlyShellCommand(cmdStr));
+                                const isRoNative = (tc.name === 'read_file' || tc.name === 'search_files' || tc.name === 'list_directory' || tc.name === 'inspect_live_preview');
+                                if (!isRoNative && !isRoCmd) {
+                                    allNonMutatingReadOnly = false;
+                                    allSameFileReadOnly = false;
+                                    break;
+                                }
+                                let p = String(pa.path || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+                                if (!p && tc.name === 'inspect_live_preview') {
+                                    p = singleInspectedPath || lastSingleReadFile || fallbackBadgeHtml;
+                                }
+                                if (!p && isRoCmd) {
+                                    const fileMatches = cmdStr.match(/(?:^|\s)([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?=\s|$|['"])/g);
+                                    if (fileMatches && fileMatches.length === 1) {
+                                        p = fileMatches[0].trim().replace(/^\.\//, '');
+                                    } else if (fileMatches && fileMatches.length > 1) {
+                                        for (const fm of fileMatches) {
+                                            const cleanFm = fm.trim().replace(/^\.\//, '');
+                                            if (cleanFm && !roundReadTargets.includes(cleanFm)) roundReadTargets.push(cleanFm);
+                                        }
+                                    }
+                                }
+                                if (p && !roundReadTargets.includes(p)) {
+                                    roundReadTargets.push(p);
+                                }
+                                if (tc.name === 'list_directory' || !p || p === '.' || !/\.[a-z0-9]{1,8}$/i.test(p) || (singleInspectedPath && p !== singleInspectedPath)) {
+                                    allSameFileReadOnly = false;
+                                } else {
+                                    singleInspectedPath = p;
+                                }
+                            }
+                            if (allNonMutatingReadOnly) {
+                                consecutiveNonMutatingReadRounds++;
+                                for (const rt of roundReadTargets) {
+                                    if (rt && !recentNonMutatingTargets.includes(rt)) {
+                                        recentNonMutatingTargets.push(rt);
+                                        if (recentNonMutatingTargets.length > 12) recentNonMutatingTargets.shift();
+                                    }
+                                }
+                            } else if (substantiveCalls.length > 0) {
+                                consecutiveNonMutatingReadRounds = 0;
+                                recentNonMutatingTargets.length = 0;
+                            }
+                            let appendedReadProgressNote = false;
+                            if (allSameFileReadOnly && singleInspectedPath) {
+                                if (singleInspectedPath === lastSingleReadFile) {
+                                    consecutiveSingleFileReadRounds++;
+                                } else {
+                                    lastSingleReadFile = singleInspectedPath;
+                                    consecutiveSingleFileReadRounds = 1;
+                                }
+                                if (chatHistory.length > 0 &&
+                                    chatHistory[chatHistory.length - 1].role === 'tool' &&
+                                    typeof chatHistory[chatHistory.length - 1].content === 'string') {
+                                    if (roundRepeatedPriorThink && consecutiveSingleFileReadRounds >= 3 && consecutiveSingleFileReadRounds < 12) {
+                                        chatHistory[chatHistory.length - 1].content +=
+                                            `\n\n[Reasoning Loop Notice: Your reasoning just repeated an earlier round while re-reading '${lastSingleReadFile}'. Do NOT re-read the same lines again — apply your fix now using edit_file, or answer the user directly.]`;
+                                        appendedReadProgressNote = true;
+                                    } else if (consecutiveSingleFileReadRounds >= 8 && consecutiveSingleFileReadRounds < 12) {
+                                        const canInspectHtml = /\.html?$/i.test(lastSingleReadFile) && getActiveToolsPayload().includes('inspect_live_preview');
+                                        chatHistory[chatHistory.length - 1].content +=
+                                            `\n\n[Agentic Progress Note: You have spent ${consecutiveSingleFileReadRounds} consecutive rounds reading/probing '${lastSingleReadFile}' without modifying any file or replying. Stop re-reading '${lastSingleReadFile}' — ${canInspectHtml ? 'if you haven\'t probed runtime values yet, call inspect_live_preview once, otherwise ' : ''}apply your changes now using edit_file (or write_file), or answer the user directly.]`;
+                                        appendedReadProgressNote = true;
+                                    }
+                                }
+                            } else if (substantiveCalls.length > 0) {
+                                consecutiveSingleFileReadRounds = 0;
+                                lastSingleReadFile = '';
+                            }
+                            if (!appendedReadProgressNote &&
+                                allNonMutatingReadOnly &&
+                                consecutiveNonMutatingReadRounds >= 12 &&
+                                consecutiveNonMutatingReadRounds < 16 &&
+                                chatHistory.length > 0 &&
+                                chatHistory[chatHistory.length - 1].role === 'tool' &&
+                                typeof chatHistory[chatHistory.length - 1].content === 'string') {
+                                const targetSummary = recentNonMutatingTargets.length > 0
+                                    ? ` (${recentNonMutatingTargets.slice(-6).join(', ')})`
+                                    : '';
+                                chatHistory[chatHistory.length - 1].content +=
+                                    `\n\n[Agentic Progress Note: You have spent ${consecutiveNonMutatingReadRounds} consecutive rounds running read-only inspections${targetSummary} without creating or modifying any file or answering the user. All recent outputs are already in context above — proceed now with write_file / edit_file (or your build/assembly command), or deliver your response directly to the user.]`;
+                            }
                         }
-                    } else if (consecutiveDuplicateRounds >= 3) {
-                        console.warn('[Tool Loop Breaker] 3 consecutive duplicate tool rounds detected; rolling back duplicate and breaking to synthesis.');
-                        chatHistory.length = preRoundHistoryLen;
-                        lastRoundContent = '';
-                        break;
-                    }
-                } else {
-                    consecutiveDuplicateRounds = 0;
-                }
 
-                const toolExecEndTime = performance.now();
-                turnToolTimeMs += Math.max(0, toolExecEndTime - toolExecStartTime);
+                        // Extract or synthesize compact <round_digest> for this step and append to Fact Ledger & disk checkpoint!
+                        const digestEntry = buildRoundDigestEntry(totalDisplayStep, rawRoundContent || roundContent, roundReasoning, roundDigestToolMeta);
+                        if (currentRoundCard && digestEntry && digestEntry.digest) {
+                            currentRoundCard.setDigest(digestEntry.digest);
+                        }
+                        if (activeTurnCompactionState && Array.isArray(activeTurnCompactionState.factLedger) && roundNonDuplicateCount > 0) {
+                            activeTurnCompactionState.factLedger.push(digestEntry);
+                        }
+                        const stepSummaryTitle = roundToolRecords.map(r => `${r.label}: ${r.target || r.name}`).join(' · ').slice(0, 105) || `Completed Step ${totalDisplayStep}`;
+                        const stepDurMs = performance.now() - roundStartTime;
+                        if (currentRoundCard) {
+                            currentRoundCard.complete('done', stepSummaryTitle, stepDurMs);
+                        }
+                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                            currentTurnUIRecord.assistant.rounds.push({
+                                round: totalDisplayStep,
+                                status: 'done',
+                                title: stepSummaryTitle,
+                                durationMs: stepDurMs,
+                                digest: digestEntry ? digestEntry.digest : '',
+                                thinking: roundReasoning ? roundReasoning.slice(0, 8000) : '',
+                                note: cleanRoundContent || '',
+                                tools: roundToolRecords
+                            });
+                            currentTurnUIRecord.assistant.elapsedSec = (performance.now() - startTime) / 1000;
+                        }
+                        turnTimelineObj.updateHeader({
+                            state: 'running',
+                            round: totalDisplayStep,
+                            filesCount: distinctSourceFilesRead.size,
+                            toolCalls: turnToolCallsCount,
+                            elapsedSec: (performance.now() - startTime) / 1000
+                        });
+                        saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
 
-                if (effectiveTurnMode !== 'chat' || isSecurityAuditTurn) {
-                    // Show active elaboration badge in Agentic mode while the backend prefill/encodes the tool output into KV cache
-                    const activeToolTargetContainer = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
-                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                    if (!procBadge) {
-                        procBadge = document.createElement('div');
-                        procBadge.className = 'tool-activity-block active tool-processing-badge';
-                        procBadge.id = 'tool-proc-indicator';
-                        activeToolTargetContainer.appendChild(procBadge);
-                    }
-                    procBadge.innerHTML = `
+                        if (roundNonDuplicateCount === 0) {
+                            consecutiveDuplicateRounds++;
+                            if (chatSearchBudgetReached && consecutiveDuplicateRounds >= 2) {
+                                console.warn('[Chat Search Budget] Model kept calling search after search budget reached; breaking cleanly to final synthesis.');
+                                chatHistory.length = preRoundHistoryLen;
+                                lastRoundContent = '';
+                                break;
+                            }
+                            if (consecutiveDuplicateRounds === 2) {
+                                // Prevent stacking identical duplicate pairs in chatHistory (which causes few-shot repetition lock!)
+                                chatHistory.length = preRoundHistoryLen;
+                                if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'tool') {
+                                    chatHistory[chatHistory.length - 1].content += isSecurityAuditTurn
+                                        ? '\n[CRITICAL LOOP WARNING: You repeated the exact same blocked call a second time. Pick a DIFFERENT uninspected production source file using read_file right now, or write your final answer immediately.]'
+                                        : '\n[CRITICAL LOOP WARNING: You repeated a blocked or capped tool call. Stop calling tools immediately and write your complete final response to the user now.]';
+                                }
+                            } else if (consecutiveDuplicateRounds >= 3) {
+                                console.warn('[Tool Loop Breaker] 3 consecutive duplicate tool rounds detected; rolling back duplicate and breaking to synthesis.');
+                                chatHistory.length = preRoundHistoryLen;
+                                lastRoundContent = '';
+                                break;
+                            }
+                        } else {
+                            consecutiveDuplicateRounds = 0;
+                        }
+
+                        const toolExecEndTime = performance.now();
+                        turnToolTimeMs += Math.max(0, toolExecEndTime - toolExecStartTime);
+
+                        if (effectiveTurnMode !== 'chat' || isSecurityAuditTurn) {
+                            // Show active elaboration badge in Agentic mode while the backend prefill/encodes the tool output into KV cache
+                            const activeToolTargetContainer = (reasoningContent && !isReasoningDone) ? reasoningContent : mainContent;
+                            let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                            if (!procBadge) {
+                                procBadge = document.createElement('div');
+                                procBadge.className = 'tool-activity-block active tool-processing-badge';
+                                procBadge.id = 'tool-proc-indicator';
+                                activeToolTargetContainer.appendChild(procBadge);
+                            }
+                            procBadge.innerHTML = `
                         <span class="thinking-spinner">progress_activity</span>
                         <span class="tool-action-label">Encoding tool output &amp; elaborating response</span>
                         <div class="elaboration-dots"><span></span><span></span><span></span></div>
                     `;
-                } else if (turnTimelineObj && turnTimelineObj.labelEl && (turnTimelineObj.hasThinking || turnTimelineObj.substantiveToolsCount > 0)) {
-                    turnTimelineObj.labelEl.textContent = 'Thinking...';
-                }
-                messagesContainer.scrollTo({
-                    top: messagesContainer.scrollHeight,
-                    behavior: 'smooth'
-                });
-
-                continue;
-            }
-
-            // Mid-Audit Scratchpad / Progress Note Continuation Gate:
-            // Prevent stopping after a text-only scratchpad note or announced next step (e.g., 150 tokens with 0 <tool_call> tags after reading only 2 files!)
-            if (isSecurityAuditTurn && turnToolCallsCount > 0 && round < maxRounds - 1 && auditMidProgressNudges < 5) {
-                const trimmedAuditOut = stripToolCallsFromText(roundContent).trim();
-                const announcesNextToolStep = /(?:next,?\s+(?:i\s+will|i['’]ll|let['’]?s|let\s+me)|now\s+(?:let['’]?s|let\s+me|i\s+will|i['’]ll)|let\s+me\s+(?:now\s+)?(?:read|inspect|check|examine|grep|trace|look\s+at|move\s+(?:on\s+)?to|continue|proceed)|i\s+(?:will\s+now|need\s+to|should\s+now|must\s+now)\s+(?:read|inspect|check|examine|grep|trace))/i.test(trimmedAuditOut);
-                const hasFinalReportSections = /(?:summary\s+matrix|executive\s+summary|remediation|##\s+\d*\.?\s*(?:findings|vulnerabilit))/i.test(trimmedAuditOut) && /```/.test(trimmedAuditOut);
-                const looksLikeMidAuditNote = announcesNextToolStep ||
-                                              (trimmedAuditOut.length < 1400 && !hasFinalReportSections) ||
-                                              (distinctSourceFilesRead.size < 4 && !hasFinalReportSections);
-                if (looksLikeMidAuditNote) {
-                    auditMidProgressNudges++;
-                    console.log(`[Audit Progress Continuation] Model emitted text-only mid-audit note (${trimmedAuditOut.length} chars, filesRead=${distinctSourceFilesRead.size}, nudge=${auditMidProgressNudges}/5); resuming tool execution...`);
-                    if (currentRoundCard) {
-                        if (trimmedAuditOut.length > 0) currentRoundCard.setNote(trimmedAuditOut);
-                        currentRoundCard.complete('gate', `Progress note (${distinctSourceFilesRead.size} files read) — continuing inspection`, performance.now() - roundStartTime);
-                    }
-                    mainContent.innerHTML = '';
-                    if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                        currentTurnUIRecord.assistant.rounds.push({
-                            round: totalDisplayStep,
-                            status: 'gate',
-                            title: `Progress note (${distinctSourceFilesRead.size} files read)`,
-                            durationMs: performance.now() - roundStartTime,
-                            digest: '',
-                            thinking: roundReasoning ? roundReasoning.slice(0, 6000) : '',
-                            note: trimmedAuditOut,
-                            tools: []
+                        } else if (turnTimelineObj && turnTimelineObj.labelEl && (turnTimelineObj.hasThinking || turnTimelineObj.substantiveToolsCount > 0)) {
+                            turnTimelineObj.labelEl.textContent = 'Thinking...';
+                        }
+                        messagesContainer.scrollTo({
+                            top: messagesContainer.scrollHeight,
+                            behavior: 'smooth'
                         });
+
+                        continue;
                     }
-                    if (trimmedAuditOut.length > 0) {
-                        chatHistory.push({
-                            role: 'assistant',
-                            content: trimmedAuditOut,
-                            reasoning_content: roundReasoning || undefined
-                        });
-                    }
-                    chatHistory.push({
-                        role: 'user',
-                        content:
-                            '[Audit Continuation — Tools Active]\n' +
-                            'Good progress note, but you did not include a `<tool_call>` tag and the codebase audit is not yet complete. ' +
-                            'Emit your next `<tool_call>` (`read_file` or `execute_command`) immediately to continue inspecting all remaining entrypoints, routes, helpers, and callers across the codebase. ' +
-                            'Do NOT stop with text-only updates — only write the complete final Markdown report (with Summary Matrix, exact `file#Lstart-Lend` citations, and verbatim code blocks) once all phases and mandatory pre-report `grep` + `read_file` checks are finished.'
-                    });
-                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                    if (!procBadge) {
-                        procBadge = document.createElement('div');
-                        procBadge.className = 'tool-activity-block active tool-processing-badge';
-                        procBadge.id = 'tool-proc-indicator';
-                        mainContent.appendChild(procBadge);
-                    }
-                    procBadge.innerHTML = `
+
+                    // Mid-Audit Scratchpad / Progress Note Continuation Gate:
+                    // Prevent stopping after a text-only scratchpad note or announced next step (e.g., 150 tokens with 0 <tool_call> tags after reading only 2 files!)
+                    if (isSecurityAuditTurn && turnToolCallsCount > 0 && round < maxRounds - 1 && auditMidProgressNudges < 5) {
+                        const trimmedAuditOut = stripToolCallsFromText(roundContent).trim();
+                        const announcesNextToolStep = /(?:next,?\s+(?:i\s+will|i['’]ll|let['’]?s|let\s+me)|now\s+(?:let['’]?s|let\s+me|i\s+will|i['’]ll)|let\s+me\s+(?:now\s+)?(?:read|inspect|check|examine|grep|trace|look\s+at|move\s+(?:on\s+)?to|continue|proceed)|i\s+(?:will\s+now|need\s+to|should\s+now|must\s+now)\s+(?:read|inspect|check|examine|grep|trace))/i.test(trimmedAuditOut);
+                        const hasFinalReportSections = /(?:summary\s+matrix|executive\s+summary|remediation|##\s+\d*\.?\s*(?:findings|vulnerabilit))/i.test(trimmedAuditOut) && /```/.test(trimmedAuditOut);
+                        const looksLikeMidAuditNote = announcesNextToolStep ||
+                            (trimmedAuditOut.length < 1400 && !hasFinalReportSections) ||
+                            (distinctSourceFilesRead.size < 4 && !hasFinalReportSections);
+                        if (looksLikeMidAuditNote) {
+                            auditMidProgressNudges++;
+                            console.log(`[Audit Progress Continuation] Model emitted text-only mid-audit note (${trimmedAuditOut.length} chars, filesRead=${distinctSourceFilesRead.size}, nudge=${auditMidProgressNudges}/5); resuming tool execution...`);
+                            if (currentRoundCard) {
+                                if (trimmedAuditOut.length > 0) currentRoundCard.setNote(trimmedAuditOut);
+                                currentRoundCard.complete('gate', `Progress note (${distinctSourceFilesRead.size} files read) — continuing inspection`, performance.now() - roundStartTime);
+                            }
+                            mainContent.innerHTML = '';
+                            if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                                currentTurnUIRecord.assistant.rounds.push({
+                                    round: totalDisplayStep,
+                                    status: 'gate',
+                                    title: `Progress note (${distinctSourceFilesRead.size} files read)`,
+                                    durationMs: performance.now() - roundStartTime,
+                                    digest: '',
+                                    thinking: roundReasoning ? roundReasoning.slice(0, 6000) : '',
+                                    note: trimmedAuditOut,
+                                    tools: []
+                                });
+                            }
+                            if (trimmedAuditOut.length > 0) {
+                                chatHistory.push({
+                                    role: 'assistant',
+                                    content: trimmedAuditOut,
+                                    reasoning_content: roundReasoning || undefined
+                                });
+                            }
+                            chatHistory.push({
+                                role: 'user',
+                                content:
+                                    '[Audit Continuation — Tools Active]\n' +
+                                    'Good progress note, but you did not include a `<tool_call>` tag and the codebase audit is not yet complete. ' +
+                                    'Emit your next `<tool_call>` (`read_file` or `execute_command`) immediately to continue inspecting all remaining entrypoints, routes, helpers, and callers across the codebase. ' +
+                                    'Do NOT stop with text-only updates — only write the complete final Markdown report (with Summary Matrix, exact `file#Lstart-Lend` citations, and verbatim code blocks) once all phases and mandatory pre-report `grep` + `read_file` checks are finished.'
+                            });
+                            saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                            let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                            if (!procBadge) {
+                                procBadge = document.createElement('div');
+                                procBadge.className = 'tool-activity-block active tool-processing-badge';
+                                procBadge.id = 'tool-proc-indicator';
+                                mainContent.appendChild(procBadge);
+                            }
+                            procBadge.innerHTML = `
                         <span class="thinking-spinner">progress_activity</span>
                         <span class="tool-action-label">Continuing codebase security audit (${distinctSourceFilesRead.size} source files inspected)...</span>
                         <div class="elaboration-dots"><span></span><span></span><span></span></div>
                     `;
-                    messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
-                    continue;
-                }
-            }
-
-            // Universal Round-1 Unfulfilled Tool-Action Promise Gate (Chat & Agentic modes, Thinking ON or OFF):
-            // If the model announces "Let me check your repo!" / "I'll take a look right now!" with 0 <tool_call> tags,
-            // intercept before saving to chatHistory and immediately trigger the actual <tool_call>!
-            if (allowClientToolExecThisRound && validToolCalls.length === 0 && turnToolCallsCount === 0 &&
-                !unfulfilledToolPromiseRetried && round < maxRounds) {
-                const strippedPromise = stripToolCallsFromText(roundContent).replace(/\[\[minnie:[a-z_]+\]\]/gi, '').trim();
-                const promisesToolAction =
-                    strippedPromise.length > 0 && strippedPromise.length < 380 &&
-                    !strippedPromise.includes('```') &&
-                    !/^\s*[-*]\s+/m.test(strippedPromise) &&
-                    /(?:let\s+me\s+|let['’]?s\s+fix\s+that[\s\S]{0,60}?(?:going\s+to\s+|open\b|check\b)\s*|i['’]?ll\s+(?:go\s+ahead\s+and\s+)?|i\s+will\s+(?:go\s+ahead\s+and\s+)?|i\s+am\s+(?:actually\s+)?going\s+to\s+|going\s+to\s+|allow\s+me\s+to\s+)(?:actually\s+)?(?:go\s+)?(?:take\s+a\s+(?:quick\s+)?(?:look|peek)|check(?:\s+out)?|open|fetch|search|look\s+(?:at|into|up)|inspect|read|examine)\b/i.test(strippedPromise);
-
-                if (promisesToolAction) {
-                    unfulfilledToolPromiseRetried = true;
-                    // Find any explicit http(s) URL in current prompt or recent user messages to anchor fetch_url
-                    let recentUrlHint = '';
-                    const urlRx = /https?:\/\/[^\s<>"')`]+/i;
-                    const curUrlMatch = String(text || '').match(urlRx);
-                    if (curUrlMatch) {
-                        recentUrlHint = curUrlMatch[0].replace(/[.,;!?]+$/, '');
-                    } else {
-                        for (let hi = chatHistory.length - 1; hi >= Math.max(0, chatHistory.length - 12); hi--) {
-                            if (chatHistory[hi] && chatHistory[hi].role === 'user' && typeof chatHistory[hi].content === 'string') {
-                                const hm = chatHistory[hi].content.match(urlRx);
-                                if (hm) {
-                                    recentUrlHint = hm[0].replace(/[.,;!?]+$/, '');
-                                    break;
-                                }
-                            }
+                            messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                            continue;
                         }
                     }
-                    console.log('[Unfulfilled Tool-Promise Gate] Model promised tool action without emitting <tool_call>; forcing immediate tool invocation...', { recentUrlHint });
-                    if (currentRoundCard) currentRoundCard.card.remove();
-                    totalDisplayStep = Math.max(0, totalDisplayStep - 1);
-                    mainContent.innerHTML = '';
+
+                    // Universal Round-1 Unfulfilled Tool-Action Promise Gate (Chat & Agentic modes, Thinking ON or OFF):
+                    // If the model announces "Let me check your repo!" / "I'll take a look right now!" with 0 <tool_call> tags,
+                    // intercept before saving to chatHistory and immediately trigger the actual <tool_call>!
+                    if (allowClientToolExecThisRound && validToolCalls.length === 0 && turnToolCallsCount === 0 &&
+                        !unfulfilledToolPromiseRetried && round < maxRounds) {
+                        const strippedPromise = stripToolCallsFromText(roundContent).replace(/\[\[minnie:[a-z_]+\]\]/gi, '').trim();
+                        const promisesToolAction =
+                            strippedPromise.length > 0 && strippedPromise.length < 380 &&
+                            !strippedPromise.includes('```') &&
+                            !/^\s*[-*]\s+/m.test(strippedPromise) &&
+                            /(?:let\s+me\s+|let['’]?s\s+fix\s+that[\s\S]{0,60}?(?:going\s+to\s+|open\b|check\b)\s*|i['’]?ll\s+(?:go\s+ahead\s+and\s+)?|i\s+will\s+(?:go\s+ahead\s+and\s+)?|i\s+am\s+(?:actually\s+)?going\s+to\s+|going\s+to\s+|allow\s+me\s+to\s+)(?:actually\s+)?(?:go\s+)?(?:take\s+a\s+(?:quick\s+)?(?:look|peek)|check(?:\s+out)?|open|fetch|search|look\s+(?:at|into|up)|inspect|read|examine)\b/i.test(strippedPromise);
+
+                        if (promisesToolAction) {
+                            unfulfilledToolPromiseRetried = true;
+                            // Find any explicit http(s) URL in current prompt or recent user messages to anchor fetch_url
+                            let recentUrlHint = '';
+                            const urlRx = /https?:\/\/[^\s<>"')`]+/i;
+                            const curUrlMatch = String(text || '').match(urlRx);
+                            if (curUrlMatch) {
+                                recentUrlHint = curUrlMatch[0].replace(/[.,;!?]+$/, '');
+                            } else {
+                                for (let hi = chatHistory.length - 1; hi >= Math.max(0, chatHistory.length - 12); hi--) {
+                                    if (chatHistory[hi] && chatHistory[hi].role === 'user' && typeof chatHistory[hi].content === 'string') {
+                                        const hm = chatHistory[hi].content.match(urlRx);
+                                        if (hm) {
+                                            recentUrlHint = hm[0].replace(/[.,;!?]+$/, '');
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            console.log('[Unfulfilled Tool-Promise Gate] Model promised tool action without emitting <tool_call>; forcing immediate tool invocation...', { recentUrlHint });
+                            if (currentRoundCard) currentRoundCard.card.remove();
+                            totalDisplayStep = Math.max(0, totalDisplayStep - 1);
+                            mainContent.innerHTML = '';
+
+                            chatHistory.push({
+                                role: 'assistant',
+                                content: roundContent,
+                                reasoning_content: roundReasoning || undefined
+                            });
+                            const toolHint = recentUrlHint
+                                ? `invoke \`fetch_url\` on \`${recentUrlHint}\` right now using a \`<tool_call>\` XML block`
+                                : `emit the actual \`<tool_call>\` XML block (\`fetch_url\`, \`web_search\`, or \`read_file\`) right now`;
+                            chatHistory.push({
+                                role: 'user',
+                                content: `[System Tool Reminder: You just replied "${strippedPromise.slice(0, 120)}" without emitting any <tool_call> tag! Do NOT reply with another promise — ${toolHint}: <tool_call>{"name": "${recentUrlHint ? 'fetch_url' : 'web_search'}", "arguments": ${recentUrlHint ? JSON.stringify({ url: recentUrlHint }) : '{"query": "..."}'}} </tool_call>]`
+                            });
+
+                            let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                            if (!procBadge) {
+                                procBadge = document.createElement('div');
+                                procBadge.className = 'tool-activity-block active tool-processing-badge';
+                                procBadge.id = 'tool-proc-indicator';
+                                mainContent.appendChild(procBadge);
+                            }
+                            procBadge.innerHTML = `
+                        <span class="thinking-spinner">progress_activity</span>
+                        <span class="tool-action-label">Fetching &amp; inspecting requested resource...</span>
+                        <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                    `;
+                            messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                            continue;
+                        }
+                    }
+
+                    // If the model in synthesis generated an unfulfilled preamble after tool/search execution:
+                    const isUnfulfilledPreamble = !(zdbSettings && zdbSettings.enabled) && !turnZdbMetadata && (
+                        (turnRetrievedDocs.length > 0 || turnExecutedSearch || turnToolCallsCount > 0) &&
+                        roundContent.trim().length < 220 &&
+                        /(?:found it|got it|let me|i'll|i will|going to|one moment|allow me to)\s+(?:fetch|search|check|look|find|get|analyze|inspect|examine|review|audit|read|explore|investigate|assess|dive)\b/i.test(roundContent)
+                    );
+
+                    if (isUnfulfilledPreamble && round < maxRounds - 1) {
+                        console.log('[Agentic Auto-Continuation] Model generated incomplete preamble or truncated header; prompting completion...');
+                        chatHistory.push({
+                            role: 'assistant',
+                            content: roundContent
+                        });
+                        const continuationPrompt = (turnRetrievedDocs.length > 0 || turnExecutedSearch)
+                            ? 'Please provide the answer directly based on the search results above.'
+                            : 'Please provide the complete answer to my question.';
+                        chatHistory.push({
+                            role: 'user',
+                            content: continuationPrompt
+                        });
+                        let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                        if (!procBadge) {
+                            procBadge = document.createElement('div');
+                            procBadge.className = 'tool-activity-block active tool-processing-badge';
+                            procBadge.id = 'tool-proc-indicator';
+                            mainContent.appendChild(procBadge);
+                        }
+                        procBadge.innerHTML = `
+                    <span class="thinking-spinner">progress_activity</span>
+                    <span class="tool-action-label">Synthesizing full answer from results</span>
+                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                `;
+                        messagesContainer.scrollTo({
+                            top: messagesContainer.scrollHeight,
+                            behavior: 'smooth'
+                        });
+                        continue;
+                    }
+
+                    // Recovery when a <tool_call> (or short preamble before a tool call) was cut off mid-stream by physical KV context limit (finish_reason === 'length')
+                    if (allowClientToolExecThisRound && roundFinishReason === 'length' && validToolCalls.length === 0 && round < maxRounds - 1 &&
+                        (/<\s*tool_call\b/i.test(rawRoundContent) || stripToolCallsFromText(roundContent).trim().length < 150)) {
+                        console.warn('[Agentic Context Recovery] Tool call or preamble hit physical KV limit mid-stream; compacting context and continuing...');
+                        const cleanPartial = stripToolCallsFromText(roundContent);
+                        if (currentRoundCard) {
+                            if (cleanPartial.trim().length > 0) currentRoundCard.setNote(cleanPartial);
+                            currentRoundCard.complete('gate', 'Context window limit reached — compacting & continuing', performance.now() - roundStartTime);
+                        }
+                        mainContent.innerHTML = '';
+                        if (cleanPartial.trim().length > 0) {
+                            chatHistory.push({
+                                role: 'assistant',
+                                content: cleanPartial,
+                                reasoning_content: roundReasoning || undefined
+                            });
+                        }
+                        chatHistory.push({
+                            role: 'user',
+                            content: '[Context Window Limit Reached Mid-Step] Your previous tool call or output hit the physical KV cache limit and was cut off before completing. Older history will now be compacted automatically — please re-issue your tool call concisely, or if your verification is complete, write your final report directly as chat Markdown (never wrap the report inside write_file or <tool_call>).'
+                        });
+                        saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                        let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                        if (!procBadge) {
+                            procBadge = document.createElement('div');
+                            procBadge.className = 'tool-activity-block active tool-processing-badge';
+                            procBadge.id = 'tool-proc-indicator';
+                            mainContent.appendChild(procBadge);
+                        }
+                        procBadge.innerHTML = `
+                    <span class="thinking-spinner">progress_activity</span>
+                    <span class="tool-action-label">Compacting KV context &amp; resuming step...</span>
+                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                `;
+                        messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                        continue;
+                    }
+
+                    // Mandatory Pre-Report Caller-Trace & Verbatim Re-Read Gate (when model stops tool calls early before running caller grep + targeted line re-reads)
+                    const didRecentCallerGrep = (round - lastCallerGrepRound) <= 8;
+                    const didRecentTargetedReRead = (round - lastTargetedReReadRound) <= 6;
+                    if (isSecurityAuditTurn && !preReportAuditGateDone && turnToolCallsCount > 0 &&
+                        roundContent.trim().length > 150 && (!didRecentCallerGrep || !didRecentTargetedReRead)) {
+                        preReportAuditGateDone = true;
+                        turnExecutedToolRounds.clear();
+                        console.log(`[Pre-Report Audit Gate] Triggering mandatory caller-trace grep & verbatim start_line..end_line re-read pass (recentGrep=${didRecentCallerGrep}, recentReRead=${didRecentTargetedReRead})...`);
+                        const condensedGateDraft = roundContent.length > 2400
+                            ? (roundContent.slice(0, 1200) + '\n[... Draft condensed pending mandatory caller-trace & verbatim re-read ...]\n' + roundContent.slice(-800))
+                            : roundContent;
+                        if (currentRoundCard) {
+                            currentRoundCard.setNote(condensedGateDraft);
+                            currentRoundCard.complete('gate', 'Pre-Report Verification Gate (caller grep + verbatim re-read)', performance.now() - roundStartTime);
+                        }
+                        if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
+                            currentTurnUIRecord.assistant.rounds.push({
+                                round: totalDisplayStep,
+                                status: 'gate',
+                                title: 'Pre-Report Verification Gate (caller grep + verbatim re-read)',
+                                durationMs: performance.now() - roundStartTime,
+                                digest: '',
+                                thinking: roundReasoning ? roundReasoning.slice(0, 6000) : '',
+                                note: condensedGateDraft,
+                                tools: []
+                            });
+                        }
+                        chatHistory.push({
+                            role: 'assistant',
+                            content: condensedGateDraft,
+                            reasoning_content: roundReasoning || undefined
+                        });
+                        chatHistory.push({
+                            role: 'user',
+                            content:
+                                '[Mandatory Pre-Report Verification Step — Tools Active]\n' +
+                                'Before finalizing this report, execute BOTH mandatory verification checks using your tools right now:\n' +
+                                '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across production source directories (`src/`, `web/`, `src/main/`, etc.) via `execute_command` to list every caller. If 0 production callers exist, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY production caller to check whether any caller passes unvalidated or unverified input!\n' +
+                                '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!\n' +
+                                'After running those `grep` and `read_file` checks, output your complete, verified final security report.'
+                        });
+                        if (round + 16 > maxRounds) {
+                            maxRounds = round + 16;
+                        }
+                        saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                        mainContent.innerHTML = '';
+                        const gateBadge = document.createElement('div');
+                        gateBadge.className = 'tool-activity-block active tool-processing-badge';
+                        gateBadge.id = 'tool-proc-indicator';
+                        gateBadge.innerHTML = `
+                    <span class="thinking-spinner">progress_activity</span>
+                    <span class="tool-action-label">🔍 Running mandatory caller-trace (grep) &amp; verbatim code re-read...</span>
+                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
+                `;
+                        mainContent.appendChild(gateBadge);
+                        messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                        continue;
+                    }
+
+                    if ((!roundContent || roundContent.trim().length === 0) && turnToolCallsCount === 0 && !emptyReplyRetried && round < maxRounds) {
+                        emptyReplyRetried = true;
+                        console.warn('[Empty Reply Guard] Model returned 0 visible characters on round', round, '— retrying cleanly...');
+                        if (currentRoundCard) currentRoundCard.card.remove();
+                        totalDisplayStep = Math.max(0, totalDisplayStep - 1);
+                        mainContent.innerHTML = '';
+                        continue;
+                    }
+
+                    if (turnFallbackMinnieExpr && roundContent && roundContent.trim().length > 0 &&
+                        window.MinnieAvatar && window.MinnieAvatar.extractInlineExpressions(roundContent).length === 0) {
+                        roundContent = `[[minnie:${turnFallbackMinnieExpr}]] ` + roundContent.trimStart();
+                        lastRoundContent = roundContent;
+                        renderMarkdownContent(roundContent, mainContent);
+                    }
 
                     chatHistory.push({
                         role: 'assistant',
                         content: roundContent,
                         reasoning_content: roundReasoning || undefined
                     });
-                    const toolHint = recentUrlHint
-                        ? `invoke \`fetch_url\` on \`${recentUrlHint}\` right now using a \`<tool_call>\` XML block`
-                        : `emit the actual \`<tool_call>\` XML block (\`fetch_url\`, \`web_search\`, or \`read_file\`) right now`;
-                    chatHistory.push({
-                        role: 'user',
-                        content: `[System Tool Reminder: You just replied "${strippedPromise.slice(0, 120)}" without emitting any <tool_call> tag! Do NOT reply with another promise — ${toolHint}: <tool_call>{"name": "${recentUrlHint ? 'fetch_url' : 'web_search'}", "arguments": ${recentUrlHint ? JSON.stringify({ url: recentUrlHint }) : '{"query": "..."}'}} </tool_call>]`
-                    });
 
-                    let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                    if (!procBadge) {
-                        procBadge = document.createElement('div');
-                        procBadge.className = 'tool-activity-block active tool-processing-badge';
-                        procBadge.id = 'tool-proc-indicator';
-                        mainContent.appendChild(procBadge);
-                    }
-                    procBadge.innerHTML = `
-                        <span class="thinking-spinner">progress_activity</span>
-                        <span class="tool-action-label">Fetching &amp; inspecting requested resource...</span>
-                        <div class="elaboration-dots"><span></span><span></span><span></span></div>
-                    `;
-                    messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
-                    continue;
-                }
-            }
+                    // --- Turn Media & Preview Detection ---
+                    let turnMediaDoc = null;
+                    const isWebEnabled = webRetrievalEnabled ? webRetrievalEnabled.checked : true;
+                    const canPlayMedia = (agenticSettings.fastMediaSearch !== false) && (agenticSettings.tools['youtube_search'] !== false) && isWebEnabled;
 
-            // If the model in synthesis generated an unfulfilled preamble after tool/search execution:
-            const isUnfulfilledPreamble = !(zdbSettings && zdbSettings.enabled) && !turnZdbMetadata && (
-                (turnRetrievedDocs.length > 0 || turnExecutedSearch || turnToolCallsCount > 0) &&
-                roundContent.trim().length < 220 &&
-                /(?:found it|got it|let me|i'll|i will|going to|one moment|allow me to)\s+(?:fetch|search|check|look|find|get|analyze|inspect|examine|review|audit|read|explore|investigate|assess|dive)\b/i.test(roundContent)
-            );
+                    if (canPlayMedia) {
+                        // 1. Check all turnRetrievedDocs from this turn
+                        for (let i = turnRetrievedDocs.length - 1; i >= 0; i--) {
+                            const d = turnRetrievedDocs[i];
+                            if (!d) continue;
+                            if (d.html && (d.html.includes('youtube-nocookie.com/embed') || d.html.includes('youtube.com/iframe_api') || d.html.includes('<video') || d.html.includes('<audio'))) {
+                                turnMediaDoc = d;
+                                break;
+                            }
+                            if (d.url && (d.url.includes('watch?v=') || d.url.includes('youtu.be') || d.url.includes('youtube.com/embed'))) {
+                                const m = d.url.match(/(?:watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/i);
+                                if (m) {
+                                    turnMediaDoc = {
+                                        id: 'yt_' + m[1],
+                                        url: `https://www.youtube.com/watch?v=${m[1]}`,
+                                        title: d.title || 'YouTube Video',
+                                        html: createYouTubePlayerHtml(m[1], d.title || 'YouTube Video'),
+                                        snippet: 'Interactive YouTube Player'
+                                    };
+                                    addRetrievedDocument(turnMediaDoc);
+                                    break;
+                                }
+                            }
+                        }
 
-            if (isUnfulfilledPreamble && round < maxRounds - 1) {
-                console.log('[Agentic Auto-Continuation] Model generated incomplete preamble or truncated header; prompting completion...');
-                chatHistory.push({
-                    role: 'assistant',
-                    content: roundContent
-                });
-                const continuationPrompt = (turnRetrievedDocs.length > 0 || turnExecutedSearch)
-                    ? 'Please provide the answer directly based on the search results above.'
-                    : 'Please provide the complete answer to my question.';
-                chatHistory.push({
-                    role: 'user',
-                    content: continuationPrompt
-                });
-                let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                if (!procBadge) {
-                    procBadge = document.createElement('div');
-                    procBadge.className = 'tool-activity-block active tool-processing-badge';
-                    procBadge.id = 'tool-proc-indicator';
-                    mainContent.appendChild(procBadge);
-                }
-                procBadge.innerHTML = `
-                    <span class="thinking-spinner">progress_activity</span>
-                    <span class="tool-action-label">Synthesizing full answer from results</span>
-                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
-                `;
-                messagesContainer.scrollTo({
-                    top: messagesContainer.scrollHeight,
-                    behavior: 'smooth'
-                });
-                continue;
-            }
+                        // 2. If not found in turnRetrievedDocs, check tool outputs ONLY from THIS turn (in reverse order)
+                        if (!turnMediaDoc) {
+                            const currentTurnToolOutputs = chatHistory.slice(turnHistoryStartIndex).filter(m => m.role === 'tool');
+                            for (let i = currentTurnToolOutputs.length - 1; i >= 0; i--) {
+                                const content = currentTurnToolOutputs[i].content || '';
+                                const ytMatch = content.match(/(?:https?:\/\/)?(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/i);
+                                if (ytMatch) {
+                                    const videoId = ytMatch[1];
+                                    const ytHtml = createYouTubePlayerHtml(videoId, 'YouTube Video');
+                                    turnMediaDoc = {
+                                        id: 'yt_' + videoId,
+                                        url: `https://www.youtube.com/watch?v=${videoId}`,
+                                        title: 'YouTube Video',
+                                        html: ytHtml,
+                                        snippet: 'Interactive YouTube Player'
+                                    };
+                                    addRetrievedDocument(turnMediaDoc);
+                                    break;
+                                }
+                            }
+                        }
 
-            // Recovery when a <tool_call> (or short preamble before a tool call) was cut off mid-stream by physical KV context limit (finish_reason === 'length')
-            if (allowClientToolExecThisRound && roundFinishReason === 'length' && validToolCalls.length === 0 && round < maxRounds - 1 &&
-                (/<\s*tool_call\b/i.test(rawRoundContent) || stripToolCallsFromText(roundContent).trim().length < 150))
-            {
-                console.warn('[Agentic Context Recovery] Tool call or preamble hit physical KV limit mid-stream; compacting context and continuing...');
-                const cleanPartial = stripToolCallsFromText(roundContent);
-                if (currentRoundCard) {
-                    if (cleanPartial.trim().length > 0) currentRoundCard.setNote(cleanPartial);
-                    currentRoundCard.complete('gate', 'Context window limit reached — compacting & continuing', performance.now() - roundStartTime);
-                }
-                mainContent.innerHTML = '';
-                if (cleanPartial.trim().length > 0) {
-                    chatHistory.push({
-                        role: 'assistant',
-                        content: cleanPartial,
-                        reasoning_content: roundReasoning || undefined
-                    });
-                }
-                chatHistory.push({
-                    role: 'user',
-                    content: '[Context Window Limit Reached Mid-Step] Your previous tool call or output hit the physical KV cache limit and was cut off before completing. Older history will now be compacted automatically — please re-issue your tool call concisely, or if your verification is complete, write your final report directly as chat Markdown (never wrap the report inside write_file or <tool_call>).'
-                });
-                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-                let procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                if (!procBadge) {
-                    procBadge = document.createElement('div');
-                    procBadge.className = 'tool-activity-block active tool-processing-badge';
-                    procBadge.id = 'tool-proc-indicator';
-                    mainContent.appendChild(procBadge);
-                }
-                procBadge.innerHTML = `
-                    <span class="thinking-spinner">progress_activity</span>
-                    <span class="tool-action-label">Compacting KV context &amp; resuming step...</span>
-                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
-                `;
-                messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
-                continue;
-            }
-
-            // Mandatory Pre-Report Caller-Trace & Verbatim Re-Read Gate (when model stops tool calls early before running caller grep + targeted line re-reads)
-            const didRecentCallerGrep = (round - lastCallerGrepRound) <= 8;
-            const didRecentTargetedReRead = (round - lastTargetedReReadRound) <= 6;
-            if (isSecurityAuditTurn && !preReportAuditGateDone && turnToolCallsCount > 0 &&
-                roundContent.trim().length > 150 && (!didRecentCallerGrep || !didRecentTargetedReRead))
-            {
-                preReportAuditGateDone = true;
-                turnExecutedToolRounds.clear();
-                console.log(`[Pre-Report Audit Gate] Triggering mandatory caller-trace grep & verbatim start_line..end_line re-read pass (recentGrep=${didRecentCallerGrep}, recentReRead=${didRecentTargetedReRead})...`);
-                const condensedGateDraft = roundContent.length > 2400
-                    ? (roundContent.slice(0, 1200) + '\n[... Draft condensed pending mandatory caller-trace & verbatim re-read ...]\n' + roundContent.slice(-800))
-                    : roundContent;
-                if (currentRoundCard) {
-                    currentRoundCard.setNote(condensedGateDraft);
-                    currentRoundCard.complete('gate', 'Pre-Report Verification Gate (caller grep + verbatim re-read)', performance.now() - roundStartTime);
-                }
-                if (currentTurnUIRecord && currentTurnUIRecord.assistant) {
-                    currentTurnUIRecord.assistant.rounds.push({
-                        round: totalDisplayStep,
-                        status: 'gate',
-                        title: 'Pre-Report Verification Gate (caller grep + verbatim re-read)',
-                        durationMs: performance.now() - roundStartTime,
-                        digest: '',
-                        thinking: roundReasoning ? roundReasoning.slice(0, 6000) : '',
-                        note: condensedGateDraft,
-                        tools: []
-                    });
-                }
-                chatHistory.push({
-                    role: 'assistant',
-                    content: condensedGateDraft,
-                    reasoning_content: roundReasoning || undefined
-                });
-                chatHistory.push({
-                    role: 'user',
-                    content:
-                        '[Mandatory Pre-Report Verification Step — Tools Active]\n' +
-                        'Before finalizing this report, execute BOTH mandatory verification checks using your tools right now:\n' +
-                        '1. Mandatory Caller-Trace Rule: Before reporting any bug in a utility or service method (like `isSafeUri` or `PolicyService.evaluate`), run `grep -rn` across production source directories (`src/`, `web/`, `src/main/`, etc.) via `execute_command` to list every caller. If 0 production callers exist, drop it as dead code (never invent headers like `X-Forwarded-Target`). If multiple callers exist, call `read_file` on EVERY production caller to check whether any caller passes unvalidated or unverified input!\n' +
-                        '2. Mandatory Pre-Report Re-Read (Defeats Compaction Pseudo-Code): Right before writing the final report (after compaction), call `read_file` one last time on the exact `start_line`..`end_line` of EACH surviving finding and copy-paste the code verbatim — never reconstruct code blocks, method names (like `initialize()`), or statements (like `input.put("path", ...)`) from memory!\n' +
-                        'After running those `grep` and `read_file` checks, output your complete, verified final security report.'
-                });
-                if (round + 16 > maxRounds) {
-                    maxRounds = round + 16;
-                }
-                saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-                mainContent.innerHTML = '';
-                const gateBadge = document.createElement('div');
-                gateBadge.className = 'tool-activity-block active tool-processing-badge';
-                gateBadge.id = 'tool-proc-indicator';
-                gateBadge.innerHTML = `
-                    <span class="thinking-spinner">progress_activity</span>
-                    <span class="tool-action-label">🔍 Running mandatory caller-trace (grep) &amp; verbatim code re-read...</span>
-                    <div class="elaboration-dots"><span></span><span></span><span></span></div>
-                `;
-                mainContent.appendChild(gateBadge);
-                messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
-                continue;
-            }
-
-            if ((!roundContent || roundContent.trim().length === 0) && turnToolCallsCount === 0 && !emptyReplyRetried && round < maxRounds) {
-                emptyReplyRetried = true;
-                console.warn('[Empty Reply Guard] Model returned 0 visible characters on round', round, '— retrying cleanly...');
-                if (currentRoundCard) currentRoundCard.card.remove();
-                totalDisplayStep = Math.max(0, totalDisplayStep - 1);
-                mainContent.innerHTML = '';
-                continue;
-            }
-
-            if (turnFallbackMinnieExpr && roundContent && roundContent.trim().length > 0 &&
-                window.MinnieAvatar && window.MinnieAvatar.extractInlineExpressions(roundContent).length === 0) {
-                roundContent = `[[minnie:${turnFallbackMinnieExpr}]] ` + roundContent.trimStart();
-                lastRoundContent = roundContent;
-                renderMarkdownContent(roundContent, mainContent);
-            }
-
-            chatHistory.push({
-                role: 'assistant',
-                content: roundContent,
-                reasoning_content: roundReasoning || undefined
-            });
-
-            // --- Turn Media & Preview Detection ---
-            let turnMediaDoc = null;
-            const isWebEnabled = webRetrievalEnabled ? webRetrievalEnabled.checked : true;
-            const canPlayMedia = (agenticSettings.fastMediaSearch !== false) && (agenticSettings.tools['youtube_search'] !== false) && isWebEnabled;
-
-            if (canPlayMedia) {
-                // 1. Check all turnRetrievedDocs from this turn
-                for (let i = turnRetrievedDocs.length - 1; i >= 0; i--) {
-                    const d = turnRetrievedDocs[i];
-                    if (!d) continue;
-                    if (d.html && (d.html.includes('youtube-nocookie.com/embed') || d.html.includes('youtube.com/iframe_api') || d.html.includes('<video') || d.html.includes('<audio'))) {
-                        turnMediaDoc = d;
-                        break;
-                    }
-                    if (d.url && (d.url.includes('watch?v=') || d.url.includes('youtu.be') || d.url.includes('youtube.com/embed'))) {
-                        const m = d.url.match(/(?:watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/i);
-                        if (m) {
-                            turnMediaDoc = {
-                                id: 'yt_' + m[1],
-                                url: `https://www.youtube.com/watch?v=${m[1]}`,
-                                title: d.title || 'YouTube Video',
-                                html: createYouTubePlayerHtml(m[1], d.title || 'YouTube Video'),
-                                snippet: 'Interactive YouTube Player'
-                            };
-                            addRetrievedDocument(turnMediaDoc);
-                            break;
+                        // 3. If not found in tool outputs, check the assistant response (roundContent)
+                        if (!turnMediaDoc) {
+                            const ytMatch = roundContent.match(/(?:https?:\/\/)?(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/i);
+                            if (ytMatch) {
+                                const videoId = ytMatch[1];
+                                const ytHtml = createYouTubePlayerHtml(videoId, 'YouTube Video');
+                                turnMediaDoc = {
+                                    id: 'yt_' + videoId,
+                                    url: `https://www.youtube.com/watch?v=${videoId}`,
+                                    title: 'YouTube Video',
+                                    html: ytHtml,
+                                    snippet: 'Interactive YouTube Player'
+                                };
+                                addRetrievedDocument(turnMediaDoc);
+                            }
                         }
                     }
-                }
 
-                // 2. If not found in turnRetrievedDocs, check tool outputs ONLY from THIS turn (in reverse order)
-                if (!turnMediaDoc) {
-                    const currentTurnToolOutputs = chatHistory.slice(turnHistoryStartIndex).filter(m => m.role === 'tool');
-                    for (let i = currentTurnToolOutputs.length - 1; i >= 0; i--) {
-                        const content = currentTurnToolOutputs[i].content || '';
-                        const ytMatch = content.match(/(?:https?:\/\/)?(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/i);
-                        if (ytMatch) {
-                            const videoId = ytMatch[1];
-                            const ytHtml = createYouTubePlayerHtml(videoId, 'YouTube Video');
-                            turnMediaDoc = {
-                                id: 'yt_' + videoId,
-                                url: `https://www.youtube.com/watch?v=${videoId}`,
-                                title: 'YouTube Video',
-                                html: ytHtml,
-                                snippet: 'Interactive YouTube Player'
-                            };
-                            addRetrievedDocument(turnMediaDoc);
-                            break;
+                    // 4. Check if turn generated an explicit HTML code block or web app (skip during security audits; defer if finish_reason === 'length' until Seamless Auto-Continuation completes!)
+                    const turnHtml = (isSecurityAuditTurn || roundFinishReason === 'length') ? null : getTurnHtmlCode(assistantMsgDiv, roundContent);
+
+                    if (turnMediaDoc && turnMediaDoc.html) {
+                        loadHtmlIntoPreview(turnMediaDoc.html, true);
+                    } else if (turnHtml && turnHtml.trim().length > 0 && shouldAllowMarkdownPreviewOverride(turnHtml)) {
+                        const is3dTurn = is3DContent(turnHtml);
+                        if (is3dTurn) window.lastUserPromptWas3D = true;
+                        loadHtmlIntoPreview(turnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
+                    }
+
+                    lastRoundContent = stripToolCallsFromText(roundContent, roundFinishReason === 'length');
+                    lastFinishReason = roundFinishReason;
+                    if (currentRoundCard) {
+                        const finalCardTitle = (turnToolCallsCount > 0 || totalDisplayStep > 1)
+                            ? 'Synthesized final response'
+                            : (roundReasoning ? 'Thought process' : 'Response ready');
+                        currentRoundCard.complete('done', finalCardTitle, performance.now() - roundStartTime);
+                        if (!roundReasoning && turnToolCallsCount === 0 && totalDisplayStep === 1) {
+                            // Pure 1-step non-thinking chat response: keep timeline hidden cleanly
+                            turnTimelineObj.details.style.display = 'none';
+                        } else if (!turnTimelineObj.isChatUi) {
+                            currentRoundCard.card.open = false;
                         }
                     }
+                    if (currentTurnUIRecord && currentTurnUIRecord.assistant && (roundReasoning || turnToolCallsCount > 0 || totalDisplayStep > 1)) {
+                        currentTurnUIRecord.assistant.rounds.push({
+                            round: totalDisplayStep,
+                            status: 'done',
+                            title: (turnToolCallsCount > 0 || totalDisplayStep > 1) ? 'Synthesized final response' : 'Thought process',
+                            durationMs: performance.now() - roundStartTime,
+                            digest: '',
+                            thinking: roundReasoning ? roundReasoning.slice(0, 8000) : '',
+                            note: '',
+                            tools: []
+                        });
+                    }
+                    break;
                 }
 
-                // 3. If not found in tool outputs, check the assistant response (roundContent)
-                if (!turnMediaDoc) {
-                    const ytMatch = roundContent.match(/(?:https?:\/\/)?(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/i);
-                    if (ytMatch) {
-                        const videoId = ytMatch[1];
-                        const ytHtml = createYouTubePlayerHtml(videoId, 'YouTube Video');
-                        turnMediaDoc = {
-                            id: 'yt_' + videoId,
-                            url: `https://www.youtube.com/watch?v=${videoId}`,
-                            title: 'YouTube Video',
-                            html: ytHtml,
-                            snippet: 'Interactive YouTube Player'
+                let ranPostRoundSynthesis = false;
+                const roundEndedAtLength = (lastFinishReason === 'length');
+
+                if ((!lastRoundContent || lastRoundContent.trim().length === 0) && turnToolCallsCount > 0) {
+                    ranPostRoundSynthesis = true;
+                    console.log('[Turn Synthesis Guard] Formulating final answer for user...');
+                    try {
+                        while (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' && (!chatHistory[chatHistory.length - 1].content || chatHistory[chatHistory.length - 1].content.trim().length === 0)) {
+                            chatHistory.pop();
+                        }
+                        const tempSynthIdx = chatHistory.length;
+                        chatHistory.push({
+                            role: 'user',
+                            content: 'Please provide your clear, user-facing final answer based on the tool results above. Do NOT call any more tools, do NOT output <tool_call> tags, and NEVER output internal R1/R30 ledger bullets or "[... characters truncated]" markers.'
+                        });
+                        const finalMessages = buildOptimizedMessagesPayload().filter(m => {
+                            const c = (m && typeof m.content === 'string') ? m.content : '';
+                            return !c.startsWith('[Session Fact Ledger');
+                        });
+                        chatHistory.splice(tempSynthIdx, 1);
+                        const finalPayload = {
+                            model: currentModelId || "deepseek-v4-flash",
+                            llm_provider: currentLlmProvider || "local",
+                            messages: finalMessages,
+                            max_tokens: turnMaxTokens,
+                            temperature: turnTemperature,
+                            repetition_penalty: turnRepPenalty,
+                            ...turnExtraSampling,
+                            stream: true,
+                            enable_thinking: false,
+                            thinking: {
+                                type: "disabled",
+                                budget_tokens: 0
+                            },
+                            max_thinking_tokens: 0,
+                            reasoning_effort: "none",
+                            enable_spec: speculativeSettings.enableMtp,
+                            enable_mtp: speculativeSettings.enableMtp,
+                            mtp: speculativeSettings.enableMtp,
+                            mtp_k: speculativeSettings.mtpK,
+                            enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                            tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                            tree_nodes: speculativeSettings.treeNodes,
+                            tools: [],
+                            mode: effectiveTurnMode,
+                            operational_mode: effectiveTurnMode,
+                            intent_gating: (effectiveTurnMode === 'chat'),
+                            synthesis_only: true,
+                            client_tool_execution: true
                         };
-                        addRetrievedDocument(turnMediaDoc);
-                    }
-                }
-            }
-
-            // 4. Check if turn generated an explicit HTML code block or web app (skip during security audits; defer if finish_reason === 'length' until Seamless Auto-Continuation completes!)
-            const turnHtml = (isSecurityAuditTurn || roundFinishReason === 'length') ? null : getTurnHtmlCode(assistantMsgDiv, roundContent);
-
-            if (turnMediaDoc && turnMediaDoc.html) {
-                loadHtmlIntoPreview(turnMediaDoc.html, true);
-            } else if (turnHtml && turnHtml.trim().length > 0 && shouldAllowMarkdownPreviewOverride(turnHtml)) {
-                const is3dTurn = is3DContent(turnHtml);
-                if (is3dTurn) window.lastUserPromptWas3D = true;
-                loadHtmlIntoPreview(turnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
-            }
-
-            lastRoundContent = stripToolCallsFromText(roundContent, roundFinishReason === 'length');
-            lastFinishReason = roundFinishReason;
-            if (currentRoundCard) {
-                const finalCardTitle = (turnToolCallsCount > 0 || totalDisplayStep > 1)
-                    ? 'Synthesized final response'
-                    : (roundReasoning ? 'Thought process' : 'Response ready');
-                currentRoundCard.complete('done', finalCardTitle, performance.now() - roundStartTime);
-                if (!roundReasoning && turnToolCallsCount === 0 && totalDisplayStep === 1) {
-                    // Pure 1-step non-thinking chat response: keep timeline hidden cleanly
-                    turnTimelineObj.details.style.display = 'none';
-                } else if (!turnTimelineObj.isChatUi) {
-                    currentRoundCard.card.open = false;
-                }
-            }
-            if (currentTurnUIRecord && currentTurnUIRecord.assistant && (roundReasoning || turnToolCallsCount > 0 || totalDisplayStep > 1)) {
-                currentTurnUIRecord.assistant.rounds.push({
-                    round: totalDisplayStep,
-                    status: 'done',
-                    title: (turnToolCallsCount > 0 || totalDisplayStep > 1) ? 'Synthesized final response' : 'Thought process',
-                    durationMs: performance.now() - roundStartTime,
-                    digest: '',
-                    thinking: roundReasoning ? roundReasoning.slice(0, 8000) : '',
-                    note: '',
-                    tools: []
-                });
-            }
-            break;
-        }
-
-        let ranPostRoundSynthesis = false;
-        const roundEndedAtLength = (lastFinishReason === 'length');
-
-        if ((!lastRoundContent || lastRoundContent.trim().length === 0) && turnToolCallsCount > 0) {
-            ranPostRoundSynthesis = true;
-            console.log('[Turn Synthesis Guard] Formulating final answer for user...');
-            try {
-                while (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' && (!chatHistory[chatHistory.length - 1].content || chatHistory[chatHistory.length - 1].content.trim().length === 0)) {
-                    chatHistory.pop();
-                }
-                const tempSynthIdx = chatHistory.length;
-                chatHistory.push({
-                    role: 'user',
-                    content: 'Please provide your clear, user-facing final answer based on the tool results above. Do NOT call any more tools, do NOT output <tool_call> tags, and NEVER output internal R1/R30 ledger bullets or "[... characters truncated]" markers.'
-                });
-                const finalMessages = buildOptimizedMessagesPayload().filter(m => {
-                    const c = (m && typeof m.content === 'string') ? m.content : '';
-                    return !c.startsWith('[Session Fact Ledger');
-                });
-                chatHistory.splice(tempSynthIdx, 1);
-                const finalPayload = {
-                    model: currentModelId || "deepseek-v4-flash",
-                    llm_provider: currentLlmProvider || "local",
-                    messages: finalMessages,
-                    max_tokens: turnMaxTokens,
-                    temperature: turnTemperature,
-                    repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
-                    stream: true,
-                    enable_thinking: false,
-                    thinking: {
-                        type: "disabled",
-                        budget_tokens: 0
-                    },
-                    max_thinking_tokens: 0,
-                    reasoning_effort: "none",
-                    enable_spec: speculativeSettings.enableMtp,
-                    enable_mtp: speculativeSettings.enableMtp,
-                    mtp: speculativeSettings.enableMtp,
-                    mtp_k: speculativeSettings.mtpK,
-                    enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
-                    tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
-                    tree_nodes: speculativeSettings.treeNodes,
-                    tools: [],
-                    mode: effectiveTurnMode,
-                    operational_mode: effectiveTurnMode,
-                    intent_gating: (effectiveTurnMode === 'chat'),
-                    synthesis_only: true,
-                    client_tool_execution: true
-                };
-                const synthRes = await fetch(apiUrl, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-                    body: pythonJsonDumps(finalPayload),
-                    signal: currentAbortController.signal
-                });
-                if (synthRes.ok) {
-                    const synthReader = synthRes.body.getReader();
-                    const synthDecoder = new TextDecoder('utf-8');
-                    let synthBuf = '';
-                    let synthRawContent = '';
-                    let synthReasoning = '';
-                    lastFinishReason = 'stop';
-                    while (true) {
-                        const { done, value } = await synthReader.read();
-                        if (done) break;
-                        synthBuf += synthDecoder.decode(value, { stream: true });
-                        const sLines = synthBuf.split('\n');
-                        synthBuf = sLines.pop();
-                        for (const sl of sLines) {
-                            if (sl.startsWith('data: ')) {
-                                const dStr = sl.slice(6);
-                                if (dStr === '[DONE]') break;
-                                try {
-                                    const dJson = JSON.parse(dStr);
-                                    if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
-                                        renderKvCacheStatusUI(dJson.kv_cache);
-                                    }
-                                    if (dJson.usage) {
-                                        accumulateUsageStats(dJson.usage);
-                                    }
-                                    if (dJson.choices && dJson.choices.length > 0) {
-                                        if (dJson.choices[0].finish_reason) {
-                                            lastFinishReason = dJson.choices[0].finish_reason;
-                                        }
-                                        const cDelta = dJson.choices[0].delta || {};
-                                        if (cDelta.reasoning_content !== undefined) {
-                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                            if (procBadge) procBadge.remove();
-                                            synthReasoning += cDelta.reasoning_content;
-                                            if (reasoningContent) {
-                                                reasoningContent.innerHTML = marked.parse(stripToolCallsFromText(synthReasoning));
+                        const synthRes = await fetch(apiUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+                            body: pythonJsonDumps(finalPayload),
+                            signal: currentAbortController.signal
+                        });
+                        if (synthRes.ok) {
+                            const synthReader = synthRes.body.getReader();
+                            const synthDecoder = new TextDecoder('utf-8');
+                            let synthBuf = '';
+                            let synthRawContent = '';
+                            let synthReasoning = '';
+                            lastFinishReason = 'stop';
+                            while (true) {
+                                const { done, value } = await synthReader.read();
+                                if (done) break;
+                                synthBuf += synthDecoder.decode(value, { stream: true });
+                                const sLines = synthBuf.split('\n');
+                                synthBuf = sLines.pop();
+                                for (const sl of sLines) {
+                                    if (sl.startsWith('data: ')) {
+                                        const dStr = sl.slice(6);
+                                        if (dStr === '[DONE]') break;
+                                        try {
+                                            const dJson = JSON.parse(dStr);
+                                            if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
+                                                renderKvCacheStatusUI(dJson.kv_cache);
                                             }
-                                        }
-                                        if (cDelta.content !== undefined) {
-                                            const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                            if (procBadge) procBadge.remove();
-                                            synthRawContent += cDelta.content;
-                                            const part = partitionContentAndThinking(synthRawContent);
-                                            const cleanSynth = stripToolCallsFromText(part.content);
-                                            lastRoundContent = cleanSynth;
-                                            if (cleanSynth.length > 0) {
-                                                const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 280;
-                                                renderMarkdownContent(cleanSynth, mainContent);
-                                                if (nearBottom) {
-                                                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                            if (dJson.usage) {
+                                                accumulateUsageStats(dJson.usage);
+                                            }
+                                            if (dJson.choices && dJson.choices.length > 0) {
+                                                if (dJson.choices[0].finish_reason) {
+                                                    lastFinishReason = dJson.choices[0].finish_reason;
+                                                }
+                                                const cDelta = dJson.choices[0].delta || {};
+                                                if (cDelta.reasoning_content !== undefined) {
+                                                    const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                                    if (procBadge) procBadge.remove();
+                                                    synthReasoning += cDelta.reasoning_content;
+                                                    if (reasoningContent) {
+                                                        reasoningContent.innerHTML = marked.parse(stripToolCallsFromText(synthReasoning));
+                                                    }
+                                                }
+                                                if (cDelta.content !== undefined) {
+                                                    const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                                    if (procBadge) procBadge.remove();
+                                                    synthRawContent += cDelta.content;
+                                                    const part = partitionContentAndThinking(synthRawContent);
+                                                    const cleanSynth = stripToolCallsFromText(part.content);
+                                                    lastRoundContent = cleanSynth;
+                                                    if (cleanSynth.length > 0) {
+                                                        const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 280;
+                                                        renderMarkdownContent(cleanSynth, mainContent);
+                                                        if (nearBottom) {
+                                                            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
+                                        } catch (_) { }
                                     }
-                                } catch (_) {}
+                                }
+                            }
+                            if (reasoningBlock) {
+                                isReasoningDone = true;
+                                reasoningBlock.open = false;
+                                const summary = reasoningBlock.querySelector('summary');
+                                if (summary) summary.innerHTML = 'Thought process';
+                            }
+                            if (lastFinishReason === 'stop' && /<\s*tool_call\b/i.test(synthRawContent) && lastRoundContent && lastRoundContent.trim().length > 100) {
+                                lastFinishReason = 'length';
                             }
                         }
-                    }
-                    if (reasoningBlock) {
-                        isReasoningDone = true;
-                        reasoningBlock.open = false;
-                        const summary = reasoningBlock.querySelector('summary');
-                        if (summary) summary.innerHTML = 'Thought process';
-                    }
-                    if (lastFinishReason === 'stop' && /<\s*tool_call\b/i.test(synthRawContent) && lastRoundContent && lastRoundContent.trim().length > 100) {
-                        lastFinishReason = 'length';
-                    }
-                }
 
-                // Fallback Pass: If synthesis still yielded 0 visible chars (e.g. stripped <tool_call> lock or empty stream),
-                // flatten this turn's gathered tool outputs into plain user context (0 <tool_call> turns) so natural prose is 100% guaranteed!
-                if ((!lastRoundContent || lastRoundContent.trim().length === 0) && !currentAbortController.signal.aborted) {
-                    console.warn('[Turn Synthesis Guard] First synthesis returned empty; running tool-free flattened synthesis fallback...');
-                    const gatheredSnippets = [];
-                    for (let gi = turnHistoryStartIndex + 1; gi < chatHistory.length; gi++) {
-                        const gm = chatHistory[gi];
-                        if (gm && gm.role === 'tool' && typeof gm.content === 'string' && gm.content.trim().length > 0 &&
-                            !gm.content.startsWith('Minnie avatar is now expressing ') &&
-                            !gm.content.startsWith('[Duplicate Tool Call Skipped') &&
-                            !gm.content.startsWith('[Search Limit Reached')) {
-                            gatheredSnippets.push(gm.content.slice(0, 2600));
-                        }
-                    }
-                    const baseMsgs = buildOptimizedMessagesPayload().filter((m, idx, arr) => {
-                        // Strip intermediate tool_calls / tool messages from the tail of the current turn
-                        if (m.role === 'tool' || m.role === 'function') return false;
-                        if (m.role === 'assistant' && m.tool_calls && (!m.content || !m.content.trim())) return false;
-                        return true;
-                    });
-                    const notesBlock = gatheredSnippets.length > 0
-                        ? `\n\n[Collected Search & Tool Results for Your Answer:\n${gatheredSnippets.slice(-5).join('\n---\n')}\n]\n\nUsing the information above and your knowledge, write your complete, helpful response directly to the user now.`
-                        : `\n\nPlease write your complete, helpful response directly to the user now.`;
-                    if (baseMsgs.length > 0 && baseMsgs[baseMsgs.length - 1].role === 'user') {
-                        baseMsgs[baseMsgs.length - 1] = {
-                            role: 'user',
-                            content: (baseMsgs[baseMsgs.length - 1].content || '') + notesBlock
-                        };
-                    } else {
-                        baseMsgs.push({ role: 'user', content: notesBlock.trim() });
-                    }
-                    const flatPayload = Object.assign({}, finalPayload, {
-                        messages: baseMsgs,
-                        temperature: Math.max(0.4, turnTemperature || 0.7)
-                    });
-                    const flatRes = await fetch(apiUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-                        body: pythonJsonDumps(flatPayload),
-                        signal: currentAbortController.signal
-                    });
-                    if (flatRes.ok) {
-                        const fReader = flatRes.body.getReader();
-                        const fDec = new TextDecoder('utf-8');
-                        let fBuf = '', fRaw = '';
-                        while (true) {
-                            const { done, value } = await fReader.read();
-                            if (done) break;
-                            fBuf += fDec.decode(value, { stream: true });
-                            const fLines = fBuf.split('\n');
-                            fBuf = fLines.pop();
-                            for (const fl of fLines) {
-                                if (!fl.startsWith('data: ')) continue;
-                                const dStr = fl.slice(6);
-                                if (dStr === '[DONE]') break;
-                                try {
-                                    const dJson = JSON.parse(dStr);
-                                    if (dJson.usage) {
-                                        accumulateUsageStats(dJson.usage);
-                                    }
-                                    const cDelta = dJson.choices && dJson.choices[0] && dJson.choices[0].delta;
-                                    if (cDelta && cDelta.content !== undefined) {
-                                        const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
-                                        if (procBadge) procBadge.remove();
-                                        fRaw += cDelta.content;
-                                        const part = partitionContentAndThinking(fRaw);
-                                        const cleanF = stripToolCallsFromText(part.content);
-                                        if (cleanF.length > 0) {
-                                            const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 280;
-                                            lastRoundContent = cleanF;
-                                            renderMarkdownContent(cleanF, mainContent);
-                                            if (nearBottom) {
-                                                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                        // Fallback Pass: If synthesis still yielded 0 visible chars (e.g. stripped <tool_call> lock or empty stream),
+                        // flatten this turn's gathered tool outputs into plain user context (0 <tool_call> turns) so natural prose is 100% guaranteed!
+                        if ((!lastRoundContent || lastRoundContent.trim().length === 0) && !currentAbortController.signal.aborted) {
+                            console.warn('[Turn Synthesis Guard] First synthesis returned empty; running tool-free flattened synthesis fallback...');
+                            const gatheredSnippets = [];
+                            for (let gi = turnHistoryStartIndex + 1; gi < chatHistory.length; gi++) {
+                                const gm = chatHistory[gi];
+                                if (gm && gm.role === 'tool' && typeof gm.content === 'string' && gm.content.trim().length > 0 &&
+                                    !gm.content.startsWith('Minnie avatar is now expressing ') &&
+                                    !gm.content.startsWith('[Duplicate Tool Call Skipped') &&
+                                    !gm.content.startsWith('[Search Limit Reached')) {
+                                    gatheredSnippets.push(gm.content.slice(0, 2600));
+                                }
+                            }
+                            const baseMsgs = buildOptimizedMessagesPayload().filter((m, idx, arr) => {
+                                // Strip intermediate tool_calls / tool messages from the tail of the current turn
+                                if (m.role === 'tool' || m.role === 'function') return false;
+                                if (m.role === 'assistant' && m.tool_calls && (!m.content || !m.content.trim())) return false;
+                                return true;
+                            });
+                            const notesBlock = gatheredSnippets.length > 0
+                                ? `\n\n[Collected Search & Tool Results for Your Answer:\n${gatheredSnippets.slice(-5).join('\n---\n')}\n]\n\nUsing the information above and your knowledge, write your complete, helpful response directly to the user now.`
+                                : `\n\nPlease write your complete, helpful response directly to the user now.`;
+                            if (baseMsgs.length > 0 && baseMsgs[baseMsgs.length - 1].role === 'user') {
+                                baseMsgs[baseMsgs.length - 1] = {
+                                    role: 'user',
+                                    content: (baseMsgs[baseMsgs.length - 1].content || '') + notesBlock
+                                };
+                            } else {
+                                baseMsgs.push({ role: 'user', content: notesBlock.trim() });
+                            }
+                            const flatPayload = Object.assign({}, finalPayload, {
+                                messages: baseMsgs,
+                                temperature: Math.max(0.4, turnTemperature || 0.7)
+                            });
+                            const flatRes = await fetch(apiUrl, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+                                body: pythonJsonDumps(flatPayload),
+                                signal: currentAbortController.signal
+                            });
+                            if (flatRes.ok) {
+                                const fReader = flatRes.body.getReader();
+                                const fDec = new TextDecoder('utf-8');
+                                let fBuf = '', fRaw = '';
+                                while (true) {
+                                    const { done, value } = await fReader.read();
+                                    if (done) break;
+                                    fBuf += fDec.decode(value, { stream: true });
+                                    const fLines = fBuf.split('\n');
+                                    fBuf = fLines.pop();
+                                    for (const fl of fLines) {
+                                        if (!fl.startsWith('data: ')) continue;
+                                        const dStr = fl.slice(6);
+                                        if (dStr === '[DONE]') break;
+                                        try {
+                                            const dJson = JSON.parse(dStr);
+                                            if (dJson.usage) {
+                                                accumulateUsageStats(dJson.usage);
                                             }
-                                        }
+                                            const cDelta = dJson.choices && dJson.choices[0] && dJson.choices[0].delta;
+                                            if (cDelta && cDelta.content !== undefined) {
+                                                const procBadge = assistantMsgDiv.querySelector('#tool-proc-indicator');
+                                                if (procBadge) procBadge.remove();
+                                                fRaw += cDelta.content;
+                                                const part = partitionContentAndThinking(fRaw);
+                                                const cleanF = stripToolCallsFromText(part.content);
+                                                if (cleanF.length > 0) {
+                                                    const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 280;
+                                                    lastRoundContent = cleanF;
+                                                    renderMarkdownContent(cleanF, mainContent);
+                                                    if (nearBottom) {
+                                                        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                                    }
+                                                }
+                                            }
+                                        } catch (_) { }
                                     }
-                                } catch (_) {}
+                                }
                             }
                         }
+
+                        if (lastRoundContent && lastRoundContent.trim().length > 0) {
+                            if (turnFallbackMinnieExpr && window.MinnieAvatar &&
+                                window.MinnieAvatar.extractInlineExpressions(lastRoundContent).length === 0) {
+                                lastRoundContent = `[[minnie:${turnFallbackMinnieExpr}]] ` + lastRoundContent.trimStart();
+                                renderMarkdownContent(lastRoundContent, mainContent);
+                            }
+                            chatHistory.push({ role: 'assistant', content: lastRoundContent });
+                        }
+                    } catch (synthErr) {
+                        console.warn('[Turn Synthesis Guard] Synthesis request failed:', synthErr);
                     }
                 }
 
-                if (lastRoundContent && lastRoundContent.trim().length > 0) {
-                    if (turnFallbackMinnieExpr && window.MinnieAvatar &&
-                        window.MinnieAvatar.extractInlineExpressions(lastRoundContent).length === 0) {
-                        lastRoundContent = `[[minnie:${turnFallbackMinnieExpr}]] ` + lastRoundContent.trimStart();
-                        renderMarkdownContent(lastRoundContent, mainContent);
-                    }
-                    chatHistory.push({ role: 'assistant', content: lastRoundContent });
-                }
-            } catch (synthErr) {
-                console.warn('[Turn Synthesis Guard] Synthesis request failed:', synthErr);
-            }
-        }
+                // Seamless Context-Limit Auto-Continuation:
+                // When a comprehensive report or HTML/3D app hits 100% physical KV cache (finish_reason === 'length'),
+                // prune older intermediate history on the server and continue directly from the exact token boundary via native assistant-prefix completion!
+                let contAttempt = 0;
+                const useNativeAssistantPrefix = (!currentLlmProvider || currentLlmProvider === 'local');
+                while (lastFinishReason === 'length' && lastRoundContent && lastRoundContent.trim().length > 0 && contAttempt < 4 && !currentAbortController.signal.aborted) {
+                    contAttempt++;
+                    console.log(`[Context Auto-Continuation] KV limit reached (pass ${contAttempt}/4, prefixMode=${useNativeAssistantPrefix}); pruning old history and continuing response seamlessly...`);
+                    try {
+                        let contMessages;
+                        if (useNativeAssistantPrefix && chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
+                            chatHistory[chatHistory.length - 1].content = lastRoundContent;
+                            chatHistory[chatHistory.length - 1].prefix = true;
+                            contMessages = buildOptimizedMessagesPayload();
+                            delete chatHistory[chatHistory.length - 1].prefix;
+                        } else {
+                            const tempUserIdx = chatHistory.length;
+                            chatHistory.push({
+                                role: 'user',
+                                content: 'Continue writing your response directly from the exact character where you stopped above. Do NOT open or close a new ``` code fence if one is already open, do NOT repeat previous text, and do NOT invoke any tools.'
+                            });
+                            contMessages = buildOptimizedMessagesPayload();
+                            chatHistory.splice(tempUserIdx, 1);
+                        }
 
-        // Seamless Context-Limit Auto-Continuation:
-        // When a comprehensive report or HTML/3D app hits 100% physical KV cache (finish_reason === 'length'),
-        // prune older intermediate history on the server and continue directly from the exact token boundary via native assistant-prefix completion!
-        let contAttempt = 0;
-        const useNativeAssistantPrefix = (!currentLlmProvider || currentLlmProvider === 'local');
-        while (lastFinishReason === 'length' && lastRoundContent && lastRoundContent.trim().length > 0 && contAttempt < 4 && !currentAbortController.signal.aborted) {
-            contAttempt++;
-            console.log(`[Context Auto-Continuation] KV limit reached (pass ${contAttempt}/4, prefixMode=${useNativeAssistantPrefix}); pruning old history and continuing response seamlessly...`);
-            try {
-                let contMessages;
-                if (useNativeAssistantPrefix && chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
-                    chatHistory[chatHistory.length - 1].content = lastRoundContent;
-                    chatHistory[chatHistory.length - 1].prefix = true;
-                    contMessages = buildOptimizedMessagesPayload();
-                    delete chatHistory[chatHistory.length - 1].prefix;
-                } else {
-                    const tempUserIdx = chatHistory.length;
-                    chatHistory.push({
-                        role: 'user',
-                        content: 'Continue writing your response directly from the exact character where you stopped above. Do NOT open or close a new ``` code fence if one is already open, do NOT repeat previous text, and do NOT invoke any tools.'
-                    });
-                    contMessages = buildOptimizedMessagesPayload();
-                    chatHistory.splice(tempUserIdx, 1);
-                }
-
-                const contPayload = {
-                    model: currentModelId || "deepseek-v4-flash",
-                    llm_provider: currentLlmProvider || "local",
-                    messages: contMessages,
-                    max_tokens: turnMaxTokens,
-                    temperature: turnTemperature,
-                    repetition_penalty: parseFloat(repPenaltySlider ? repPenaltySlider.value : 1.00),
-                    stream: true,
-                    enable_thinking: false,
-                    thinking: { type: "disabled", budget_tokens: 0 },
-                    max_thinking_tokens: 0,
-                    reasoning_effort: "none",
-                    enable_spec: speculativeSettings.enableMtp,
-                    enable_mtp: speculativeSettings.enableMtp,
-                    mtp: speculativeSettings.enableMtp,
-                    mtp_k: speculativeSettings.mtpK,
-                    enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
-                    tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
-                    tree_nodes: speculativeSettings.treeNodes,
-                    tools: [],
-                    mode: effectiveTurnMode,
-                    operational_mode: effectiveTurnMode,
-                    intent_gating: (effectiveTurnMode === 'chat'),
-                    synthesis_only: true,
-                    client_tool_execution: true
-                };
-                let contStatusBadge = assistantMsgDiv.querySelector('#cont-proc-indicator');
-                if (!contStatusBadge) {
-                    contStatusBadge = document.createElement('div');
-                    contStatusBadge.className = 'tool-activity-block active tool-processing-badge';
-                    contStatusBadge.id = 'cont-proc-indicator';
-                    contStatusBadge.innerHTML = `
+                        const contPayload = {
+                            model: currentModelId || "deepseek-v4-flash",
+                            llm_provider: currentLlmProvider || "local",
+                            messages: contMessages,
+                            max_tokens: turnMaxTokens,
+                            temperature: turnTemperature,
+                            repetition_penalty: turnRepPenalty,
+                            ...turnExtraSampling,
+                            stream: true,
+                            enable_thinking: false,
+                            thinking: { type: "disabled", budget_tokens: 0 },
+                            max_thinking_tokens: 0,
+                            reasoning_effort: "none",
+                            enable_spec: speculativeSettings.enableMtp,
+                            enable_mtp: speculativeSettings.enableMtp,
+                            mtp: speculativeSettings.enableMtp,
+                            mtp_k: speculativeSettings.mtpK,
+                            enable_tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                            tree_mtp: speculativeSettings.enableMtp && speculativeSettings.enableTreeMtp,
+                            tree_nodes: speculativeSettings.treeNodes,
+                            tools: [],
+                            mode: effectiveTurnMode,
+                            operational_mode: effectiveTurnMode,
+                            intent_gating: (effectiveTurnMode === 'chat'),
+                            synthesis_only: true,
+                            client_tool_execution: true
+                        };
+                        let contStatusBadge = assistantMsgDiv.querySelector('#cont-proc-indicator');
+                        if (!contStatusBadge) {
+                            contStatusBadge = document.createElement('div');
+                            contStatusBadge.className = 'tool-activity-block active tool-processing-badge';
+                            contStatusBadge.id = 'cont-proc-indicator';
+                            contStatusBadge.innerHTML = `
                         <span class="thinking-spinner">progress_activity</span>
                         <span class="tool-action-label">Context compacted — continuing generation seamlessly (pass ${contAttempt})...</span>
                         <div class="elaboration-dots"><span></span><span></span><span></span></div>
                     `;
-                    mainContent.appendChild(contStatusBadge);
-                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-                }
+                            mainContent.appendChild(contStatusBadge);
+                            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                        }
 
-                const contRes = await fetch(apiUrl, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-                    body: pythonJsonDumps(contPayload),
-                    signal: currentAbortController.signal
-                });
-                if (!contRes.ok) {
-                    if (contStatusBadge) contStatusBadge.remove();
-                    break;
-                }
+                        const contRes = await fetch(apiUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+                            body: pythonJsonDumps(contPayload),
+                            signal: currentAbortController.signal
+                        });
+                        if (!contRes.ok) {
+                            if (contStatusBadge) contStatusBadge.remove();
+                            break;
+                        }
 
-                const contReader = contRes.body.getReader();
-                const contDecoder = new TextDecoder('utf-8');
-                let contBuf = '';
-                let contRawChunk = '';
-                const prefixBeforeCont = lastRoundContent;
-                const prefixInOpenFence = ((prefixBeforeCont.match(/```/g) || []).length % 2) === 1;
-                lastFinishReason = 'stop';
-                let contAutoFollowScroll = true;
+                        const contReader = contRes.body.getReader();
+                        const contDecoder = new TextDecoder('utf-8');
+                        let contBuf = '';
+                        let contRawChunk = '';
+                        const prefixBeforeCont = lastRoundContent;
+                        const prefixInOpenFence = ((prefixBeforeCont.match(/```/g) || []).length % 2) === 1;
+                        lastFinishReason = 'stop';
+                        let contAutoFollowScroll = true;
 
-                while (true) {
-                    const { done, value } = await contReader.read();
-                    if (done) break;
-                    contBuf += contDecoder.decode(value, { stream: true });
-                    const cLines = contBuf.split('\n');
-                    contBuf = cLines.pop();
-                    for (const cl of cLines) {
-                        if (cl.startsWith('data: ')) {
-                            const dStr = cl.slice(6);
-                            if (dStr === '[DONE]') break;
-                            try {
-                                const dJson = JSON.parse(dStr);
-                                if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
-                                    renderKvCacheStatusUI(dJson.kv_cache);
-                                }
-                                if (dJson.choices && dJson.choices.length > 0) {
-                                    if (dJson.choices[0].finish_reason) {
-                                        lastFinishReason = dJson.choices[0].finish_reason;
-                                    }
-                                    const cDelta = dJson.choices[0].delta || {};
-                                    if (cDelta.content !== undefined) {
-                                        contRawChunk += cDelta.content;
-                                        const part = partitionContentAndThinking(contRawChunk);
-                                        let cleanChunk = stripToolCallsFromText(part.content, true);
-                                        // Guard against non-prefix providers opening a duplicate ``` fence while already inside an open ```html block
-                                        if (prefixInOpenFence) {
-                                            cleanChunk = cleanChunk.replace(/^\s*```[a-zA-Z0-9_-]*\r?\n/, '');
+                        while (true) {
+                            const { done, value } = await contReader.read();
+                            if (done) break;
+                            contBuf += contDecoder.decode(value, { stream: true });
+                            const cLines = contBuf.split('\n');
+                            contBuf = cLines.pop();
+                            for (const cl of cLines) {
+                                if (cl.startsWith('data: ')) {
+                                    const dStr = cl.slice(6);
+                                    if (dStr === '[DONE]') break;
+                                    try {
+                                        const dJson = JSON.parse(dStr);
+                                        if (dJson.kv_cache && typeof renderKvCacheStatusUI === 'function') {
+                                            renderKvCacheStatusUI(dJson.kv_cache);
                                         }
-                                        if (cleanChunk.length > 0) {
-                                            // Measure scroll proximity BEFORE renderMarkdownContent replaces mainContent.innerHTML
-                                            const distFromBottom = messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight;
-                                            contAutoFollowScroll = (distFromBottom < 320);
-                                            lastRoundContent = prefixBeforeCont + cleanChunk;
-                                            renderMarkdownContent(lastRoundContent, mainContent);
-                                            if (contAutoFollowScroll) {
-                                                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                        if (dJson.choices && dJson.choices.length > 0) {
+                                            if (dJson.choices[0].finish_reason) {
+                                                lastFinishReason = dJson.choices[0].finish_reason;
+                                            }
+                                            const cDelta = dJson.choices[0].delta || {};
+                                            if (cDelta.content !== undefined) {
+                                                contRawChunk += cDelta.content;
+                                                const part = partitionContentAndThinking(contRawChunk);
+                                                let cleanChunk = stripToolCallsFromText(part.content, true);
+                                                // Guard against non-prefix providers opening a duplicate ``` fence while already inside an open ```html block
+                                                if (prefixInOpenFence) {
+                                                    cleanChunk = cleanChunk.replace(/^\s*```[a-zA-Z0-9_-]*\r?\n/, '');
+                                                }
+                                                if (cleanChunk.length > 0) {
+                                                    // Measure scroll proximity BEFORE renderMarkdownContent replaces mainContent.innerHTML
+                                                    const distFromBottom = messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight;
+                                                    contAutoFollowScroll = (distFromBottom < 320);
+                                                    lastRoundContent = prefixBeforeCont + cleanChunk;
+                                                    renderMarkdownContent(lastRoundContent, mainContent);
+                                                    if (contAutoFollowScroll) {
+                                                        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
+                                    } catch (_) { }
                                 }
-                            } catch (_) {}
+                            }
                         }
+                        const leftoverBadge = assistantMsgDiv.querySelector('#cont-proc-indicator');
+                        if (leftoverBadge) leftoverBadge.remove();
+                        if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
+                            chatHistory[chatHistory.length - 1].content = lastRoundContent;
+                        }
+                    } catch (contErr) {
+                        console.warn('[Context Auto-Continuation] Continuation failed:', contErr);
+                        break;
                     }
                 }
-                const leftoverBadge = assistantMsgDiv.querySelector('#cont-proc-indicator');
-                if (leftoverBadge) leftoverBadge.remove();
-                if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant') {
-                    chatHistory[chatHistory.length - 1].content = lastRoundContent;
+
+                // Refresh Live HTML / 3D Preview Panel once Seamless Auto-Continuation (or Synthesis Guard) finishes assembling the complete document!
+                if (!isSecurityAuditTurn && lastRoundContent && lastRoundContent.trim().length > 0 && (contAttempt > 0 || ranPostRoundSynthesis || roundEndedAtLength)) {
+                    const completedTurnHtml = getTurnHtmlCode(assistantMsgDiv, lastRoundContent);
+                    if (completedTurnHtml && completedTurnHtml.trim().length > 0 && shouldAllowMarkdownPreviewOverride(completedTurnHtml)) {
+                        const is3dTurn = is3DContent(completedTurnHtml);
+                        if (is3dTurn) window.lastUserPromptWas3D = true;
+                        loadHtmlIntoPreview(completedTurnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
+                    }
                 }
-            } catch (contErr) {
-                console.warn('[Context Auto-Continuation] Continuation failed:', contErr);
-                break;
-            }
-        }
 
-        // Refresh Live HTML / 3D Preview Panel once Seamless Auto-Continuation (or Synthesis Guard) finishes assembling the complete document!
-        if (!isSecurityAuditTurn && lastRoundContent && lastRoundContent.trim().length > 0 && (contAttempt > 0 || ranPostRoundSynthesis || roundEndedAtLength)) {
-            const completedTurnHtml = getTurnHtmlCode(assistantMsgDiv, lastRoundContent);
-            if (completedTurnHtml && completedTurnHtml.trim().length > 0 && shouldAllowMarkdownPreviewOverride(completedTurnHtml)) {
-                const is3dTurn = is3DContent(completedTurnHtml);
-                if (is3dTurn) window.lastUserPromptWas3D = true;
-                loadHtmlIntoPreview(completedTurnHtml, is3dTurn || Boolean(window.lastUserPromptWas3D));
-            }
-        }
-
-        // Deterministic Security Audit Citation & Snippet Verifier (Pre-Output Gate)
-        if (!isSecurityAuditTurn || turnToolCallsCount === 0 || !lastRoundContent || lastRoundContent.trim().length < 150 || currentAbortController.signal.aborted) {
-            break;
-        }
-        try {
-            const verifyRes = await fetch(`${getApiBase()}/api/audit/verify`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    markdown: lastRoundContent,
-                    authorized_paths: agenticSettings.authorizedPaths || []
-                }),
-                signal: currentAbortController.signal
-            });
-            if (!verifyRes.ok) break;
-            const verifyData = await verifyRes.json();
-            if (!verifyData.skipped_no_local_repo && (verifyData.checked_citations || 0) === 0) {
-                verifyData.ok = false;
-                verifyData.errors = [
-                    'Draft report contains 0 verifiable file/line citations (e.g. `path/to/File.ext#Lstart-Lend`) or verbatim code quotes. Use `read_file` on the relevant source files and write the complete security report with exact `file#Lstart-Lend` citations and verbatim fenced code blocks.'
-                ];
-            }
-            if (verifyData.ok || verifyData.skipped_no_local_repo || !Array.isArray(verifyData.errors) || verifyData.errors.length === 0) {
-                if (verifyData.checked_citations > 0) {
-                    console.log(`[Audit Verifier] Passed! Verified ${verifyData.checked_citations} citation(s) and ${verifyData.checked_snippets || 0} code quote(s) — 0 errors.`);
+                // Deterministic Security Audit Citation & Snippet Verifier (Pre-Output Gate)
+                if (!isSecurityAuditTurn || turnToolCallsCount === 0 || !lastRoundContent || lastRoundContent.trim().length < 150 || currentAbortController.signal.aborted) {
+                    break;
                 }
-                break;
-            }
-            if (auditVerifyAttempt >= maxAuditVerifyRetries) {
-                console.warn(`[Audit Verifier] Max self-correction retries (${maxAuditVerifyRetries}) reached with ${verifyData.errors.length} remaining warning(s).`, verifyData.errors);
-                break;
-            }
+                try {
+                    const verifyRes = await fetch(`${getApiBase()}/api/audit/verify`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            markdown: lastRoundContent,
+                            authorized_paths: agenticSettings.authorizedPaths || []
+                        }),
+                        signal: currentAbortController.signal
+                    });
+                    if (!verifyRes.ok) break;
+                    const verifyData = await verifyRes.json();
+                    if (!verifyData.skipped_no_local_repo && (verifyData.checked_citations || 0) === 0) {
+                        verifyData.ok = false;
+                        verifyData.errors = [
+                            'Draft report contains 0 verifiable file/line citations (e.g. `path/to/File.ext#Lstart-Lend`) or verbatim code quotes. Use `read_file` on the relevant source files and write the complete security report with exact `file#Lstart-Lend` citations and verbatim fenced code blocks.'
+                        ];
+                    }
+                    if (verifyData.ok || verifyData.skipped_no_local_repo || !Array.isArray(verifyData.errors) || verifyData.errors.length === 0) {
+                        if (verifyData.checked_citations > 0) {
+                            console.log(`[Audit Verifier] Passed! Verified ${verifyData.checked_citations} citation(s) and ${verifyData.checked_snippets || 0} code quote(s) — 0 errors.`);
+                        }
+                        break;
+                    }
+                    if (auditVerifyAttempt >= maxAuditVerifyRetries) {
+                        console.warn(`[Audit Verifier] Max self-correction retries (${maxAuditVerifyRetries}) reached with ${verifyData.errors.length} remaining warning(s).`, verifyData.errors);
+                        break;
+                    }
 
-            console.warn(`[Audit Verifier] Caught ${verifyData.errors.length} citation/snippet mismatch(es) (pass ${auditVerifyAttempt + 1}/${maxAuditVerifyRetries}); triggering corrective pass:`, verifyData.errors);
-            const errBullets = verifyData.errors.map(e => `- ${e}`).join('\n');
-            const corrPrompt =
-                `[Citation & Snippet Verification Gate Failed]\n` +
-                `Deterministic repository verification found ${verifyData.errors.length} inaccurate file/line citation(s) or non-verbatim code quote(s) in your draft report:\n` +
-                `${errBullets}\n\n` +
-                `Instructions:\n` +
-                `1. Call read_file on the flagged file(s) to check exact total line counts, line numbers, and verbatim source lines.\n` +
-                `2. Drop any candidate finding that is disproved by the real code, or fix its exact file#Lstart-Lend citation and verbatim code quote.\n` +
-                `3. Output the complete, corrected final security report.`;
+                    console.warn(`[Audit Verifier] Caught ${verifyData.errors.length} citation/snippet mismatch(es) (pass ${auditVerifyAttempt + 1}/${maxAuditVerifyRetries}); triggering corrective pass:`, verifyData.errors);
+                    const errBullets = verifyData.errors.map(e => `- ${e}`).join('\n');
+                    const corrPrompt =
+                        `[Citation & Snippet Verification Gate Failed]\n` +
+                        `Deterministic repository verification found ${verifyData.errors.length} inaccurate file/line citation(s) or non-verbatim code quote(s) in your draft report:\n` +
+                        `${errBullets}\n\n` +
+                        `Instructions:\n` +
+                        `1. Call read_file on the flagged file(s) to check exact total line counts, line numbers, and verbatim source lines.\n` +
+                        `2. Drop any candidate finding that is disproved by the real code, or fix its exact file#Lstart-Lend citation and verbatim code quote.\n` +
+                        `3. Output the complete, corrected final security report.`;
 
-            // Condense superseded draft in chatHistory so a 15K+ char draft doesn't consume half of 16K KV window during verification
-            if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' &&
-                typeof chatHistory[chatHistory.length - 1].content === 'string' &&
-                chatHistory[chatHistory.length - 1].content.length > 2600)
-            {
-                const prevDraft = chatHistory[chatHistory.length - 1].content;
-                chatHistory[chatHistory.length - 1].content =
-                    prevDraft.slice(0, 1200) +
-                    '\n[... Prior draft condensed pending citation verification ...]\n' +
-                    prevDraft.slice(-1000);
-            }
-            if (currentRoundCard) {
-                currentRoundCard.setNote(`Citation Verification Gate caught ${verifyData.errors.length} issue(s):\n` + errBullets);
-                currentRoundCard.complete('gate', `Citation Verification Gate (${verifyData.errors.length} fix${verifyData.errors.length === 1 ? '' : 'es'})`, 0);
-            }
-            turnExecutedToolRounds.clear();
-            chatHistory.push({ role: 'user', content: corrPrompt });
-            round = 0;
-            maxRounds = 25;
-            lastRoundContent = '';
-            lastFinishReason = 'stop';
-            mainContent.innerHTML = '';
-            saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
-            const corrBadge = document.createElement('div');
-            corrBadge.className = 'tool-activity-block active tool-processing-badge';
-            corrBadge.id = 'tool-proc-indicator';
-            corrBadge.innerHTML = `
+                    // Condense superseded draft in chatHistory so a 15K+ char draft doesn't consume half of 16K KV window during verification
+                    if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'assistant' &&
+                        typeof chatHistory[chatHistory.length - 1].content === 'string' &&
+                        chatHistory[chatHistory.length - 1].content.length > 2600) {
+                        const prevDraft = chatHistory[chatHistory.length - 1].content;
+                        chatHistory[chatHistory.length - 1].content =
+                            prevDraft.slice(0, 1200) +
+                            '\n[... Prior draft condensed pending citation verification ...]\n' +
+                            prevDraft.slice(-1000);
+                    }
+                    if (currentRoundCard) {
+                        currentRoundCard.setNote(`Citation Verification Gate caught ${verifyData.errors.length} issue(s):\n` + errBullets);
+                        currentRoundCard.complete('gate', `Citation Verification Gate (${verifyData.errors.length} fix${verifyData.errors.length === 1 ? '' : 'es'})`, 0);
+                    }
+                    turnExecutedToolRounds.clear();
+                    chatHistory.push({ role: 'user', content: corrPrompt });
+                    round = 0;
+                    maxRounds = 25;
+                    lastRoundContent = '';
+                    lastFinishReason = 'stop';
+                    mainContent.innerHTML = '';
+                    saveSessionCheckpoint(buildCurrentCheckpointMeta('in_progress', true));
+                    const corrBadge = document.createElement('div');
+                    corrBadge.className = 'tool-activity-block active tool-processing-badge';
+                    corrBadge.id = 'tool-proc-indicator';
+                    corrBadge.innerHTML = `
                 <span class="thinking-spinner">progress_activity</span>
                 <span class="tool-action-label">🔍 Verifying repository citations: fixing ${verifyData.errors.length} line/snippet reference(s)...</span>
                 <div class="elaboration-dots"><span></span><span></span><span></span></div>
             `;
-            mainContent.appendChild(corrBadge);
-            messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
-        } catch (verifyErr) {
-            console.warn('[Audit Verifier] Verification check skipped due to error:', verifyErr);
-            break;
-        }
-        } // end for (auditVerifyAttempt)
+                    mainContent.appendChild(corrBadge);
+                    messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: 'smooth' });
+                } catch (verifyErr) {
+                    console.warn('[Audit Verifier] Verification check skipped due to error:', verifyErr);
+                    break;
+                }
+            } // end for (auditVerifyAttempt)
         } // end else (standard chat / non-audit agentic loop)
 
         const ttftMs = (round1TtftMs !== null ? round1TtftMs : totalPrefillMs);
@@ -12057,9 +13265,9 @@ function renderKvCacheStatusUI(data) {
     }
     if (elTrack) {
         elTrack.title = `Active Context: ${activeTok.toLocaleString()} / ${maxSeq.toLocaleString()} tokens\n` +
-                        `• System Snapshot: ${segSysTok.toLocaleString()} tok\n` +
-                        `• Cached History: ${segCachedTok.toLocaleString()} tok\n` +
-                        `• Latest Turn Delta: ${segNewTok.toLocaleString()} tok`;
+            `• System Snapshot: ${segSysTok.toLocaleString()} tok\n` +
+            `• Cached History: ${segCachedTok.toLocaleString()} tok\n` +
+            `• Latest Turn Delta: ${segNewTok.toLocaleString()} tok`;
     }
 
     // Summary row & Legend
@@ -12195,7 +13403,7 @@ function renderKvCacheStatusUI(data) {
     const compLayers = data.compressed_source_layers || 0;
     if (elCompEntries) {
         if (maxComp > 0) {
-            elCompEntries.textContent = `${actComp.toLocaleString()} / ${ maxComp >= 1000000 ? '1M' : maxComp.toLocaleString() }`;
+            elCompEntries.textContent = `${actComp.toLocaleString()} / ${maxComp >= 1000000 ? '1M' : maxComp.toLocaleString()}`;
         } else {
             elCompEntries.textContent = 'N/A (Dense)';
         }
@@ -12319,7 +13527,7 @@ const MinnieAvatar = (function () {
                 config.bgColor = chatBg;
                 config.chatBgColor = chatBg;
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     function hexToRgbNorm(hex) {
@@ -12421,8 +13629,8 @@ const MinnieAvatar = (function () {
     function buildSideLashes(cx, cyLash, dir, kx, ky, col) {
         function p(ox, oy) { return `${(cx - dir * ox * kx).toFixed(1)} ${(cyLash - oy * ky).toFixed(1)}`; }
         return `
-          <path d="M ${p(74,134)} C ${p(96,148)}, ${p(110,166)}, ${p(114,184)} C ${p(101,170)}, ${p(85,157)}, ${p(58,148)} Z" fill="${col}"/>
-          <path d="M ${p(92,96)} C ${p(111,104)}, ${p(124,118)}, ${p(128,134)} C ${p(114,123)}, ${p(100,114)}, ${p(80,112)} Z" fill="${col}"/>
+          <path d="M ${p(74, 134)} C ${p(96, 148)}, ${p(110, 166)}, ${p(114, 184)} C ${p(101, 170)}, ${p(85, 157)}, ${p(58, 148)} Z" fill="${col}"/>
+          <path d="M ${p(92, 96)} C ${p(111, 104)}, ${p(124, 118)}, ${p(128, 134)} C ${p(114, 123)}, ${p(100, 114)}, ${p(80, 112)} Z" fill="${col}"/>
         `;
     }
 
@@ -12500,15 +13708,15 @@ const MinnieAvatar = (function () {
     }
 
     function buildHeartPath(s) {
-        return `M 0 ${(0.96*s).toFixed(1)}
-                C ${(-0.16*s).toFixed(1)} ${(0.78*s).toFixed(1)}, ${(-1.14*s).toFixed(1)} ${(0.18*s).toFixed(1)}, ${(-1.14*s).toFixed(1)} ${(-0.42*s).toFixed(1)}
-                C ${(-1.14*s).toFixed(1)} ${(-0.96*s).toFixed(1)}, ${(-0.62*s).toFixed(1)} ${(-1.16*s).toFixed(1)}, 0 ${(-0.54*s).toFixed(1)}
-                C ${(0.62*s).toFixed(1)} ${(-1.16*s).toFixed(1)}, ${(1.14*s).toFixed(1)} ${(-0.96*s).toFixed(1)}, ${(1.14*s).toFixed(1)} ${(-0.42*s).toFixed(1)}
-                C ${(1.14*s).toFixed(1)} ${(0.18*s).toFixed(1)}, ${(0.16*s).toFixed(1)} ${(0.78*s).toFixed(1)}, 0 ${(0.96*s).toFixed(1)} Z`;
+        return `M 0 ${(0.96 * s).toFixed(1)}
+                C ${(-0.16 * s).toFixed(1)} ${(0.78 * s).toFixed(1)}, ${(-1.14 * s).toFixed(1)} ${(0.18 * s).toFixed(1)}, ${(-1.14 * s).toFixed(1)} ${(-0.42 * s).toFixed(1)}
+                C ${(-1.14 * s).toFixed(1)} ${(-0.96 * s).toFixed(1)}, ${(-0.62 * s).toFixed(1)} ${(-1.16 * s).toFixed(1)}, 0 ${(-0.54 * s).toFixed(1)}
+                C ${(0.62 * s).toFixed(1)} ${(-1.16 * s).toFixed(1)}, ${(1.14 * s).toFixed(1)} ${(-0.96 * s).toFixed(1)}, ${(1.14 * s).toFixed(1)} ${(-0.42 * s).toFixed(1)}
+                C ${(1.14 * s).toFixed(1)} ${(0.18 * s).toFixed(1)}, ${(0.16 * s).toFixed(1)} ${(0.78 * s).toFixed(1)}, 0 ${(0.96 * s).toFixed(1)} Z`;
     }
 
     function buildTeardropPath(s) {
-        return `M 0 ${(-1.2*s).toFixed(1)} C ${(0.55*s).toFixed(1)} ${(-0.2*s).toFixed(1)}, ${(0.85*s).toFixed(1)} ${(0.35*s).toFixed(1)}, ${(0.85*s).toFixed(1)} ${(0.75*s).toFixed(1)} A ${(0.85*s).toFixed(1)} ${(0.85*s).toFixed(1)} 0 1 1 ${(-0.85*s).toFixed(1)} ${(0.75*s).toFixed(1)} C ${(-0.85*s).toFixed(1)} ${(0.35*s).toFixed(1)}, ${(-0.55*s).toFixed(1)} ${(-0.2*s).toFixed(1)}, 0 ${(-1.2*s).toFixed(1)} Z`;
+        return `M 0 ${(-1.2 * s).toFixed(1)} C ${(0.55 * s).toFixed(1)} ${(-0.2 * s).toFixed(1)}, ${(0.85 * s).toFixed(1)} ${(0.35 * s).toFixed(1)}, ${(0.85 * s).toFixed(1)} ${(0.75 * s).toFixed(1)} A ${(0.85 * s).toFixed(1)} ${(0.85 * s).toFixed(1)} 0 1 1 ${(-0.85 * s).toFixed(1)} ${(0.75 * s).toFixed(1)} C ${(-0.85 * s).toFixed(1)} ${(0.35 * s).toFixed(1)}, ${(-0.55 * s).toFixed(1)} ${(-0.2 * s).toFixed(1)}, 0 ${(-1.2 * s).toFixed(1)} Z`;
     }
 
     function buildEyelidDefsAndBars(uid, expr, cxL, cxR, cy, rx, ry, lidCol) {
@@ -12524,8 +13732,8 @@ const MinnieAvatar = (function () {
             polyL = `${xL1},${yL1} ${xL2},${yL2} ${xL2},1024 ${xL1},1024`;
             polyR = `${xR1},${yR1} ${xR2},${yR2} ${xR2},1024 ${xR1},1024`;
             bars = `
-              <line x1="${(cxL - rx*1.05).toFixed(1)}" y1="${(cy - ry*0.70).toFixed(1)}" x2="${(cxL + rx*1.05).toFixed(1)}" y2="${(cy - ry*0.18).toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
-              <line x1="${(cxR - rx*1.05).toFixed(1)}" y1="${(cy - ry*0.18).toFixed(1)}" x2="${(cxR + rx*1.05).toFixed(1)}" y2="${(cy - ry*0.70).toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+              <line x1="${(cxL - rx * 1.05).toFixed(1)}" y1="${(cy - ry * 0.70).toFixed(1)}" x2="${(cxL + rx * 1.05).toFixed(1)}" y2="${(cy - ry * 0.18).toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+              <line x1="${(cxR - rx * 1.05).toFixed(1)}" y1="${(cy - ry * 0.18).toFixed(1)}" x2="${(cxR + rx * 1.05).toFixed(1)}" y2="${(cy - ry * 0.70).toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
             `;
         } else if (expr === 'cry') {
             const xL1 = cxL - rx * 1.35, yL1 = cy - ry * 0.18;
@@ -12535,29 +13743,29 @@ const MinnieAvatar = (function () {
             polyL = `${xL1},${yL1} ${xL2},${yL2} ${xL2},1024 ${xL1},1024`;
             polyR = `${xR1},${yR1} ${xR2},${yR2} ${xR2},1024 ${xR1},1024`;
             bars = `
-              <line x1="${(cxL - rx*1.06).toFixed(1)}" y1="${(cy - ry*0.26).toFixed(1)}" x2="${(cxL + rx*0.92).toFixed(1)}" y2="${(cy - ry*0.76).toFixed(1)}" stroke="${lidCol}" stroke-width="20" stroke-linecap="round"/>
-              <line x1="${(cxR - rx*0.92).toFixed(1)}" y1="${(cy - ry*0.76).toFixed(1)}" x2="${(cxR + rx*1.06).toFixed(1)}" y2="${(cy - ry*0.26).toFixed(1)}" stroke="${lidCol}" stroke-width="20" stroke-linecap="round"/>
+              <line x1="${(cxL - rx * 1.06).toFixed(1)}" y1="${(cy - ry * 0.26).toFixed(1)}" x2="${(cxL + rx * 0.92).toFixed(1)}" y2="${(cy - ry * 0.76).toFixed(1)}" stroke="${lidCol}" stroke-width="20" stroke-linecap="round"/>
+              <line x1="${(cxR - rx * 0.92).toFixed(1)}" y1="${(cy - ry * 0.76).toFixed(1)}" x2="${(cxR + rx * 1.06).toFixed(1)}" y2="${(cy - ry * 0.26).toFixed(1)}" stroke="${lidCol}" stroke-width="20" stroke-linecap="round"/>
             `;
         } else if (expr === 'sleep') {
             const yLid = cy + ry * 0.04;
             polyL = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
             polyR = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
             bars = `
-              <line x1="${(cxL - rx*1.08).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxL + rx*1.08).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
-              <line x1="${(cxR - rx*1.08).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxR + rx*1.08).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+              <line x1="${(cxL - rx * 1.08).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxL + rx * 1.08).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
+              <line x1="${(cxR - rx * 1.08).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxR + rx * 1.08).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="22" stroke-linecap="round"/>
             `;
         } else if (expr === 'nono') {
             const yLid = cy - ry * 0.34;
             polyL = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
             polyR = `0,${yLid} 1024,${yLid} 1024,1024 0,1024`;
             bars = `
-              <line x1="${(cxL - rx*1.04).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxL + rx*1.04).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>
-              <line x1="${(cxR - rx*1.04).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxR + rx*1.04).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>
+              <line x1="${(cxL - rx * 1.04).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxL + rx * 1.04).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>
+              <line x1="${(cxR - rx * 1.04).toFixed(1)}" y1="${yLid.toFixed(1)}" x2="${(cxR + rx * 1.04).toFixed(1)}" y2="${yLid.toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>
             `;
         } else if (expr === 'think' || expr === 'italian') {
             const yLidL = cy - ry * (expr === 'italian' ? 0.34 : 0.42);
             polyL = `0,${yLidL} 1024,${yLidL} 1024,1024 0,1024`;
-            bars = `<line x1="${(cxL - rx*1.04).toFixed(1)}" y1="${yLidL.toFixed(1)}" x2="${(cxL + rx*1.04).toFixed(1)}" y2="${(yLidL + 14).toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>`;
+            bars = `<line x1="${(cxL - rx * 1.04).toFixed(1)}" y1="${yLidL.toFixed(1)}" x2="${(cxL + rx * 1.04).toFixed(1)}" y2="${(yLidL + 14).toFixed(1)}" stroke="${lidCol}" stroke-width="21" stroke-linecap="round"/>`;
         }
 
         return {
@@ -12603,8 +13811,8 @@ const MinnieAvatar = (function () {
         if (expr === 'cry') {
             const dTear = buildTeardropPath(18);
             return `
-              <g data-mr="tearL" transform="translate(${(cxL - rx*0.62).toFixed(1)}, ${(cy + ry*0.55).toFixed(1)})"><path d="${dTear}" fill="#38bdf8"/></g>
-              <g data-mr="tearR" transform="translate(${(cxR + rx*0.62).toFixed(1)}, ${(cy + ry*0.55).toFixed(1)})"><path d="${dTear}" fill="#38bdf8"/></g>
+              <g data-mr="tearL" transform="translate(${(cxL - rx * 0.62).toFixed(1)}, ${(cy + ry * 0.55).toFixed(1)})"><path d="${dTear}" fill="#38bdf8"/></g>
+              <g data-mr="tearR" transform="translate(${(cxR + rx * 0.62).toFixed(1)}, ${(cy + ry * 0.55).toFixed(1)})"><path d="${dTear}" fill="#38bdf8"/></g>
             `;
         }
         if (expr === 'love') {
@@ -12669,7 +13877,7 @@ const MinnieAvatar = (function () {
                 <g clip-path="url(#${uid}-el)">
                   <g data-mr="pl" transform="translate(${g.cxL}, ${cY})">${buildPupilInnerMarkup(expr, true, g.pRx, g.pRy, pupilCol)}</g>
                 </g>
-                ${expr === 'cry' ? `<circle cx="${(g.cxL - g.pRx*0.42).toFixed(1)}" cy="${(cY + g.pRy*0.45).toFixed(1)}" r="10" fill="${tearHighlightCol}" opacity="0.9"/>` : ''}
+                ${expr === 'cry' ? `<circle cx="${(g.cxL - g.pRx * 0.42).toFixed(1)}" cy="${(cY + g.pRy * 0.45).toFixed(1)}" r="10" fill="${tearHighlightCol}" opacity="0.9"/>` : ''}
               </g>
             `;
         }
@@ -12694,7 +13902,7 @@ const MinnieAvatar = (function () {
                 <g clip-path="url(#${uid}-er)">
                   <g data-mr="pr" transform="translate(${g.cxR}, ${cY})">${buildPupilInnerMarkup(expr, false, g.pRx, g.pRy, pupilCol)}</g>
                 </g>
-                ${expr === 'cry' ? `<circle cx="${(g.cxR + g.pRx*0.42).toFixed(1)}" cy="${(cY + g.pRy*0.45).toFixed(1)}" r="10" fill="${tearHighlightCol}" opacity="0.9"/>` : ''}
+                ${expr === 'cry' ? `<circle cx="${(g.cxR + g.pRx * 0.42).toFixed(1)}" cy="${(cY + g.pRy * 0.45).toFixed(1)}" r="10" fill="${tearHighlightCol}" opacity="0.9"/>` : ''}
               </g>
             `;
         }
@@ -13372,7 +14580,7 @@ function setUiTheme(theme) {
     document.documentElement.setAttribute('data-theme', resolved);
     try {
         localStorage.setItem('moecher_ui_theme', resolved);
-    } catch (_) {}
+    } catch (_) { }
     syncUiThemeControls(resolved);
     if (window.MinnieAvatar && typeof window.MinnieAvatar.refreshTheme === 'function') {
         window.MinnieAvatar.refreshTheme();
@@ -13556,7 +14764,7 @@ async function startGeminiCliOAuthLoginUI() {
                     showLlmProviderStatusBanner(true, `✅ Google Ultra OAuth connected${st.email ? ' (' + st.email + ')' : ''}!`);
                     showToast(`Signed in to Google Ultra${st.email ? ' as ' + st.email : ''}`);
                 }
-            } catch {}
+            } catch { }
         }, 2000);
     } catch (e) {
         if (loginBtn) {
@@ -14059,6 +15267,7 @@ async function initModelSelector() {
                 if (active) {
                     currentModelData = active;
                     syncLlmProviderSettingsUI();
+                    applyModeSamplingProfileToUI(currentOperationalMode);
 
                     // Update System Resources (VRAM, RAM, SSD)
                     let resources = (localEntry && localEntry.resources) || active.resources || data.resources;
@@ -14066,7 +15275,7 @@ async function initModelSelector() {
                         try {
                             const sysRes = await fetch(`${getApiBase()}/api/system/resources`);
                             if (sysRes.ok) resources = await sysRes.json();
-                        } catch (_) {}
+                        } catch (_) { }
                     }
 
                     if (resources) {
@@ -14399,7 +15608,7 @@ function switchMCPModalMode(mode) {
             try {
                 const rawEnv = document.getElementById('mcp-server-env-input')?.value.trim();
                 if (rawEnv) env = JSON.parse(rawEnv);
-            } catch (e) {}
+            } catch (e) { }
 
             let sampleObj;
             if (transport === 'streamable-http' || transport === 'sse' || url) {
@@ -14466,7 +15675,7 @@ async function performMCPRegistrySearch(query) {
         try {
             const urlObj = new URL(query);
             query = urlObj.searchParams.get('q') || urlObj.searchParams.get('search') || '';
-        } catch (e) {}
+        } catch (e) { }
     }
     query = decodeURIComponent(query).trim();
 
@@ -14474,8 +15683,8 @@ async function performMCPRegistrySearch(query) {
         statusEl.style.display = 'flex';
         statusEl.className = 'mcp-json-status info';
         if (statusIconEl) statusIconEl.textContent = 'progress_activity';
-        if (statusTextEl) statusTextEl.textContent = query 
-            ? `Searching registry for "${query}"...` 
+        if (statusTextEl) statusTextEl.textContent = query
+            ? `Searching registry for "${query}"...`
             : 'Loading featured MCP servers from registry...';
     }
 
@@ -14641,7 +15850,7 @@ function selectMCPRegistryServer(index) {
 
     // Check if this server has variables that need filling (e.g. {tenant_id})
     const hasVariables = currentParsedMCPConfig && Object.keys(currentParsedMCPConfig.variables || {}).length > 0;
-    
+
     // Switch to JSON tab so user can review parameters & fill template variables
     switchMCPModalMode('json');
 
@@ -15356,10 +16565,10 @@ function processImageFile(file) {
         return;
     }
     const reader = new FileReader();
-    reader.onload = function(e) {
+    reader.onload = function (e) {
         const dataUrl = e.target.result;
         const img = new Image();
-        img.onload = function() {
+        img.onload = function () {
             activeImageAttachment = {
                 filename: file.name,
                 filesize: `${img.width}x${img.height}`,
@@ -15895,7 +17104,7 @@ const ThreeStudio = {
             geom.setIndex(indices);
             geom.computeVertexNormals();
             // Self-alias .geometry so both `const geo = createCappedSweep(...)` AND `const { geometry } = createCappedSweep(...)` work!
-            try { Object.defineProperty(geom, 'geometry', { value: geom, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(geom, 'geometry', { value: geom, configurable: true }); } catch (_) { }
             return geom;
         },
 
@@ -15968,7 +17177,7 @@ const ThreeStudio = {
                 radSegs = Math.max(6, Math.floor(o.radialSegments || 20));
                 isClosed = Boolean(o.closed);
             } else if (typeof tubularSegmentsOrHeight === 'number' && (!Number.isInteger(tubularSegmentsOrHeight) || tubularSegmentsOrHeight < 4) &&
-                       (radiusOrMat === undefined || typeof radiusOrMat === 'object')) {
+                (radiusOrMat === undefined || typeof radiusOrMat === 'object')) {
                 // 2nd arg is float radius, e.g. createCappedTube(pts, 0.07, { radialSegments: 24 })
                 radius = Math.max(0.002, tubularSegmentsOrHeight);
                 const o = (typeof radiusOrMat === 'object' && radiusOrMat !== null) ? radiusOrMat : {};
@@ -16010,7 +17219,7 @@ const ThreeStudio = {
                         return merged;
                     }
                 }
-            } catch(e) {
+            } catch (e) {
                 console.warn('[3D Studio helpers.createCappedTube] merge fallback:', e);
             }
             tubeGeom.computeVertexNormals();
@@ -16086,11 +17295,11 @@ const ThreeStudio = {
             if (THREE.BufferGeometryUtils && typeof THREE.BufferGeometryUtils.mergeVertices === 'function') {
                 try {
                     res = THREE.BufferGeometryUtils.mergeVertices(geometry, tolerance);
-                } catch(e) {}
+                } catch (e) { }
             }
             try {
                 res.computeVertexNormals();
-            } catch(e) {}
+            } catch (e) { }
             return res;
         },
 
@@ -16141,7 +17350,7 @@ const ThreeStudio = {
                     geometry.attributes.uv = attr;
                 }
                 geometry.uvsNeedUpdate = true;
-            } catch(e) {
+            } catch (e) {
                 console.warn('[3D Studio applyCylindricalUV]', e);
             }
             return geometry;
@@ -16189,7 +17398,7 @@ const ThreeStudio = {
                     geometry.attributes.uv = attr;
                 }
                 geometry.uvsNeedUpdate = true;
-            } catch(e) {
+            } catch (e) {
                 console.warn('[3D Studio applyPlanarUV]', e);
             }
             return geometry;
@@ -16234,7 +17443,7 @@ const ThreeStudio = {
                 }
                 geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
                 geometry.uvsNeedUpdate = true;
-            } catch(e) {
+            } catch (e) {
                 console.warn('[3D Studio applyBoxUV]', e);
             }
             return geometry;
@@ -16343,7 +17552,7 @@ const ThreeStudio = {
                     const bg = this._measureCornerBackground(state.ctx, state.iw, state.ih);
                     return new THREE.Color(bg.rgb[0], bg.rgb[1], bg.rgb[2]);
                 }
-            } catch (e) {}
+            } catch (e) { }
             return new THREE.Color(0xf2f2f2);
         },
 
@@ -16370,7 +17579,7 @@ const ThreeStudio = {
                     if (fgN > 0) return new THREE.Color(fgR / fgN, fgG / fgN, fgB / fgN);
                     if (allN > 0) return new THREE.Color(allR / allN, allG / allN, allB / allN);
                 }
-            } catch (e) {}
+            } catch (e) { }
             return new THREE.Color(0xd6d3d1);
         },
 
@@ -16413,7 +17622,7 @@ const ThreeStudio = {
                     }
                     return new THREE.Color(rgb[0], rgb[1], rgb[2]);
                 }
-            } catch(e) {
+            } catch (e) {
                 console.warn('[3D Studio sampleColor]', e);
             }
             return new THREE.Color(0xe5e5e5);
@@ -16492,10 +17701,10 @@ const ThreeStudio = {
                 if (prop in t) {
                     const val = t[prop];
                     if (typeof val === 'function') {
-                        return function(...args) {
+                        return function (...args) {
                             const res = val.apply(t, args);
                             if (res && res.isBufferGeometry && !('geometry' in res)) {
-                                try { Object.defineProperty(res, 'geometry', { value: res, configurable: true }); } catch (_) {}
+                                try { Object.defineProperty(res, 'geometry', { value: res, configurable: true }); } catch (_) { }
                             }
                             return res;
                         };
@@ -16587,7 +17796,7 @@ const ThreeStudio = {
                             child.geometry = welded;
                             geom = welded;
                         }
-                    } catch(e) {
+                    } catch (e) {
                         console.warn('[3D Studio Healer] Vertex weld note:', e);
                     }
                 }
@@ -16595,7 +17804,7 @@ const ThreeStudio = {
                 try {
                     geom.computeVertexNormals();
                     geom.computeBoundingBox();
-                } catch(e) {}
+                } catch (e) { }
 
                 if (child.material) {
                     const mats = Array.isArray(child.material) ? child.material : [child.material];
@@ -16737,7 +17946,7 @@ const ThreeStudio = {
                     });
                 }
             }
-        } catch (e) {}
+        } catch (e) { }
     },
 
     init() {
@@ -16852,12 +18061,12 @@ const ThreeStudio = {
         requestAnimationFrame(() => this.animate());
         if (this.modelGroup) {
             if (this.modelGroup.userData && typeof this.modelGroup.userData.animate === 'function') {
-                try { this.modelGroup.userData.animate(); } catch (_) {}
+                try { this.modelGroup.userData.animate(); } catch (_) { }
             }
             for (let i = 0; i < this.modelGroup.children.length; i++) {
                 const ch = this.modelGroup.children[i];
                 if (ch && ch.userData && typeof ch.userData.animate === 'function') {
-                    try { ch.userData.animate(); } catch (_) {}
+                    try { ch.userData.animate(); } catch (_) { }
                 }
             }
         }
@@ -17104,7 +18313,7 @@ const ThreeStudio = {
     updateSelectedMaterial() {
         if (!this.selectedObject || !this.selectedObject.material) return;
         const mat = Array.isArray(this.selectedObject.material) ? this.selectedObject.material[0] : this.selectedObject.material;
-        
+
         const colorInput = document.getElementById('mesh-color-picker');
         const colorHex = document.getElementById('mesh-color-hex');
         if (colorInput && mat.color) {
@@ -17565,7 +18774,7 @@ const ThreeStudio = {
             if (this.cropper.isDragging) {
                 this.cropper.isDragging = false;
                 this.cropper.dragMode = null;
-                try { canvas.releasePointerCapture(e.pointerId); } catch(ex) {}
+                try { canvas.releasePointerCapture(e.pointerId); } catch (ex) { }
                 this.renderCropCanvas();
             }
         };
@@ -18009,18 +19218,18 @@ const ThreeStudio = {
         const ThreeProxy = new Proxy(THREE, {
             get(target, prop, receiver) {
                 if (prop === 'Scene') {
-                    return function() {
+                    return function () {
                         const grp = new THREE.Group();
                         targetGroup.add(grp);
                         return grp;
                     };
                 }
                 if (prop === 'WebGLRenderer') {
-                    return function() {
+                    return function () {
                         return {
-                            setSize: () => {},
-                            render: () => {},
-                            setPixelRatio: () => {},
+                            setSize: () => { },
+                            render: () => { },
+                            setPixelRatio: () => { },
                             shadowMap: {},
                             domElement: document.createElement('div')
                         };
@@ -18037,7 +19246,7 @@ const ThreeStudio = {
                 // Polyfill THREE.CapsuleGeometry (introduced in Three.js r139, missing in r128!)
                 if (prop === 'CapsuleGeometry' || prop === 'CapsuleBufferGeometry') {
                     if (typeof target[prop] === 'function') return target[prop];
-                    return function(radius = 1, length = 1, capSegments = 8, radialSegments = 16) {
+                    return function (radius = 1, length = 1, capSegments = 8, radialSegments = 16) {
                         const r = Math.max(1e-4, Number(radius) || 1);
                         const len = Math.max(0, Number(length) || 0);
                         const capSegs = Math.max(4, Math.floor(Number(capSegments) || 8));
@@ -18063,18 +19272,18 @@ const ThreeStudio = {
                 // Polyfill THREE.RoundedBoxGeometry via helpers.createRoundedBox
                 if (prop === 'RoundedBoxGeometry') {
                     if (typeof target.RoundedBoxGeometry === 'function') return target.RoundedBoxGeometry;
-                    return function(width = 1, height = 1, depth = 1, segments = 4, radius = 0.08) {
+                    return function (width = 1, height = 1, depth = 1, segments = 4, radius = 0.08) {
                         return ThreeStudio.helpers.createRoundedBox(width, height, depth, radius, segments);
                     };
                 }
 
                 // Route MeshStandardMaterial with clearcoat/transmission/sheen/ior to MeshPhysicalMaterial in r128
                 if (prop === 'MeshStandardMaterial' && typeof target.MeshPhysicalMaterial === 'function') {
-                    return function(params) {
+                    return function (params) {
                         if (params && typeof params === 'object' &&
                             (params.clearcoat !== undefined || params.clearcoatRoughness !== undefined ||
-                             params.transmission !== undefined || params.ior !== undefined ||
-                             params.sheen !== undefined || params.thickness !== undefined)) {
+                                params.transmission !== undefined || params.ior !== undefined ||
+                                params.sheen !== undefined || params.thickness !== undefined)) {
                             const cleanedParams = Object.assign({}, params);
                             delete cleanedParams.thickness;
                             delete cleanedParams.specularIntensity;
@@ -18086,7 +19295,7 @@ const ThreeStudio = {
 
                 // Auto-close open Lathe profiles to prevent holes
                 if (prop === 'LatheGeometry' || prop === 'LatheBufferGeometry') {
-                    return function(points, segments, phiStart, phiLength) {
+                    return function (points, segments, phiStart, phiLength) {
                         if (Array.isArray(points) && points.length > 1) {
                             return ThreeStudio.helpers.createWatertightLathe(points, segments, phiStart, phiLength);
                         }
@@ -18117,24 +19326,24 @@ const ThreeStudio = {
         const dummyElement = document.createElement('div');
         const fakeDoc = {
             body: {
-                appendChild: () => {},
+                appendChild: () => { },
                 style: {}
             },
             createElement: (tag) => document.createElement(tag),
             getElementById: (id) => dummyElement,
             querySelector: (sel) => dummyElement,
             querySelectorAll: (sel) => [],
-            addEventListener: () => {},
-            removeEventListener: () => {}
+            addEventListener: () => { },
+            removeEventListener: () => { }
         };
         const fakeWin = {
             innerWidth: 600,
             innerHeight: 400,
-            addEventListener: () => {},
-            removeEventListener: () => {}
+            addEventListener: () => { },
+            removeEventListener: () => { }
         };
         const fakeRaf = (cb) => {
-            try { cb(0); } catch(e) {}
+            try { cb(0); } catch (e) { }
             return 1;
         };
 
@@ -18578,7 +19787,7 @@ async function startVoiceRecognition() {
 
     try {
         if (speechRecognitionInstance) {
-            try { speechRecognitionInstance.abort(); } catch (e) {}
+            try { speechRecognitionInstance.abort(); } catch (e) { }
         }
 
         speechRecognitionInstance = new SpeechClass();
@@ -18616,7 +19825,7 @@ async function startVoiceRecognition() {
 
             const currentSpoken = (speechFinalTranscript + (interimTranscript ? ' ' + interimTranscript : '')).trim();
             const prefix = preSpeechInputValue.trim();
-            
+
             if (prefix && currentSpoken) {
                 chatInput.value = prefix + ' ' + currentSpoken;
             } else {
@@ -18738,7 +19947,7 @@ function terminateVoiceRecognition() {
         inst.onstart = null;
         try {
             inst.abort();
-        } catch (e) {}
+        } catch (e) { }
     }
 
     speechFinalTranscript = '';
@@ -18769,7 +19978,7 @@ function stopVoiceRecognition(sendNow = false) {
         inst.onstart = null;
         try {
             inst.abort();
-        } catch (e) {}
+        } catch (e) { }
         speechRecognitionInstance = null;
     }
 
@@ -18830,7 +20039,7 @@ function cleanTextForSpeech(raw) {
 
     // Never speak tool activity markup
     text = text.replace(/<div class="tool-activity-block[\s\S]*?<\/div>/gi, '');
-    
+
     // Never speak raw tool calls, DSML, or JSON tool signatures
     text = stripToolCallsFromText(text);
 
@@ -18841,33 +20050,33 @@ function cleanTextForSpeech(raw) {
     // Replace full code blocks with a brief spoken placeholder
     text = text.replace(/```[\s\S]*?```/g, ' [code snippet omitted] ');
     text = text.replace(/```[\s\S]*$/g, '');
-    
+
     // Remove inline code ticks
     text = text.replace(/`([^`]+)`/g, '$1');
-    
+
     // Remove HTML tags
     text = text.replace(/<\/?[^>]+(>|$)/g, ' ');
-    
+
     // Clean markdown links [label](url) -> label
     text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-    
+
     // Remove markdown headers, bold, italics, quotes
     text = text.replace(/#{1,6}\s+/g, '');
     text = text.replace(/[*_]{1,3}([^*_]+)[*_]{1,3}/g, '$1');
     text = text.replace(/^\s*>\s*/gm, '');
     text = text.replace(/^[-*+]\s+/gm, '');
-    
+
     // Clean URLs
     text = text.replace(/https?:\/\/\S+/gi, 'web link');
-    
+
     // Collapse excess whitespace
     text = text.replace(/\s+/g, ' ').trim();
-    
+
     // Truncate if gigantic to avoid endless speaking
     if (text.length > 2500) {
         text = text.slice(0, 2500) + '... and more details in the message.';
     }
-    
+
     return text;
 }
 
@@ -19308,4 +20517,3 @@ document.addEventListener('DOMContentLoaded', () => {
     initVoiceRecognitionUI();
     fetchSessionsList();
 });
-

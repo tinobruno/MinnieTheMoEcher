@@ -5764,6 +5764,31 @@ inline std::string get_builtin_tools_json() {
   {
     "type": "function",
     "function": {
+      "name": "inspect_live_preview",
+      "description": "Inspect live runtime state, console logs/warnings, DOM elements, and simulate user interactions (click, key press/hold, input, frame wait) inside the Live Browser & WebGL2 Preview iframe.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Optional workspace .html file path to load into Live Preview if not already active."
+          },
+          "actions": {
+            "type": "array",
+            "description": "Optional ordered UI interactions to perform before evaluating expression, e.g. [{\"type\":\"click\",\"selector\":\"#start\"}, {\"type\":\"key\",\"key\":\"ArrowUp\",\"duration_ms\":250}, {\"type\":\"wait\",\"duration_ms\":200}].",
+            "items": { "type": "object" }
+          },
+          "expression": {
+            "type": "string",
+            "description": "Optional JavaScript expression evaluated in the live preview global scope to inspect runtime variables, DOM state, or computed values."
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "execute_command",
       "description": "Execute a safe terminal or shell command on the local host system (e.g. dir, python script.py, git status, ninja -C build, cargo test) and return its output.",
       "parameters": {
@@ -5852,12 +5877,13 @@ inline std::string canonicalize_and_validate_tool_name(std::string fn_name) {
     else if (fn_name == "grep" || fn_name == "grep_search" || fn_name == "ripgrep" || fn_name == "rg" || fn_name == "find_in_files" || fn_name == "search_code") fn_name = "search_files";
     else if (fn_name == "write" || fn_name == "create_file") fn_name = "write_file";
     else if (fn_name == "edit" || fn_name == "modify_file") fn_name = "edit_file";
+    else if (fn_name == "browser_eval" || fn_name == "eval_preview" || fn_name == "inspect_preview" || fn_name == "preview_eval" || fn_name == "browser_console") fn_name = "inspect_live_preview";
     else if (fn_name == "set_expression" || fn_name == "avatar_expression" || fn_name == "express_emotion" || fn_name == "minnie_emotion") fn_name = "minnie_express";
 
     bool is_valid_tool_name =
         (fn_name == "web_search" || fn_name == "youtube_search" || fn_name == "fetch_url" ||
          fn_name == "read_file" || fn_name == "list_directory" || fn_name == "search_files" ||
-         fn_name == "write_file" || fn_name == "edit_file" ||
+         fn_name == "write_file" || fn_name == "edit_file" || fn_name == "inspect_live_preview" ||
          fn_name == "execute_command" || fn_name == "record_finding" || fn_name == "record_ruled_out" ||
          fn_name == "create_3d_model" || fn_name == "model_3d" || fn_name == "minnie_express" ||
          fn_name.rfind("mcp__", 0) == 0 || fn_name.rfind("tinobruno-", 0) == 0);
@@ -6279,6 +6305,8 @@ inline std::string scrub_dsml_and_tool_tags(const std::string& text) {
         {"<dsml>", "</dsml>"},
         {"<tool_call>", "</tool_call>"},
         {"<tool_calls>", "</tool_calls>"},
+        {"<function=", "</function>"},
+        {"<function name=", "</function>"},
         {"<\xef\xbd\x9c" "tool call begin\xef\xbd\x9c>", "<\xef\xbd\x9c" "tool call end\xef\xbd\x9c>"},
         {"<|tool call begin|>", "<|tool call end|>"}
     };
@@ -6312,7 +6340,13 @@ inline std::string scrub_dsml_and_tool_tags(const std::string& text) {
                     tag_lower.find("tool_call") != std::string::npos ||
                     tag_lower.find("tool call") != std::string::npos ||
                     tag_lower.find("tool sep") != std::string::npos ||
-                    tag_lower.find("tool outputs") != std::string::npos) {
+                    tag_lower.find("tool outputs") != std::string::npos ||
+                    tag_lower.rfind("<function=", 0) == 0 ||
+                    tag_lower.rfind("<function name=", 0) == 0 ||
+                    tag_lower == "</function>" ||
+                    tag_lower.rfind("<parameter=", 0) == 0 ||
+                    tag_lower.rfind("<parameter name=", 0) == 0 ||
+                    tag_lower == "</parameter>") {
                     out.erase(i, close - i + 1);
                     continue;
                 }
@@ -6577,12 +6611,21 @@ inline void extract_tool_calls(
         if (!out_tool_calls.empty() || had_unparsed_salvage) return;
     }
 
-    // 1.5 Check standalone Qwen/Nemotron <function=NAME> ... </function> without <tool_call> wrapper
+    // 1.5 Check standalone Qwen/Nemotron <function=NAME> ... </function> (supports 1 or more calls) without <tool_call> wrapper
     {
         std::string lower_resp = to_lower_ascii(response_text);
-        size_t fn_pos = lower_resp.find("<function=");
-        if (fn_pos == std::string::npos) fn_pos = lower_resp.find("<function name=");
-        if (fn_pos != std::string::npos) {
+        size_t search_from = 0;
+        std::string clean_acc;
+        size_t last_kept = 0;
+        while (search_from < lower_resp.size()) {
+            size_t fn_eq = lower_resp.find("<function=", search_from);
+            size_t fn_nm = lower_resp.find("<function name=", search_from);
+            size_t fn_pos = std::string::npos;
+            if (fn_eq != std::string::npos && fn_nm != std::string::npos) fn_pos = std::min(fn_eq, fn_nm);
+            else if (fn_eq != std::string::npos) fn_pos = fn_eq;
+            else fn_pos = fn_nm;
+            if (fn_pos == std::string::npos) break;
+
             size_t fn_end = lower_resp.find("</function>", fn_pos);
             std::string fn_block = (fn_end != std::string::npos)
                 ? response_text.substr(fn_pos, (fn_end + 11) - fn_pos)
@@ -6590,11 +6633,17 @@ inline void extract_tool_calls(
             ToolCall tc;
             if (try_parse_xml_function_call(fn_block, tc, ++call_idx)) {
                 out_tool_calls.push_back(tc);
-                std::string before = response_text.substr(0, fn_pos);
-                std::string after = (fn_end != std::string::npos) ? response_text.substr(fn_end + 11) : "";
-                out_clean_content = scrub_dsml_and_tool_tags(before + after);
-                return;
+                clean_acc.append(response_text, last_kept, fn_pos - last_kept);
+                last_kept = (fn_end != std::string::npos) ? (fn_end + 11) : response_text.size();
+                search_from = last_kept;
+            } else {
+                search_from = fn_pos + 9;
             }
+        }
+        if (!out_tool_calls.empty()) {
+            clean_acc.append(response_text, last_kept, response_text.size() - last_kept);
+            out_clean_content = scrub_dsml_and_tool_tags(clean_acc);
+            return;
         }
     }
 
