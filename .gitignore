@@ -1,7 +1,9 @@
 # Build directory & CMake artifacts
-build/
-build_baseline/
-build_amd/
+/build/
+/build_baseline/
+/build_amd/
+!web/vendor/three/build/
+!web/vendor/three/build/**
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake

@@ -18,9 +18,14 @@ MIME_MAP = {
 }
 
 
+TEXT_EXTS = {'.html', '.css', '.js', '.mjs', '.json', '.svg', '.metal'}
+
+
 def file_to_c_array(file_path):
     with open(file_path, 'rb') as f:
         data = f.read()
+    if os.path.splitext(file_path)[1].lower() in TEXT_EXTS:
+        data = data.replace(b'\r\n', b'\n')
     if not data:
         return '0', 0
     lines = []
@@ -169,7 +174,7 @@ inline std::string_view FAVICON_SVG() {{
 }} // namespace moecher::embedded_web
 '''
 
-    with open(out_path, 'w', encoding='utf-8') as f:
+    with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(header)
     print(
         f"Generated {out_path} successfully "
@@ -185,7 +190,7 @@ inline std::string_view FAVICON_SVG() {{
         mp = os.path.join(metal_dir, mfn)
         if os.path.exists(mp):
             with open(mp, 'rb') as mf_in:
-                combined_metal += mf_in.read() + b'\n'
+                combined_metal += mf_in.read().replace(b'\r\n', b'\n') + b'\n'
     if combined_metal:
         metal_out_path = os.path.join(base_dir, 'src', 'embedded_metal.hpp')
         lines = []
@@ -210,7 +215,7 @@ inline std::string_view KERNELS_METAL() {{
 
 }} // namespace moecher::embedded_metal
 '''
-        with open(metal_out_path, 'w', encoding='utf-8') as mf:
+        with open(metal_out_path, 'w', encoding='utf-8', newline='\n') as mf:
             mf.write(metal_hdr)
         print(f"Generated {metal_out_path} successfully ({metal_len} B Metal shaders)")
 

@@ -1419,7 +1419,8 @@ __global__ void qf4_ple_conv_update_kernel(
     float* __restrict__ hist,
     int hc_total,
     int M,
-    float* __restrict__ hist_after_m0_out)
+    float* __restrict__ hist_after_m0_out,
+    float* __restrict__ hist_after_m1_out)
 {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= hc_total) return;
@@ -1451,6 +1452,9 @@ __global__ void qf4_ple_conv_update_kernel(
         if (m == 0 && hist_after_m0_out != nullptr) {
             #pragma unroll
             for (int i = 0; i < 9; ++i) hist_after_m0_out[(size_t)i * hc_total + ch] = pad[i];
+        } else if (m == 1 && hist_after_m1_out != nullptr) {
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) hist_after_m1_out[(size_t)i * hc_total + ch] = pad[i];
         }
     }
 
@@ -1476,7 +1480,8 @@ __global__ void __launch_bounds__(128) qf4_gdn_conv_silu_l2norm_batchM_kernel(
     int qkv_dim,
     int M,
     float eps,
-    float* __restrict__ conv_after_m0_out)
+    float* __restrict__ conv_after_m0_out,
+    float* __restrict__ conv_after_m1_out)
 {
     __shared__ float smem[4];
     const int blk = blockIdx.x; // 0 .. qkv_dim / head_dim - 1
@@ -1507,6 +1512,10 @@ __global__ void __launch_bounds__(128) qf4_gdn_conv_silu_l2norm_batchM_kernel(
             conv_after_m0_out[0 * qkv_dim + c] = s0;
             conv_after_m0_out[1 * qkv_dim + c] = s1;
             conv_after_m0_out[2 * qkv_dim + c] = s2;
+        } else if (m == 1 && conv_after_m1_out != nullptr) {
+            conv_after_m1_out[0 * qkv_dim + c] = s0;
+            conv_after_m1_out[1 * qkv_dim + c] = s1;
+            conv_after_m1_out[2 * qkv_dim + c] = s2;
         }
     }
 
@@ -1553,7 +1562,8 @@ __global__ void __launch_bounds__(512, 1) qf4_gdn_recurrence_norm_q8_kernel(
     int M,
     float eps,
     bool sigmoid_gate,
-    float* __restrict__ ssm_after_m0_out)
+    float* __restrict__ ssm_after_m0_out,
+    float* __restrict__ ssm_after_m1_out)
 {
     __shared__ float q_sh[128];
     __shared__ float k_sh[128];
@@ -1621,6 +1631,12 @@ __global__ void __launch_bounds__(512, 1) qf4_gdn_recurrence_norm_q8_kernel(
             for (int u = 0; u < 32; ++u) {
                 S0[(i_base + u) * 128 + j] = s_reg[u];
             }
+        } else if (m == 1 && ssm_after_m1_out != nullptr) {
+            float* S1 = ssm_after_m1_out + (size_t)h * (128 * 128);
+            #pragma unroll
+            for (int u = 0; u < 32; ++u) {
+                S1[(i_base + u) * 128 + j] = s_reg[u];
+            }
         }
 
         if (rg == 0) {
@@ -1680,7 +1696,8 @@ __global__ void qf4_gdn_recurrence_general_kernel(
     int M,
     float eps,
     bool sigmoid_gate,
-    float* __restrict__ ssm_after_m0_out)
+    float* __restrict__ ssm_after_m0_out,
+    float* __restrict__ ssm_after_m1_out)
 {
     const int h   = blockIdx.x;
     const int j   = threadIdx.x;
@@ -1718,6 +1735,11 @@ __global__ void qf4_gdn_recurrence_general_kernel(
             float* S0 = ssm_after_m0_out + (size_t)h * (head_dim * head_dim);
             for (int i = 0; i < head_dim; ++i) {
                 S0[i * head_dim + j] = S[i * head_dim + j];
+            }
+        } else if (m == 1 && ssm_after_m1_out != nullptr) {
+            float* S1 = ssm_after_m1_out + (size_t)h * (head_dim * head_dim);
+            for (int i = 0; i < head_dim; ++i) {
+                S1[i * head_dim + j] = S[i * head_dim + j];
             }
         }
         __syncthreads();
@@ -1872,7 +1894,8 @@ __global__ void __launch_bounds__(256) qf4_qsa_indexer_update_k_kernel(
     int sec_h,
     int sec_w,
     float eps,
-    float* __restrict__ idx_tail_after_m0_out)
+    float* __restrict__ idx_tail_after_m0_out,
+    float* __restrict__ idx_tail_after_m1_out)
 {
     __shared__ float smem[8];
     __shared__ float s_vec[256];
@@ -1901,6 +1924,11 @@ __global__ void __launch_bounds__(256) qf4_qsa_indexer_update_k_kernel(
         if (m == 0 && idx_tail_after_m0_out != nullptr) {
             for (int i = d; i < idx_block_size * tail_stride; i += 256) {
                 idx_tail_after_m0_out[i] = idx_tail[i];
+            }
+            __syncthreads();
+        } else if (m == 1 && idx_tail_after_m1_out != nullptr) {
+            for (int i = d; i < idx_block_size * tail_stride; i += 256) {
+                idx_tail_after_m1_out[i] = idx_tail[i];
             }
             __syncthreads();
         }
@@ -3272,7 +3300,6 @@ void qf4_ple_forward_batchM_cuda(
     float* conv_after_m0_out,
     float* conv_after_m1_out)
 {
-    (void)conv_after_m1_out;
     if (M <= 0) return;
     const int hc_tot = d.hc_total();
     float* key_buf   = scratch;                            // [M, hc_tot]
@@ -3289,7 +3316,7 @@ void qf4_ple_forward_batchM_cuda(
         gated_buf, normd_buf, d.hidden_size, d.hc_count, eps);
 
     qf4_ple_conv_update_kernel<<<(hc_tot + 255) / 256, 256, 0, stream>>>(
-        R, gated_buf, normd_buf, ple_conv_w, ple_conv_type, conv_state, hc_tot, M, conv_after_m0_out);
+        R, gated_buf, normd_buf, ple_conv_w, ple_conv_type, conv_state, hc_tot, M, conv_after_m0_out, conv_after_m1_out);
 }
 
 void qf4_gdn_forward_batchM_cuda(
@@ -3318,8 +3345,6 @@ void qf4_gdn_forward_batchM_cuda(
     float* conv_after_m1_out,
     float* ssm_after_m1_out)
 {
-    (void)conv_after_m1_out;
-    (void)ssm_after_m1_out;
     if (M <= 0) return;
     const int qk_dim  = d.gdn_qk_dim();
     const int v_dim   = d.gdn_v_dim();
@@ -3341,7 +3366,7 @@ void qf4_gdn_forward_batchM_cuda(
 
     const int n_conv_blocks = qkv_dim / d.gdn_head_dim;
     qf4_gdn_conv_silu_l2norm_batchM_kernel<<<n_conv_blocks, d.gdn_head_dim, 0, stream>>>(
-        conv_state, qkv_raw, w_conv_f32, qkv_conv, d.gdn_k_heads, d.gdn_head_dim, qkv_dim, M, eps, conv_after_m0_out);
+        conv_state, qkv_raw, w_conv_f32, qkv_conv, d.gdn_k_heads, d.gdn_head_dim, qkv_dim, M, eps, conv_after_m0_out, conv_after_m1_out);
 
     const int n_ab = M * d.gdn_v_heads;
     qf4_gdn_gate_beta_act_kernel<<<(n_ab + 255) / 256, 256, 0, stream>>>(
@@ -3353,11 +3378,11 @@ void qf4_gdn_forward_batchM_cuda(
         qf4_gdn_recurrence_norm_q8_kernel<<<d.gdn_v_heads, rec_block, 0, stream>>>(
             ssm_state, qkv_conv, g_act, beta_act, ssm_norm_f32, z_buf, gated,
             need_q8 ? (block_q8_1*)q8_scratch : nullptr,
-            d.gdn_k_heads, d.gdn_v_heads, qkv_dim, qk_dim, v_dim, M, eps, d.gdn_sigmoid_gate, ssm_after_m0_out);
+            d.gdn_k_heads, d.gdn_v_heads, qkv_dim, qk_dim, v_dim, M, eps, d.gdn_sigmoid_gate, ssm_after_m0_out, ssm_after_m1_out);
     } else {
         qf4_gdn_recurrence_general_kernel<<<d.gdn_v_heads, d.gdn_head_dim, 0, stream>>>(
             ssm_state, qkv_conv, g_act, beta_act, ssm_norm_f32, z_buf, gated,
-            d.gdn_k_heads, d.gdn_v_heads, d.gdn_head_dim, M, eps, d.gdn_sigmoid_gate, ssm_after_m0_out);
+            d.gdn_k_heads, d.gdn_v_heads, d.gdn_head_dim, M, eps, d.gdn_sigmoid_gate, ssm_after_m0_out, ssm_after_m1_out);
         if (need_q8) {
             qf4_quantize_q8_1_cuda(gated, q8_scratch, M * v_dim, stream);
         }
@@ -3397,7 +3422,6 @@ void qf4_qsa_forward_batchM_cuda(
     float* idx_tail_after_m0_out,
     float* idx_tail_after_m1_out)
 {
-    (void)idx_tail_after_m1_out;
     if (M <= 0) return;
     const int q_dim     = d.qsa_q_dim();
     const int kv_dim    = d.qsa_kv_dim();
@@ -3441,7 +3465,7 @@ void qf4_qsa_forward_batchM_cuda(
         idx_k_raw, idx_k_norm_f32, idx_pooled, idx_tail,
         pos_start, d_mrope_pos, M,
         d.idx_head_dim, d.idx_block_size,
-        d.rope_dim, d.rope_theta, d.mrope_sec_h, d.mrope_sec_w, eps, idx_tail_after_m0_out);
+        d.rope_dim, d.rope_theta, d.mrope_sec_h, d.mrope_sec_w, eps, idx_tail_after_m0_out, idx_tail_after_m1_out);
 
     const int max_sel_stride = d.idx_topk + d.idx_block_size;
     int32_t* sel_counts = nullptr;
