@@ -3,10 +3,10 @@
 ;  With hardware parameter configuration and dual model shortcuts
 ; ─────────────────────────────────────────────────────────────────────────────
 
-#define MyAppName "Moecher Inference Engine"
+#define MyAppName "MinnieTheMoEcher"
 #define MyAppVersion "2.10"
 #define MyAppPublisher "MinnieTheMoEcher Project"
-#define MyAppExeName "moecher.exe"
+#define MyAppExeName "MinnieTheMoEcher.exe"
 
 [Setup]
 AppId={{C8E9A4B2-7104-4F93-A65E-91F26815B3DE}
@@ -36,8 +36,8 @@ Name: "full"; Description: "Standard Installation (Server, Web UI, and Model sel
 Name: "custom"; Description: "Custom Installation"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "Moecher Engine Core & Web UI (~40 MB)"; Types: full custom; Flags: fixed
-Name: "dl_qwen4_16g"; Description: "Download Official Qwen4-35B-A3B Vision+MTP imatrix (~24.8 GB) - 16GB All-VRAM [Recommended]"; Types: full custom
+Name: "core"; Description: "MinnieTheMoEcher Desktop App, Engine Core & Web UI"; Types: full custom; Flags: fixed
+Name: "dl_qwen4_16g"; Description: "Pre-download Qwen4-35B-A3B Vision+MTP imatrix (~24.8 GB) - 16GB All-VRAM [or download later in App]"; Types: custom
 Name: "dl_qwen4_q4"; Description: "Download Official Qwen4-35B-A3B Vision+MTP Q4_K (~32.1 GB) - 16GB Hybrid / 24GB+ All-VRAM"; Types: custom
 Name: "dl_nemotron_bolt_24gb"; Description: "Download NVIDIA Nemotron 3.5 Bolt 24GB 74B-A9B IQ2_XXS (~30.0 GB) - 16GB/24GB GPU"; Types: custom
 Name: "dl_nemotron_bolt"; Description: "Download NVIDIA Nemotron 3.5 Bolt 74B-A9B NVFP4 (~67.5 GB) from Hugging Face"; Types: custom
@@ -53,7 +53,8 @@ Name: "dl_deepseek_v41"; Description: "Download DeepSeek V4.1-Flash (552B/14B Ac
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Core Binaries & CUDA cuBLAS Runtime (cudart is statically linked via CUDA::cudart_static)
+; Native Desktop Launcher + Core Inference Engine + CUDA cuBLAS Runtime (cudart statically linked)
+Source: "..\build\Release\MinnieTheMoEcher.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: core
 Source: "..\build\Release\moecher.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: core
 Source: "..\build\cuda_redist\cublas*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: core
 
@@ -74,31 +75,26 @@ Source: "..\graphics\moecher.ico"; DestDir: "{app}"; Flags: ignoreversion; Compo
 Source: "..\web\*"; DestDir: "{app}\web"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: core
 
 [Icons]
-; Start Menu Shortcuts
-Name: "{group}\Moecher (Qwen4 35B-A3B 16GB All-VRAM)"; Filename: "{app}\start_qwen4_16g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (Qwen4 35B-A3B Q4_K Hybrid/24GB)"; Filename: "{app}\start_qwen4_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (Nemotron 3.5 Bolt 16GB Hybrid)"; Filename: "{app}\start_nemotron_bolt_16gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (Nemotron 3.5 Bolt 24GB Resident)"; Filename: "{app}\start_nemotron_bolt_24gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (Nemotron 3.5 Lightning NVFP4)"; Filename: "{app}\start_nemotron_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (Qwen 3.8 27B Vision 13G)"; Filename: "{app}\start_qwen_13g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (Qwen 3.8 27B)"; Filename: "{app}\start_qwen_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (DeepSeek V4.1 Flash 96GB Workstation)"; Filename: "{app}\start_deepseek_v41_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (DeepSeek V4 Flash Standard)"; Filename: "{app}\start_deepseek_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Moecher (DeepSeek V4 Flash 8GB GPU)"; Filename: "{app}\start_deepseek_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
-Name: "{group}\Test API"; Filename: "{app}\test_qwen.bat"; WorkingDir: "{app}"
-Name: "{group}\Uninstall Moecher"; Filename: "{uninstallexe}"
+; Primary Desktop & Start Menu App Shortcuts (unified cross-platform Desktop Workbench & System Tray Hub)
+Name: "{group}\MinnieTheMoEcher"; Filename: "{app}\MinnieTheMoEcher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{autodesktop}\MinnieTheMoEcher"; Filename: "{app}\MinnieTheMoEcher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
 
-; Desktop Shortcuts
-Name: "{autodesktop}\Moecher (Qwen4 35B-A3B 16GB)"; Filename: "{app}\start_qwen4_16g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (Qwen4 35B-A3B Q4_K)"; Filename: "{app}\start_qwen4_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (Nemotron 3.5 Bolt 16GB)"; Filename: "{app}\start_nemotron_bolt_16gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (Nemotron 3.5 Bolt 24GB)"; Filename: "{app}\start_nemotron_bolt_24gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (Nemotron 3.5 Lightning NVFP4)"; Filename: "{app}\start_nemotron_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (Qwen 3.8 27B Vision 13G)"; Filename: "{app}\start_qwen_13g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (Qwen 3.8 27B)"; Filename: "{app}\start_qwen_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (DeepSeek V4.1 Flash 96GB)"; Filename: "{app}\start_deepseek_v41_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (DeepSeek V4 Flash Standard)"; Filename: "{app}\start_deepseek_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Moecher (DeepSeek V4 Flash 8GB GPU)"; Filename: "{app}\start_deepseek_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"; Tasks: desktopicon
+; Optional CLI Server Launchers Subfolder
+Name: "{group}\CLI Launchers\Moecher (Qwen4 35B-A3B 16GB All-VRAM)"; Filename: "{app}\start_qwen4_16g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (Qwen4 35B-A3B Q4_K Hybrid/24GB)"; Filename: "{app}\start_qwen4_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (Nemotron 3.5 Bolt 16GB Hybrid)"; Filename: "{app}\start_nemotron_bolt_16gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (Nemotron 3.5 Bolt 24GB Resident)"; Filename: "{app}\start_nemotron_bolt_24gb_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (Nemotron 3.5 Lightning NVFP4)"; Filename: "{app}\start_nemotron_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (Qwen 3.8 27B Vision 13G)"; Filename: "{app}\start_qwen_13g_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (Qwen 3.8 27B)"; Filename: "{app}\start_qwen_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (DeepSeek V4.1 Flash 96GB Workstation)"; Filename: "{app}\start_deepseek_v41_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (DeepSeek V4 Flash Standard)"; Filename: "{app}\start_deepseek_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Moecher (DeepSeek V4 Flash 8GB GPU)"; Filename: "{app}\start_deepseek_q4_server.bat"; WorkingDir: "{app}"; IconFilename: "{app}\moecher.ico"
+Name: "{group}\CLI Launchers\Test API"; Filename: "{app}\test_qwen.bat"; WorkingDir: "{app}"
+Name: "{group}\Uninstall MinnieTheMoEcher"; Filename: "{uninstallexe}"
+
+[Run]
+Filename: "{app}\MinnieTheMoEcher.exe"; Description: "{cm:LaunchProgram,MinnieTheMoEcher}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var

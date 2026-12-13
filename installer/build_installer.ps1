@@ -26,8 +26,14 @@ if (-not $IsccExe) {
 
 Write-Host "Found Inno Setup Compiler: $IsccExe" -ForegroundColor Green
 
-# Stage latest moecher.exe into build\Release\moecher.exe (prefers fresh build\moecher.exe even if root moecher.exe is locked)
+# Stage latest MinnieTheMoEcher.exe & moecher.exe into build\Release\ (prefers fresh build\ binaries even if root moecher.exe is locked)
 New-Item -ItemType Directory -Path "build\Release" -Force | Out-Null
+if (Test-Path "build\MinnieTheMoEcher.exe") {
+    Copy-Item "build\MinnieTheMoEcher.exe" "build\Release\MinnieTheMoEcher.exe" -Force
+    try { Copy-Item "build\MinnieTheMoEcher.exe" "MinnieTheMoEcher.exe" -Force -ErrorAction Stop } catch {}
+} elseif (Test-Path "MinnieTheMoEcher.exe") {
+    Copy-Item "MinnieTheMoEcher.exe" "build\Release\MinnieTheMoEcher.exe" -Force
+}
 if (Test-Path "build\moecher.exe") {
     Copy-Item "build\moecher.exe" "build\Release\moecher.exe" -Force
     try { Copy-Item "build\moecher.exe" "moecher.exe" -Force -ErrorAction Stop } catch {
@@ -66,6 +72,7 @@ foreach ($cdir in $CudaSearchDirs) {
 
 # 2. Verify all prerequisite files
 $RequiredFiles = @(
+    "build\Release\MinnieTheMoEcher.exe",
     "build\Release\moecher.exe",
     "installer\Moecher_Setup.iss",
     "installer\start_qwen4_16g_server.bat",

@@ -417,3 +417,40 @@ if(NOT APPLE AND NOT USE_AMD)
     endif()
 endif()
 
+# ── Native Windows Desktop Launcher & System Tray Workbench (MinnieTheMoEcher.exe) ──
+if(WIN32 AND MSVC)
+    FetchContent_Declare(
+        webview2
+        URL https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40
+        DOWNLOAD_NAME webview2-1.0.2903.40.zip
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(webview2)
+
+    add_executable(MinnieTheMoEcher WIN32
+        installer/windows/MoecherWinApp.cpp
+        src/moecher.rc
+    )
+    target_include_directories(MinnieTheMoEcher PRIVATE
+        "${webview2_SOURCE_DIR}/build/native/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/installer/shared"
+    )
+    target_link_libraries(MinnieTheMoEcher PRIVATE
+        "${webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib"
+        nlohmann_json::nlohmann_json
+        dwmapi
+        dxgi
+        winhttp
+        ws2_32
+        shell32
+        ole32
+        oleaut32
+        uuid
+        shlwapi
+        advapi32
+        user32
+        gdi32
+        version
+    )
+endif()
+

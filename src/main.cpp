@@ -199,6 +199,12 @@ static std::vector<DiscoveredModel> discover_available_models(const char* argv0)
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
+    if (const char* local_app = std::getenv("LOCALAPPDATA")) {
+        if (local_app[0]) add_root(std::filesystem::path(local_app) / "MinnieTheMoEcher" / "models");
+    }
+    if (const char* user_prof = std::getenv("USERPROFILE")) {
+        if (user_prof[0]) add_root(std::filesystem::path(user_prof) / "Moecher" / "models");
+    }
     for (const char* drive : {"C:", "D:", "E:", "F:", "G:"}) {
         add_root(std::filesystem::path(std::string(drive) + "/Moecher/models"));
         add_root(std::filesystem::path(std::string(drive) + "/models"));

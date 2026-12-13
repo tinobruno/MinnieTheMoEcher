@@ -27,5 +27,9 @@ if exist build\moecher.exe (
     copy /y build\Release\moecher.exe moecher.exe >nul
     echo [INFO] Copied build\Release\moecher.exe to root folder.
 )
+if exist build\MinnieTheMoEcher.exe (
+    copy /y build\MinnieTheMoEcher.exe MinnieTheMoEcher.exe >nul
+    echo [INFO] Copied build\MinnieTheMoEcher.exe to root folder.
+)
 
 echo [SUCCESS] Fast build completed successfully!
