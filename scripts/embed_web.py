@@ -178,6 +178,30 @@ inline std::string_view FAVICON_SVG() {{
         f"{len(vendor_entries)} vendor files = {vendor_total} B)"
     )
 
+    metal_src_path = os.path.join(base_dir, 'src', 'metal', 'kernels.metal')
+    if os.path.exists(metal_src_path):
+        metal_out_path = os.path.join(base_dir, 'src', 'embedded_metal.hpp')
+        metal_bytes, metal_len = file_to_c_array(metal_src_path)
+        metal_hdr = f'''#pragma once
+#include <string_view>
+#include <cstddef>
+
+namespace moecher::embedded_metal {{
+
+inline const unsigned char KERNELS_METAL_DATA[] = {{
+{metal_bytes}
+}};
+
+inline std::string_view KERNELS_METAL() {{
+    return std::string_view(reinterpret_cast<const char*>(KERNELS_METAL_DATA), {metal_len}u);
+}}
+
+}} // namespace moecher::embedded_metal
+'''
+        with open(metal_out_path, 'w', encoding='utf-8') as mf:
+            mf.write(metal_hdr)
+        print(f"Generated {metal_out_path} successfully ({metal_len} B Metal shaders)")
+
 
 if __name__ == '__main__':
     generate_header()

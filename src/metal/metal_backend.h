@@ -105,6 +105,7 @@ enum cudaError_t {
     cudaErrorAlreadyAcquired = 17,
     cudaErrorNotPermitted = 18,
     cudaErrorNotSupported = 19,
+    cudaErrorPeerAccessAlreadyEnabled = 704,
     cudaErrorUnknown = 999
 };
 
@@ -140,6 +141,12 @@ enum cudaLimit {
 
 #define cudaEventDisableTiming 0x02
 #define cudaHostRegisterDefault 0x00
+#define cudaHostAllocDefault 0x00
+#define cudaHostAllocPortable 0x01
+#define cudaHostAllocMapped 0x02
+#define cudaHostAllocWriteCombined 0x04
+#define cudaStreamDefault 0x00
+#define cudaStreamNonBlocking 0x01
 #define cudaDeviceScheduleSpin 0x01
 
 struct cudaAccessPolicyWindow {
@@ -229,6 +236,27 @@ inline cudaError_t cudaMallocHost(T** ptr, size_t size) {
     return *ptr ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
+template <typename T>
+inline cudaError_t cudaHostAlloc(T** pHost, size_t size, unsigned int flags = 0) {
+    (void)flags;
+    *pHost = (T*)metal_malloc(size);
+    return *pHost ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
+template <typename T, typename U>
+inline cudaError_t cudaHostGetDevicePointer(T** pDevice, U* pHost, unsigned int flags = 0) {
+    (void)flags;
+    *pDevice = reinterpret_cast<T*>(pHost);
+    return cudaSuccess;
+}
+
+template <typename T>
+inline cudaError_t cudaMallocManaged(T** devPtr, size_t size, unsigned int flags = 0) {
+    (void)flags;
+    *devPtr = (T*)metal_malloc(size);
+    return *devPtr ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
 inline cudaError_t cudaFreeHost(void* ptr) {
     metal_free(ptr);
     return cudaSuccess;
@@ -261,6 +289,17 @@ inline cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaSt
 
 inline cudaError_t cudaStreamCreate(cudaStream_t* pStream) {
     *pStream = metal_stream_create();
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* pStream, unsigned int flags) {
+    (void)flags;
+    *pStream = metal_stream_create();
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaStreamQuery(cudaStream_t stream) {
+    (void)stream;
     return cudaSuccess;
 }
 
@@ -302,6 +341,35 @@ inline cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream = 0) {
 
 inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
     metal_event_synchronize(event);
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end) {
+    (void)start;
+    metal_event_synchronize(end);
+    if (ms) *ms = 0.0f;
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaGetDeviceCount(int* count) {
+    if (count) *count = 1;
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaDeviceCanAccessPeer(int* canAccessPeer, int device, int peerDevice) {
+    (void)device; (void)peerDevice;
+    if (canAccessPeer) *canAccessPeer = 0;
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaDeviceEnablePeerAccess(int peerDevice, unsigned int flags) {
+    (void)peerDevice; (void)flags;
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaMemcpyPeerAsync(void* dst, int dstDevice, const void* src, int srcDevice, size_t count, cudaStream_t stream = 0) {
+    (void)dstDevice; (void)srcDevice;
+    metal_memcpy_async(dst, src, count, cudaMemcpyDeviceToDevice, stream);
     return cudaSuccess;
 }
 

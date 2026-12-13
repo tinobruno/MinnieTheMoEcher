@@ -4,7 +4,7 @@
 ; ─────────────────────────────────────────────────────────────────────────────
 
 #define MyAppName "Moecher Inference Engine"
-#define MyAppVersion "2.09"
+#define MyAppVersion "2.10"
 #define MyAppPublisher "MinnieTheMoEcher Project"
 #define MyAppExeName "moecher.exe"
 
@@ -53,10 +53,9 @@ Name: "dl_deepseek_v41"; Description: "Download DeepSeek V4.1-Flash (552B/14B Ac
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Core Binaries & CUDA 13 Runtime
-Source: "..\moecher.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: core
-Source: "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\x64\cublas64_13.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: core
-Source: "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\x64\cublasLt64_13.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: core
+; Core Binaries & CUDA cuBLAS Runtime (cudart is statically linked via CUDA::cudart_static)
+Source: "..\build\Release\moecher.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: core
+Source: "..\build\cuda_redist\cublas*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: core
 
 ; Launchers, Scripts, Icons & Web UI
 Source: "..\installer\start_qwen4_16g_server.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: core
