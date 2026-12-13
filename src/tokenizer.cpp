@@ -180,6 +180,14 @@ std::vector<int> BPETokenizer::encode(const std::string& text) const {
     return ids;
 }
 
+std::vector<int> BPETokenizer::encode_ordinary(const std::string& text) const {
+    std::vector<int> ids;
+    if (!text.empty()) {
+        joyai_tokenize_segment(text, ids);
+    }
+    return ids;
+}
+
 std::string BPETokenizer::decode(const std::vector<int>& ids) const {
     std::string result;
     for (int id : ids) {

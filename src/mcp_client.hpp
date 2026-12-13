@@ -14,6 +14,7 @@
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include "version.hpp"
+#include "tool_exec.hpp"
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <unistd.h>
@@ -324,6 +325,11 @@ public:
         if (is_running()) return true;
 
         if (is_remote()) {
+            if (!moecher::tooling::validate_outbound_url_not_private(config_.url, &last_error_)) {
+                log_mcp("WARN", "Blocked remote MCP server '" + config_.id + "' URL (" + config_.url + "): " + last_error_);
+                remote_ready_ = false;
+                return false;
+            }
             log_mcp("INFO", "Connecting to remote MCP server '" + config_.id + "' [" + config_.transport_type + "]: " + config_.url);
             if (!perform_remote_handshake()) {
                 log_mcp("ERROR", "Handshake failed for remote MCP server '" + config_.id + "': " + last_error_);
@@ -334,6 +340,18 @@ public:
             refresh_tools_internal();
             return true;
         }
+
+#ifndef ENABLE_UNSAFE_HOST_EXEC
+        last_error_ = "Local stdio MCP process execution is disabled at build time (ENABLE_UNSAFE_HOST_EXEC=OFF)";
+        log_mcp("WARN", "Blocked stdio MCP server '" + config_.id + "': " + last_error_);
+        return false;
+#else
+        if (!g_server_exec) {
+            last_error_ = "Local stdio MCP process execution requires launching moecher with --allow-host-exec";
+            log_mcp("WARN", "Skipping stdio MCP server '" + config_.id + "': --allow-host-exec is not enabled");
+            return false;
+        }
+#endif
 
         if (config_.command.empty()) {
             last_error_ = "Command is empty";
@@ -575,6 +593,9 @@ private:
     }
 
     bool send_remote_request(const std::string& method, const json& params, json& out_response, int timeout_ms = 30000) {
+        if (!moecher::tooling::validate_outbound_url_not_private(config_.url, &last_error_)) {
+            return false;
+        }
         uint64_t req_id = request_counter_++;
         json req = {
             {"jsonrpc", "2.0"},
@@ -583,7 +604,7 @@ private:
             {"params", params}
         };
 
-        std::string curl_cmd = "curl -s -N -X POST " + escape_shell_arg(config_.url);
+        std::string curl_cmd = "curl -s -N --max-redirs 0 --proto =http,https -X POST " + escape_shell_arg(config_.url);
         curl_cmd += " -H " + escape_shell_arg("Content-Type: application/json");
         curl_cmd += " -H " + escape_shell_arg("Accept: application/json, text/event-stream");
         for (const auto& kv : config_.env) {
@@ -946,6 +967,8 @@ public:
             return false;
         }
         f << root.dump(2) << std::endl;
+        f.close();
+        moecher::tooling::set_owner_only_file_permissions(config_path_);
         log_mcp("INFO", "Saved " + std::to_string(configs_.size()) + " MCP servers to " + config_path_);
         return true;
     }
@@ -972,6 +995,14 @@ public:
     bool start_server(const std::string& id) {
         std::lock_guard<std::mutex> lock(mutex_);
         return start_server_internal(id);
+    }
+
+    bool get_server_config(const std::string& id, MCPServerConfig& out_cfg) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = configs_.find(id);
+        if (it == configs_.end()) return false;
+        out_cfg = it->second;
+        return true;
     }
 
     void stop_server(const std::string& id) {

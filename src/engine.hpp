@@ -3,6 +3,11 @@
 #include "common.hpp"
 #include "logging.hpp"
 #include "activations.cuh"
+#include "cuda/qwen4_kernels.cuh"
+#include "cuda/qwen4_family_kernels.cuh"
+#include "cpu/cpu_moe_experts.hpp"
+#include "models/qwen4/qwen4_config.hpp"
+#include "models/qwen4/qwen4_chat.hpp"
 #include "expert_loader.hpp"
 #include "speculative.hpp"
 #include "tokenizer.hpp"
@@ -11,6 +16,7 @@
 #include "vision_tower.hpp"
 #include "image_loader.hpp"
 #include "tool_exec.hpp"
+#include "agentic.hpp"
 #include "thread_pool.h"
 #include "platform/platform_io.hpp"
 
@@ -49,6 +55,8 @@ public:
         if (cfg_.is_nemotron()) {
             return cfg_.is_nemotron_bolt() ? "nemotron-3.5-bolt" : "nemotron-3.5-flash";
         }
+        if (cfg_.is_qwen4_exp()) { return "qwen3.8-flash-next"; }
+        if (cfg_.is_qwen4()) { return "qwen4-35b-a3b"; }
         if (cfg_.architecture == ModelArch::QWEN2) {
             return "qwen2.5-vl-3b";
         }
@@ -75,6 +83,8 @@ public:
         if (cfg_.is_nemotron()) {
             return cfg_.is_nemotron_bolt() ? "Nemotron 3.5 Bolt" : "Nemotron 3.5 Flash";
         }
+        if (cfg_.is_qwen4_exp()) { return "Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M)"; }
+        if (cfg_.is_qwen4()) { return "Qwen4 35B-A3B"; }
         if (cfg_.architecture == ModelArch::QWEN2) {
             return "Qwen 2.5 VL 3B";
         }
@@ -110,6 +120,7 @@ public:
     // On-demand Vision Tower loader state (zero VRAM consumption during text chat)
     struct VisionTowerConfig {
         bool available = false;
+        std::string mmproj_gguf;
         std::string dense_path;
         json tensor_map;
         std::string vision_bin;
@@ -119,11 +130,22 @@ public:
     } vision_tower_cfg_;
 
     bool ensure_vision_loaded() {
+        if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+            set_active_pp_device(0);
+        }
         if (vision_tower_ && vision_tower_->is_loaded()) return true;
         if (!vision_tower_cfg_.available) return false;
-        LOG_INFO("[Vision] Multimodal image detected. Loading Vision Tower on-demand (~990 MB)...");
+        LOG_INFO("[Vision] Multimodal image detected. Loading Vision Tower on-demand (~900 MB)...");
         vision_tower_ = std::make_unique<moecher::vision::QwenVisionTower>();
-        if (vision_tower_->load_from_manifest(
+        bool ok = false;
+        if (!vision_tower_cfg_.mmproj_gguf.empty()) {
+            ok = vision_tower_->load_from_mmproj_gguf(
+                vision_tower_cfg_.mmproj_gguf,
+                cublas_handle_,
+                main_stream_,
+                vision_tower_cfg_.output_dim);
+        } else {
+            ok = vision_tower_->load_from_manifest(
                 vision_tower_cfg_.dense_path,
                 vision_tower_cfg_.tensor_map,
                 cublas_handle_,
@@ -131,7 +153,9 @@ public:
                 vision_tower_cfg_.output_dim,
                 vision_tower_cfg_.vision_bin,
                 vision_tower_cfg_.bridge_bin,
-                vision_tower_cfg_.embed_mean_bin)) {
+                vision_tower_cfg_.embed_mean_bin);
+        }
+        if (ok) {
             LOG_INFO("[Vision] Vision Tower successfully loaded on-demand! (num_blocks=%d, 576 tokens output x %d dim)",
                      vision_tower_->num_blocks_, vision_tower_cfg_.output_dim);
             return true;
@@ -198,6 +222,9 @@ public:
     bool default_enable_spec_ = true;
     bool enable_anti_loop_ = false;
     bool default_enable_anti_loop_ = false;
+    bool enable_cpu_experts_ = true;
+    bool default_enable_cpu_experts_ = true;
+    bool enable_ssd_tail_pruning_ = false;
     
     // Prompt Prefix KV Cache Tracking
     std::vector<int> cached_tokens_;
@@ -212,8 +239,36 @@ public:
     bool is_blackwell_tc_active_ = false;
     const GpuCapabilities& gpu_capabilities() const { return gpu_caps_; }
 
+    // Multi-GPU Pipeline Parallelism (2x GPU NVLink / P2P)
+    int max_gpus_ = 0; // 0 = auto (use up to 2 GPUs if available), 1 = force single GPU, 2 = use 2 GPUs
+    int num_gpus_ = 1;
+    int pp_split_layer_ = 0;
+    int active_pp_dev_ = 0;
+    bool p2p_enabled_ = false;
+
+    inline int layer_device(int l) const {
+        return (num_gpus_ > 1 && pp_split_layer_ > 0 && l >= pp_split_layer_) ? 1 : 0;
+    }
+
     void reset_all_kv_caches() {
+        if (cfg_.is_qwen4_exp()) {
+            reset_state_qwen4_exp();
+            cached_tokens_.clear();
+            live_context_tokens_.store(0, std::memory_order_relaxed);
+            argmax_cache_valid_ = false;
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            reset_state_qwen4_family();
+            cached_tokens_.clear();
+            live_context_tokens_.store(0, std::memory_order_relaxed);
+            argmax_cache_valid_ = false;
+            return;
+        }
         for (int l = 0; l < cfg_.num_hidden_layers; l++) {
+            if (num_gpus_ > 1) {
+                CUDA_CHECK(cudaSetDevice(layer_device(l)));
+            }
             if (layers_[l].kv_cache.data) {
                 CUDA_CHECK(cudaMemset(layers_[l].kv_cache.data, 0,
                                        layers_[l].kv_cache.size_bytes));
@@ -277,12 +332,16 @@ public:
             }
         }
 
-        if (buf_hc_state_.data) {
-            CUDA_CHECK(cudaMemset(buf_hc_state_.data, 0, buf_hc_state_.size_bytes));
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            if (buf_hc_state_.data) {
+                CUDA_CHECK(cudaMemset(buf_hc_state_.data, 0, buf_hc_state_.size_bytes));
+            }
+            if (buf_hc_after_attn_.data) {
+                CUDA_CHECK(cudaMemset(buf_hc_after_attn_.data, 0, buf_hc_after_attn_.size_bytes));
+            }
         }
-        if (buf_hc_after_attn_.data) {
-            CUDA_CHECK(cudaMemset(buf_hc_after_attn_.data, 0, buf_hc_after_attn_.size_bytes));
-        }
+        if (num_gpus_ > 1) set_active_pp_device(0);
         if (target_ssm_pool_.data) {
             CUDA_CHECK(cudaMemsetAsync(target_ssm_pool_.data, 0, target_ssm_pool_.size_bytes, main_stream_));
             CUDA_CHECK(cudaMemsetAsync(target_conv_pool_.data, 0, target_conv_pool_.size_bytes, main_stream_));
@@ -613,9 +672,28 @@ public:
     int32_t* h_target_batch_pos_ = nullptr;
     uint64_t* h_tree_ancestor_mask_ = nullptr;
     int32_t* h_tree_parent_ = nullptr;
+    static constexpr size_t H_SINGLE_RING_CAP = 64;
+    size_t h_single_ring_cursor_ = 0;
     int32_t* h_single_tok_ = nullptr;
     int32_t* h_single_pos_ = nullptr;
     int32_t* h_single_flag_ = nullptr;
+    int32_t* h_zero_flag_pin_ = nullptr;
+
+    void ensure_single_step_host_ring() {
+        if (!h_single_tok_) {
+            CUDA_CHECK(cudaMallocHost(&h_single_tok_, H_SINGLE_RING_CAP * sizeof(int32_t)));
+        }
+        if (!h_single_pos_) {
+            CUDA_CHECK(cudaMallocHost(&h_single_pos_, H_SINGLE_RING_CAP * sizeof(int32_t)));
+        }
+        if (!h_single_flag_) {
+            CUDA_CHECK(cudaMallocHost(&h_single_flag_, H_SINGLE_RING_CAP * sizeof(int32_t)));
+        }
+        if (!h_zero_flag_pin_) {
+            CUDA_CHECK(cudaMallocHost(&h_zero_flag_pin_, sizeof(int32_t)));
+            *h_zero_flag_pin_ = 0;
+        }
+    }
     int32_t* h_prefill_tok_ = nullptr;
     int32_t* h_prefill_pos_ = nullptr;
     int32_t* h_topk_batch_ = nullptr;
@@ -765,6 +843,302 @@ public:
     std::string batched_prefill_mode_ = "auto";
     bool enable_batched_prefill_ = false;
     int prefill_chunk_size_ = 512;
+
+    // ── Multi-GPU Pipeline Parallelism Peer Device State ───────────────────
+    struct PpPeerResources {
+        cudaStream_t main_stream_ = nullptr;
+        cudaStream_t side_stream_ = nullptr;
+        cudaStream_t dma_stream_ = nullptr;
+        cudaEvent_t side_event_ = nullptr;
+        cudaEvent_t main_event_ = nullptr;
+        cudaEvent_t dma_event_ = nullptr;
+        cudaEvent_t dma_ready_event_[NUM_DRAM_MOE_BUFFERS] = {};
+        cudaEvent_t compute_done_event_[NUM_DRAM_MOE_BUFFERS] = {};
+        cudaStream_t expert_streams_[64] = {};
+        cudaEvent_t expert_events_[64] = {};
+        cudaStream_t dequant_stream_main_ = nullptr;
+        cudaStream_t dequant_stream_side_ = nullptr;
+        cudaEvent_t dequant_ready_event_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+        cudaEvent_t gemm_done_event_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+        cublasHandle_t cublas_handle_ = nullptr;
+        cublasHandle_t cublas_side_handle_ = nullptr;
+        cublasLtHandle_t cublaslt_handle_ = nullptr;
+        cublasLtHandle_t cublaslt_side_handle_ = nullptr;
+        void* cublaslt_workspace_ = nullptr;
+        void* cublaslt_workspace_side_ = nullptr;
+        CublasLtCachedPlan cublaslt_plans_[NUM_CUBLASLT_CACHED_PLANS];
+        int cublaslt_plan_next_evict_ = 0;
+
+        GPUTensor rope_freqs_;
+        GPUTensor rope_freqs_compressed_;
+
+        GPUTensor buf_hidden_;
+        GPUTensor buf_hidden2_;
+        GPUTensor buf_q_;
+        GPUTensor buf_kv_;
+        GPUTensor buf_attn_out_;
+        GPUTensor buf_lora_;
+        GPUTensor buf_gate_;
+        GPUTensor buf_up_;
+        GPUTensor buf_down_;
+        GPUTensor buf_expert_out_;
+        GPUTensor buf_moe_accum_;
+        GPUTensor buf_latent_down_;
+        GPUTensor buf_latent_accum_;
+        GPUTensor buf_dequant_;
+        GPUTensor buf_dequant_2_;
+        GPUTensor buf_logits_;
+        GPUTensor buf_scores_f32_;
+        GPUTensor buf_scores_bf16_;
+        GPUTensor buf_topk_vals_;
+        GPUTensor buf_topk_idx_;
+        GPUTensor buf_linear_a_;
+        GPUTensor buf_linear_b_;
+        GPUTensor buf_input_ids_;
+        GPUTensor buf_input_token_;
+        GPUTensor buf_input_pos_;
+        GPUTensor buf_mrope_pos_;
+        GPUTensor buf_hc_state_;
+        GPUTensor buf_hc_after_attn_;
+        GPUTensor buf_hc_pre_;
+        GPUTensor buf_hc_post_;
+        GPUTensor buf_hc_comb_;
+        GPUTensor buf_hc_mixes_;
+        GPUTensor buf_hc_input_;
+        GPUTensor buf_hc_pre_mix_;
+        GPUTensor buf_active_expert_ptrs_;
+        GPUTensor buf_input_tokens_batch_;
+        GPUTensor buf_input_pos_batch_;
+        GPUTensor buf_hidden_batch_;
+        GPUTensor buf_hidden2_batch_;
+        GPUTensor buf_activation_fp4_;
+        GPUTensor buf_activation_scale_;
+        GPUTensor buf_activation_fp8_;
+        GPUTensor buf_activation_fp8_side_;
+        GPUTensor buf_q_batch_;
+        GPUTensor buf_gate_batch_;
+        GPUTensor buf_up_batch_;
+        GPUTensor buf_attn_out_batch_;
+        GPUTensor buf_linear_a_batch_;
+        GPUTensor buf_linear_b_batch_;
+        GPUTensor buf_logits_batch_;
+        GPUTensor buf_argmax_out_batch_;
+        GPUTensor buf_tree_ancestor_mask_;
+        GPUTensor buf_tree_parent_indices_;
+        GPUTensor buf_tree_winning_slots_;
+        GPUTensor buf_scores_bf16_batch_;
+        GPUTensor buf_topk_idx_batch_;
+        GPUTensor buf_topk_vals_batch_;
+        GPUTensor buf_moe_offsets_;
+        GPUTensor buf_moe_token_indices_;
+        GPUTensor buf_moe_token_slots_;
+        GPUTensor buf_moe_gate_batch_;
+        GPUTensor buf_latent_down_batch_;
+        GPUTensor buf_latent_accum_batch_;
+        GPUTensor buf_layer_expert_ptrs_;
+        GPUTensor buf_all_expert_ptrs_;
+        GPUTensor buf_comp_proj_;
+        GPUTensor buf_comp_out_;
+        GPUTensor buf_comp_bf16_;
+        GPUTensor buf_indexer_q_;
+        GPUTensor buf_indexer_weights_bf16_;
+        GPUTensor buf_indexer_weights_f32_;
+        GPUTensor buf_indexer_scores_;
+        GPUTensor buf_indexer_mask_;
+        GPUTensor buf_indexer_proj_kv_;
+        GPUTensor buf_indexer_proj_gate_;
+        GPUTensor buf_argmax_out_;
+        GPUTensor buf_track_flag_;
+        GPUTensor d_expert_counts_;
+        GPUTensor d_step_topk_;
+
+        GPUTensor buf_mamba_conv_;
+        GPUTensor buf_mamba_temp_;
+        GPUTensor buf_mamba_conv_batch_;
+        GPUTensor buf_mamba_temp_batch_;
+        GPUTensor buf_expert_scales_gpu_;
+        GPUTensor buf_dram_moe_scratch_;
+        GPUTensor buf_dram_expert_ptrs_gpu_[NUM_DRAM_MOE_BUFFERS];
+        GPUTensor target_ssm_pool_;
+        GPUTensor target_ssm_slots_[8];
+        GPUTensor target_conv_pool_;
+        GPUTensor target_conv_slots_[8];
+
+        void* streaming_slots_gpu_[2][32] = {};
+        PrefillBatchBuffers prefill_bufs_;
+    };
+
+    PpPeerResources pp_peer_;
+
+    void set_active_pp_device(int dev) {
+        if (num_gpus_ <= 1 || dev == active_pp_dev_) {
+            CUDA_CHECK(cudaSetDevice(dev));
+            expert_loader_.set_active_device(dev);
+            return;
+        }
+        if ((cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->loaded) ||
+            (cfg_.is_qwen4() && qwen4_family_state_ && qwen4_family_state_->loaded)) {
+            std::swap(main_stream_, pp_peer_.main_stream_);
+            std::swap(main_event_, pp_peer_.main_event_);
+            std::swap(cublas_handle_, pp_peer_.cublas_handle_);
+            std::swap(buf_logits_, pp_peer_.buf_logits_);
+            active_pp_dev_ = dev;
+            CUDA_CHECK(cudaSetDevice(dev));
+            return;
+        }
+        std::swap(main_stream_, pp_peer_.main_stream_);
+        std::swap(side_stream_, pp_peer_.side_stream_);
+        std::swap(dma_stream_, pp_peer_.dma_stream_);
+        std::swap(side_event_, pp_peer_.side_event_);
+        std::swap(main_event_, pp_peer_.main_event_);
+        std::swap(dma_event_, pp_peer_.dma_event_);
+        for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
+            std::swap(dma_ready_event_[b], pp_peer_.dma_ready_event_[b]);
+            std::swap(compute_done_event_[b], pp_peer_.compute_done_event_[b]);
+        }
+        for (int i = 0; i < 64; i++) {
+            std::swap(expert_streams_[i], pp_peer_.expert_streams_[i]);
+            std::swap(expert_events_[i], pp_peer_.expert_events_[i]);
+        }
+        std::swap(dequant_stream_main_, pp_peer_.dequant_stream_main_);
+        std::swap(dequant_stream_side_, pp_peer_.dequant_stream_side_);
+        for (int s = 0; s < 2; s++) {
+            for (int i = 0; i < 2; i++) {
+                std::swap(dequant_ready_event_[s][i], pp_peer_.dequant_ready_event_[s][i]);
+                std::swap(gemm_done_event_[s][i], pp_peer_.gemm_done_event_[s][i]);
+            }
+        }
+        std::swap(cublas_handle_, pp_peer_.cublas_handle_);
+        std::swap(cublas_side_handle_, pp_peer_.cublas_side_handle_);
+        std::swap(cublaslt_handle_, pp_peer_.cublaslt_handle_);
+        std::swap(cublaslt_side_handle_, pp_peer_.cublaslt_side_handle_);
+        std::swap(cublaslt_workspace_, pp_peer_.cublaslt_workspace_);
+        std::swap(cublaslt_workspace_side_, pp_peer_.cublaslt_workspace_side_);
+        for (int p = 0; p < NUM_CUBLASLT_CACHED_PLANS; p++) {
+            std::swap(cublaslt_plans_[p], pp_peer_.cublaslt_plans_[p]);
+        }
+        std::swap(cublaslt_plan_next_evict_, pp_peer_.cublaslt_plan_next_evict_);
+
+        std::swap(rope_freqs_, pp_peer_.rope_freqs_);
+        std::swap(rope_freqs_compressed_, pp_peer_.rope_freqs_compressed_);
+
+        std::swap(buf_hidden_, pp_peer_.buf_hidden_);
+        std::swap(buf_hidden2_, pp_peer_.buf_hidden2_);
+        std::swap(buf_q_, pp_peer_.buf_q_);
+        std::swap(buf_kv_, pp_peer_.buf_kv_);
+        std::swap(buf_attn_out_, pp_peer_.buf_attn_out_);
+        std::swap(buf_lora_, pp_peer_.buf_lora_);
+        std::swap(buf_gate_, pp_peer_.buf_gate_);
+        std::swap(buf_up_, pp_peer_.buf_up_);
+        std::swap(buf_down_, pp_peer_.buf_down_);
+        std::swap(buf_expert_out_, pp_peer_.buf_expert_out_);
+        std::swap(buf_moe_accum_, pp_peer_.buf_moe_accum_);
+        std::swap(buf_latent_down_, pp_peer_.buf_latent_down_);
+        std::swap(buf_latent_accum_, pp_peer_.buf_latent_accum_);
+        std::swap(buf_dequant_, pp_peer_.buf_dequant_);
+        std::swap(buf_dequant_2_, pp_peer_.buf_dequant_2_);
+        std::swap(buf_logits_, pp_peer_.buf_logits_);
+        std::swap(buf_scores_f32_, pp_peer_.buf_scores_f32_);
+        std::swap(buf_scores_bf16_, pp_peer_.buf_scores_bf16_);
+        std::swap(buf_topk_vals_, pp_peer_.buf_topk_vals_);
+        std::swap(buf_topk_idx_, pp_peer_.buf_topk_idx_);
+        std::swap(buf_linear_a_, pp_peer_.buf_linear_a_);
+        std::swap(buf_linear_b_, pp_peer_.buf_linear_b_);
+        std::swap(buf_input_ids_, pp_peer_.buf_input_ids_);
+        std::swap(buf_input_token_, pp_peer_.buf_input_token_);
+        std::swap(buf_input_pos_, pp_peer_.buf_input_pos_);
+        std::swap(buf_mrope_pos_, pp_peer_.buf_mrope_pos_);
+        std::swap(buf_hc_state_, pp_peer_.buf_hc_state_);
+        std::swap(buf_hc_after_attn_, pp_peer_.buf_hc_after_attn_);
+        std::swap(buf_hc_pre_, pp_peer_.buf_hc_pre_);
+        std::swap(buf_hc_post_, pp_peer_.buf_hc_post_);
+        std::swap(buf_hc_comb_, pp_peer_.buf_hc_comb_);
+        std::swap(buf_hc_mixes_, pp_peer_.buf_hc_mixes_);
+        std::swap(buf_hc_input_, pp_peer_.buf_hc_input_);
+        std::swap(buf_hc_pre_mix_, pp_peer_.buf_hc_pre_mix_);
+        std::swap(buf_active_expert_ptrs_, pp_peer_.buf_active_expert_ptrs_);
+        std::swap(buf_input_tokens_batch_, pp_peer_.buf_input_tokens_batch_);
+        std::swap(buf_input_pos_batch_, pp_peer_.buf_input_pos_batch_);
+        std::swap(buf_hidden_batch_, pp_peer_.buf_hidden_batch_);
+        std::swap(buf_hidden2_batch_, pp_peer_.buf_hidden2_batch_);
+        std::swap(buf_activation_fp4_, pp_peer_.buf_activation_fp4_);
+        std::swap(buf_activation_scale_, pp_peer_.buf_activation_scale_);
+        std::swap(buf_activation_fp8_, pp_peer_.buf_activation_fp8_);
+        std::swap(buf_activation_fp8_side_, pp_peer_.buf_activation_fp8_side_);
+        std::swap(buf_q_batch_, pp_peer_.buf_q_batch_);
+        std::swap(buf_gate_batch_, pp_peer_.buf_gate_batch_);
+        std::swap(buf_up_batch_, pp_peer_.buf_up_batch_);
+        std::swap(buf_attn_out_batch_, pp_peer_.buf_attn_out_batch_);
+        std::swap(buf_linear_a_batch_, pp_peer_.buf_linear_a_batch_);
+        std::swap(buf_linear_b_batch_, pp_peer_.buf_linear_b_batch_);
+        std::swap(buf_logits_batch_, pp_peer_.buf_logits_batch_);
+        std::swap(buf_argmax_out_batch_, pp_peer_.buf_argmax_out_batch_);
+        std::swap(buf_tree_ancestor_mask_, pp_peer_.buf_tree_ancestor_mask_);
+        std::swap(buf_tree_parent_indices_, pp_peer_.buf_tree_parent_indices_);
+        std::swap(buf_tree_winning_slots_, pp_peer_.buf_tree_winning_slots_);
+        std::swap(buf_scores_bf16_batch_, pp_peer_.buf_scores_bf16_batch_);
+        std::swap(buf_topk_idx_batch_, pp_peer_.buf_topk_idx_batch_);
+        std::swap(buf_topk_vals_batch_, pp_peer_.buf_topk_vals_batch_);
+        std::swap(buf_moe_offsets_, pp_peer_.buf_moe_offsets_);
+        std::swap(buf_moe_token_indices_, pp_peer_.buf_moe_token_indices_);
+        std::swap(buf_moe_token_slots_, pp_peer_.buf_moe_token_slots_);
+        std::swap(buf_moe_gate_batch_, pp_peer_.buf_moe_gate_batch_);
+        std::swap(buf_latent_down_batch_, pp_peer_.buf_latent_down_batch_);
+        std::swap(buf_latent_accum_batch_, pp_peer_.buf_latent_accum_batch_);
+        std::swap(buf_layer_expert_ptrs_, pp_peer_.buf_layer_expert_ptrs_);
+        std::swap(buf_all_expert_ptrs_, pp_peer_.buf_all_expert_ptrs_);
+        std::swap(buf_comp_proj_, pp_peer_.buf_comp_proj_);
+        std::swap(buf_comp_out_, pp_peer_.buf_comp_out_);
+        std::swap(buf_comp_bf16_, pp_peer_.buf_comp_bf16_);
+        std::swap(buf_indexer_q_, pp_peer_.buf_indexer_q_);
+        std::swap(buf_indexer_weights_bf16_, pp_peer_.buf_indexer_weights_bf16_);
+        std::swap(buf_indexer_weights_f32_, pp_peer_.buf_indexer_weights_f32_);
+        std::swap(buf_indexer_scores_, pp_peer_.buf_indexer_scores_);
+        std::swap(buf_indexer_mask_, pp_peer_.buf_indexer_mask_);
+        std::swap(buf_indexer_proj_kv_, pp_peer_.buf_indexer_proj_kv_);
+        std::swap(buf_indexer_proj_gate_, pp_peer_.buf_indexer_proj_gate_);
+        std::swap(buf_argmax_out_, pp_peer_.buf_argmax_out_);
+        std::swap(buf_track_flag_, pp_peer_.buf_track_flag_);
+        std::swap(d_expert_counts_, pp_peer_.d_expert_counts_);
+        std::swap(d_step_topk_, pp_peer_.d_step_topk_);
+
+        std::swap(buf_mamba_conv_, pp_peer_.buf_mamba_conv_);
+        std::swap(buf_mamba_temp_, pp_peer_.buf_mamba_temp_);
+        std::swap(buf_mamba_conv_batch_, pp_peer_.buf_mamba_conv_batch_);
+        std::swap(buf_mamba_temp_batch_, pp_peer_.buf_mamba_temp_batch_);
+        std::swap(buf_expert_scales_gpu_, pp_peer_.buf_expert_scales_gpu_);
+        std::swap(buf_dram_moe_scratch_, pp_peer_.buf_dram_moe_scratch_);
+        for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
+            std::swap(buf_dram_expert_ptrs_gpu_[b], pp_peer_.buf_dram_expert_ptrs_gpu_[b]);
+        }
+        std::swap(target_ssm_pool_, pp_peer_.target_ssm_pool_);
+        std::swap(target_conv_pool_, pp_peer_.target_conv_pool_);
+        for (int s = 0; s < 8; s++) {
+            std::swap(target_ssm_slots_[s], pp_peer_.target_ssm_slots_[s]);
+            std::swap(target_conv_slots_[s], pp_peer_.target_conv_slots_[s]);
+        }
+
+        for (int b = 0; b < 2; b++) {
+            for (int k = 0; k < 32; k++) {
+                std::swap(streaming_slots_gpu_[b][k], pp_peer_.streaming_slots_gpu_[b][k]);
+            }
+        }
+        std::swap(prefill_bufs_, pp_peer_.prefill_bufs_);
+
+        active_pp_dev_ = dev;
+        CUDA_CHECK(cudaSetDevice(dev));
+        expert_loader_.set_active_device(dev);
+    }
+
+    inline void pp_copy_d2d(void* dst_ptr, int dst_dev, const void* src_ptr, int src_dev, size_t nbytes) {
+        if (p2p_enabled_) {
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst_ptr, dst_dev, src_ptr, src_dev, nbytes, main_stream_));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(dst_ptr, src_ptr, nbytes, cudaMemcpyDefault, main_stream_));
+        }
+        CUDA_CHECK(cudaEventRecord(main_event_, main_stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(pp_peer_.main_stream_, main_event_, 0));
+    }
 
     // ── DeepSeek-V4.1 Engram Memory Module (Layers 1 and 14) ────────────────
     bool engram_loaded_ = false;
@@ -1089,6 +1463,10 @@ public:
             cudaFreeHost(h_single_flag_);
             h_single_flag_ = nullptr;
         }
+        if (h_zero_flag_pin_) {
+            cudaFreeHost(h_zero_flag_pin_);
+            h_zero_flag_pin_ = nullptr;
+        }
         if (topk_ids_host_) {
             cudaFreeHost(topk_ids_host_);
             topk_ids_host_ = nullptr;
@@ -1163,82 +1541,86 @@ public:
             cudaFreeHost(logits_bf16_host_);
             logits_bf16_host_ = nullptr;
         }
-        if (main_event_) {
-            cudaEventDestroy(main_event_);
-            main_event_ = nullptr;
-        }
-        if (side_event_) {
-            cudaEventDestroy(side_event_);
-            side_event_ = nullptr;
-        }
-        if (dma_event_) {
-            cudaEventDestroy(dma_event_);
-            dma_event_ = nullptr;
-        }
-        for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
-            if (dma_ready_event_[b]) { cudaEventDestroy(dma_ready_event_[b]); dma_ready_event_[b] = nullptr; }
-            if (compute_done_event_[b]) { cudaEventDestroy(compute_done_event_[b]); compute_done_event_[b] = nullptr; }
-        }
-        if (side_stream_) {
-            cudaStreamDestroy(side_stream_);
-            side_stream_ = nullptr;
-        }
-        if (dma_stream_) {
-            cudaStreamDestroy(dma_stream_);
-            dma_stream_ = nullptr;
-        }
-        if (cublas_handle_) {
-            cublasDestroy(cublas_handle_);
-            cublas_handle_ = nullptr;
-        }
-        if (cublas_side_handle_) {
-            cublasDestroy(cublas_side_handle_);
-            cublas_side_handle_ = nullptr;
-        }
-        if (cublaslt_workspace_) {
-            cudaFree(cublaslt_workspace_);
-            cublaslt_workspace_ = nullptr;
-        }
-        if (cublaslt_workspace_side_) {
-            cudaFree(cublaslt_workspace_side_);
-            cublaslt_workspace_side_ = nullptr;
-        }
-        if (cublaslt_handle_) {
-            cublasLtDestroy(cublaslt_handle_);
-            cublaslt_handle_ = nullptr;
-        }
-        if (cublaslt_side_handle_) {
-            cublasLtDestroy(cublaslt_side_handle_);
-            cublaslt_side_handle_ = nullptr;
-        }
-        if (dequant_stream_main_) {
-            cudaStreamDestroy(dequant_stream_main_);
-            dequant_stream_main_ = nullptr;
-        }
-        if (dequant_stream_side_) {
-            cudaStreamDestroy(dequant_stream_side_);
-            dequant_stream_side_ = nullptr;
-        }
-        for (int s = 0; s < 2; s++) {
-            for (int i = 0; i < 2; i++) {
-                if (dequant_ready_event_[s][i]) {
-                    cudaEventDestroy(dequant_ready_event_[s][i]);
-                    dequant_ready_event_[s][i] = nullptr;
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            if (main_event_) {
+                cudaEventDestroy(main_event_);
+                main_event_ = nullptr;
+            }
+            if (side_event_) {
+                cudaEventDestroy(side_event_);
+                side_event_ = nullptr;
+            }
+            if (dma_event_) {
+                cudaEventDestroy(dma_event_);
+                dma_event_ = nullptr;
+            }
+            for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
+                if (dma_ready_event_[b]) { cudaEventDestroy(dma_ready_event_[b]); dma_ready_event_[b] = nullptr; }
+                if (compute_done_event_[b]) { cudaEventDestroy(compute_done_event_[b]); compute_done_event_[b] = nullptr; }
+            }
+            if (side_stream_) {
+                cudaStreamDestroy(side_stream_);
+                side_stream_ = nullptr;
+            }
+            if (dma_stream_) {
+                cudaStreamDestroy(dma_stream_);
+                dma_stream_ = nullptr;
+            }
+            if (cublas_handle_) {
+                cublasDestroy(cublas_handle_);
+                cublas_handle_ = nullptr;
+            }
+            if (cublas_side_handle_) {
+                cublasDestroy(cublas_side_handle_);
+                cublas_side_handle_ = nullptr;
+            }
+            if (cublaslt_workspace_) {
+                cudaFree(cublaslt_workspace_);
+                cublaslt_workspace_ = nullptr;
+            }
+            if (cublaslt_workspace_side_) {
+                cudaFree(cublaslt_workspace_side_);
+                cublaslt_workspace_side_ = nullptr;
+            }
+            if (cublaslt_handle_) {
+                cublasLtDestroy(cublaslt_handle_);
+                cublaslt_handle_ = nullptr;
+            }
+            if (cublaslt_side_handle_) {
+                cublasLtDestroy(cublaslt_side_handle_);
+                cublaslt_side_handle_ = nullptr;
+            }
+            if (dequant_stream_main_) {
+                cudaStreamDestroy(dequant_stream_main_);
+                dequant_stream_main_ = nullptr;
+            }
+            if (dequant_stream_side_) {
+                cudaStreamDestroy(dequant_stream_side_);
+                dequant_stream_side_ = nullptr;
+            }
+            for (int s = 0; s < 2; s++) {
+                for (int i = 0; i < 2; i++) {
+                    if (dequant_ready_event_[s][i]) {
+                        cudaEventDestroy(dequant_ready_event_[s][i]);
+                        dequant_ready_event_[s][i] = nullptr;
+                    }
+                    if (gemm_done_event_[s][i]) {
+                        cudaEventDestroy(gemm_done_event_[s][i]);
+                        gemm_done_event_[s][i] = nullptr;
+                    }
                 }
-                if (gemm_done_event_[s][i]) {
-                    cudaEventDestroy(gemm_done_event_[s][i]);
-                    gemm_done_event_[s][i] = nullptr;
+            }
+            for (int b = 0; b < 2; b++) {
+                for (int k = 0; k < 32; k++) {
+                    if (streaming_slots_gpu_[b][k]) {
+                        cudaFree(streaming_slots_gpu_[b][k]);
+                        streaming_slots_gpu_[b][k] = nullptr;
+                    }
                 }
             }
         }
-        for (int b = 0; b < 2; b++) {
-            for (int k = 0; k < 32; k++) {
-                if (streaming_slots_gpu_[b][k]) {
-                    cudaFree(streaming_slots_gpu_[b][k]);
-                    streaming_slots_gpu_[b][k] = nullptr;
-                }
-            }
-        }
+        if (num_gpus_ > 1) set_active_pp_device(0);
     }
 
     // Dequant buffer — large enough for the biggest weight matrix
@@ -1259,10 +1641,15 @@ public:
 
         // Parse config
         cfg_.from_json(manifest["model_config"]);
+        if (!cfg_.is_qwen4_exp() && !cfg_.is_qwen4()) {
+            enable_cpu_experts_ = false;
+            default_enable_cpu_experts_ = false;
+        }
         if (cfg_.is_deepseek_v41()) apply_sampling_defaults_deepseek_v41();
         else if (cfg_.is_deepseek()) apply_sampling_defaults_deepseek();
         else if (cfg_.is_nemotron()) apply_sampling_defaults_nemotron();
-        else if (cfg_.is_qwen()) apply_sampling_defaults_qwen();
+        else if (cfg_.is_qwen4()) apply_sampling_defaults_qwen4_family();
+        else if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) apply_sampling_defaults_qwen();
         if (max_seq_len_override > 0) {
             int eff_seq_len = max_seq_len_override;
             if (cfg_.is_deepseek_v41() && eff_seq_len < 16384) {
@@ -1328,46 +1715,95 @@ public:
             return false;
         }
 
-        // Init CUDA
-        CUDA_CHECK(cudaStreamCreateWithFlags(&main_stream_, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&side_stream_, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&dma_stream_, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaEventCreateWithFlags(&side_event_, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&main_event_, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&dma_event_, cudaEventDisableTiming));
-        for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&dma_ready_event_[b], cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_event_[b], cudaEventDisableTiming));
+        // Detect multi-GPU Pipeline Parallelism (2x GPU NVLink / P2P) across all architectures
+        int detected_gpus = 1;
+        if (cudaGetDeviceCount(&detected_gpus) != cudaSuccess) {
+            cudaGetLastError();
+            detected_gpus = 1;
         }
-        for (int i = 0; i < 64; i++) {
-            CUDA_CHECK(cudaStreamCreate(&expert_streams_[i]));
-            CUDA_CHECK(cudaEventCreate(&expert_events_[i]));
+        int target_gpus = (max_gpus_ > 0) ? std::min(detected_gpus, max_gpus_) : std::min(detected_gpus, 2);
+        if (target_gpus >= 2 && cfg_.num_hidden_layers >= 2) {
+            num_gpus_ = 2;
+            pp_split_layer_ = cfg_.num_hidden_layers / 2; // Split at layer N/2 (Layers 0..N/2-1 on GPU 0, N/2..N-1 on GPU 1)
+            int can_access_01 = 0, can_access_10 = 0;
+            cudaDeviceCanAccessPeer(&can_access_01, 0, 1);
+            cudaDeviceCanAccessPeer(&can_access_10, 1, 0);
+            if (can_access_01 && can_access_10) {
+                CUDA_CHECK(cudaSetDevice(0));
+                cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+                if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                CUDA_CHECK(cudaSetDevice(1));
+                cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+                if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                CUDA_CHECK(cudaSetDevice(0));
+                p2p_enabled_ = true;
+            }
+            LOG_INFO("[Multi-GPU] Enabled 2-GPU Pipeline Parallelism (P2P/NVLink=%s): GPU 0 [Layers 0..%d], GPU 1 [Layers %d..%d]",
+                     p2p_enabled_ ? "YES" : "NO", pp_split_layer_ - 1, pp_split_layer_, cfg_.num_hidden_layers - 1);
+        } else {
+            num_gpus_ = 1;
+            pp_split_layer_ = 0;
+            p2p_enabled_ = false;
+            if (max_gpus_ == 1 && detected_gpus >= 2) {
+                LOG_INFO("[Multi-GPU] Single-GPU mode selected (--gpus 1 / --single-gpu): running on GPU 0 only (%d GPUs detected).", detected_gpus);
+            }
         }
+
+        // Init CUDA streams, events, and cuBLAS handles on all active GPUs
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            CUDA_CHECK(cudaStreamCreateWithFlags(&main_stream_, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&side_stream_, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&dma_stream_, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&side_event_, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&main_event_, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&dma_event_, cudaEventDisableTiming));
+            for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&dma_ready_event_[b], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_event_[b], cudaEventDisableTiming));
+            }
+            for (int i = 0; i < 64; i++) {
+                CUDA_CHECK(cudaStreamCreate(&expert_streams_[i]));
+                CUDA_CHECK(cudaEventCreate(&expert_events_[i]));
+            }
+            CUDA_CHECK(cudaStreamCreate(&dequant_stream_main_));
+            CUDA_CHECK(cudaStreamCreate(&dequant_stream_side_));
+            for (int s = 0; s < 2; s++) {
+                for (int i = 0; i < 2; i++) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&dequant_ready_event_[s][i], cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&gemm_done_event_[s][i], cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventRecord(gemm_done_event_[s][i], (s == 0) ? main_stream_ : side_stream_));
+                }
+            }
+            CUBLAS_CHECK(cublasCreate(&cublas_handle_));
+            CUBLAS_CHECK(cublasSetStream(cublas_handle_, main_stream_));
+            cublasSetMathMode(cublas_handle_, CUBLAS_DEFAULT_MATH);
+
+            CUBLAS_CHECK(cublasCreate(&cublas_side_handle_));
+            CUBLAS_CHECK(cublasSetStream(cublas_side_handle_, side_stream_));
+            cublasSetMathMode(cublas_side_handle_, CUBLAS_DEFAULT_MATH);
+
+            CUBLAS_CHECK(cublasLtCreate(&cublaslt_handle_));
+            CUBLAS_CHECK(cublasLtCreate(&cublaslt_side_handle_));
+            CUDA_CHECK(cudaMalloc(&cublaslt_workspace_, cublaslt_workspace_size_));
+            CUDA_CHECK(cudaMalloc(&cublaslt_workspace_side_, cublaslt_workspace_size_));
+
+            cudaDeviceProp prop_dev;
+            if (cudaGetDeviceProperties(&prop_dev, dev) == cudaSuccess) {
+                size_t max_persisting_l2 = prop_dev.persistingL2CacheMaxSize;
+                if (max_persisting_l2 > 0) {
+                    size_t l2_limit = (max_persisting_l2 * 3) / 4; // Use 75% for persistent window
+                    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_limit);
+                    LOG_INFO("GPU %d Persistent L2 Cache configured: %.1f MB / %.1f MB",
+                             dev, l2_limit / (1024.0 * 1024.0), max_persisting_l2 / (1024.0 * 1024.0));
+                }
+            }
+        }
+        if (num_gpus_ > 1) set_active_pp_device(0);
         if (!topk_ids_host_) {
             CUDA_CHECK(cudaMallocHost(&topk_ids_host_, 32 * sizeof(int32_t)));
             CUDA_CHECK(cudaMallocHost(&topk_weights_host_, 32 * sizeof(float)));
         }
-        CUDA_CHECK(cudaStreamCreate(&dequant_stream_main_));
-        CUDA_CHECK(cudaStreamCreate(&dequant_stream_side_));
-        for (int s = 0; s < 2; s++) {
-            for (int i = 0; i < 2; i++) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&dequant_ready_event_[s][i], cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventCreateWithFlags(&gemm_done_event_[s][i], cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventRecord(gemm_done_event_[s][i], (s == 0) ? main_stream_ : side_stream_));
-            }
-        }
-        CUBLAS_CHECK(cublasCreate(&cublas_handle_));
-        CUBLAS_CHECK(cublasSetStream(cublas_handle_, main_stream_));
-        cublasSetMathMode(cublas_handle_, CUBLAS_DEFAULT_MATH);
-
-        CUBLAS_CHECK(cublasCreate(&cublas_side_handle_));
-        CUBLAS_CHECK(cublasSetStream(cublas_side_handle_, side_stream_));
-        cublasSetMathMode(cublas_side_handle_, CUBLAS_DEFAULT_MATH);
-
-        CUBLAS_CHECK(cublasLtCreate(&cublaslt_handle_));
-        CUBLAS_CHECK(cublasLtCreate(&cublaslt_side_handle_));
-        CUDA_CHECK(cudaMalloc(&cublaslt_workspace_, cublaslt_workspace_size_));
-        CUDA_CHECK(cudaMalloc(&cublaslt_workspace_side_, cublaslt_workspace_size_));
 
         // ── Hardware Capabilities & Persistent L2 Cache Configuration ─────────────
         gpu_caps_ = detect_gpu_capabilities(0);
@@ -1413,10 +1849,28 @@ public:
                  is_blackwell_fp8_active_ ? "ENABLED (cuBLASLt FP8_E4M3 Tensor Core Pipeline)" : "DISABLED (BF16 Fallback)");
 
         if (max_seq_len_override == 0 && gpu_caps_.total_vram_bytes > 0 &&
-            gpu_caps_.total_vram_bytes <= 17ULL * 1024 * 1024 * 1024 && cfg_.max_seq_len > 8192) {
-            LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to 8192 to prevent Windows shared DRAM paging (use --ctx <n> to override).",
-                     gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len);
-            cfg_.max_seq_len = 8192;
+            gpu_caps_.total_vram_bytes <= 17ULL * 1024 * 1024 * 1024) {
+            if (cfg_.is_qwen4()) {
+                // Qwen4-35B-A3B has 30 linear GDN layers (0 KV growth) + 11 QSA layers (23.4 KB/tok = 748 MB at 32K)
+                // and dynamically sizes L1 VRAM experts AFTER KV allocation — full 32,768 context runs with 0 paging!
+                const int target_qwen4_16gb_ctx = 32768;
+                if (cfg_.max_seq_len > target_qwen4_16gb_ctx) {
+                    LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning Qwen4 max_seq_len from %d to %d (Hybrid GDN+QSA KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
+                             gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len, target_qwen4_16gb_ctx);
+                    cfg_.max_seq_len = target_qwen4_16gb_ctx;
+                }
+            } else {
+                // Hybrid Linear-Attention / Sparse-KV models (Qwen DeltaNet+FP8 GQA = 32 KB/tok, Nemotron Mamba+GQA, Qwen4-Exp)
+                // use only ~512 MB for 16K context on a 16GB GPU, whereas full-GQA BF16 models require 8192 to avoid paging.
+                const bool is_sparse_kv_hybrid = (cfg_.is_qwen() || cfg_.is_qwen4_exp() || cfg_.is_nemotron());
+                const int target_16gb_ctx = is_sparse_kv_hybrid ? 16384 : 8192;
+                if (cfg_.max_seq_len > target_16gb_ctx) {
+                    LOG_INFO("Hardware: 16GB GPU detected (%.1f GB VRAM). Auto-tuning max_seq_len from %d to %d (%s KV) to prevent Windows shared DRAM paging (use --ctx <n> to override).",
+                             gpu_caps_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0), cfg_.max_seq_len, target_16gb_ctx,
+                             is_sparse_kv_hybrid ? "Hybrid Sparse/FP8" : "Standard");
+                    cfg_.max_seq_len = target_16gb_ctx;
+                }
+            }
         }
 
         if (model_requires_fp4 && !gpu_caps_.supports_fp4) {
@@ -1446,6 +1900,86 @@ public:
         CUDA_CHECK(cudaMemGetInfo(&initial_vram_free, &vram_total));
         LOG_INFO("VRAM: %.1f GB free / %.1f GB total",
                  initial_vram_free / (1024.0 * 1024.0 * 1024.0), vram_total / (1024.0 * 1024.0 * 1024.0));
+
+        if (cfg_.is_qwen4_exp()) {
+            enable_batched_prefill_ = true;
+            enable_spec_ = false;
+            default_enable_spec_ = false;
+            enable_mtp_ = false;
+            default_enable_mtp_ = false;
+            enable_pld_ = false;
+            default_enable_pld_ = false;
+            if (!load_qwen4_exp(manifest, base_dir, max_vram_gb, dram_cache_gb)) return false;
+            has_vision_ = false;
+            vision_tower_cfg_.available = false;
+            if (enable_vision_ && manifest.contains("mmproj_gguf") && manifest["mmproj_gguf"].is_string()) {
+                std::string mmproj_rel = manifest["mmproj_gguf"].get<std::string>();
+                std::filesystem::path mmproj_p = base_dir / mmproj_rel;
+                if (!std::filesystem::exists(mmproj_p) && std::filesystem::exists(mmproj_rel)) {
+                    mmproj_p = mmproj_rel;
+                }
+                if (std::filesystem::exists(mmproj_p)) {
+                    vision_tower_cfg_.available   = true;
+                    vision_tower_cfg_.mmproj_gguf = mmproj_p.string();
+                    vision_tower_cfg_.output_dim  = cfg_.hidden_size;
+                    has_vision_                   = true;
+                    LOG_INFO("[Vision] Qwen3.8-Flash-Next Vision Tower enabled (%s, 27 ViT blocks -> 576x%d, on-demand lazy loading).",
+                             mmproj_p.filename().string().c_str(), cfg_.hidden_size);
+                }
+            }
+            expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
+            expert_token_counts_.resize(cfg_.num_hidden_layers);
+            for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
+            return true;
+        }
+
+        if (cfg_.is_qwen4()) {
+            enable_batched_prefill_ = true;
+            enable_pld_ = false;
+            default_enable_pld_ = false;
+            enable_tree_mtp_ = false;
+            default_enable_tree_mtp_ = false;
+            if (!load_qwen4_family(manifest, base_dir, max_vram_gb, dram_cache_gb)) return false;
+            const bool mtp_avail = (qwen4_family_state_ && qwen4_family_state_->has_mtp);
+            enable_mtp_ = mtp_avail;
+            default_enable_mtp_ = mtp_avail;
+            enable_spec_ = mtp_avail;
+            default_enable_spec_ = mtp_avail;
+            if (qwen4_family_all_vram()) {
+                enable_cpu_experts_ = false;
+                default_enable_cpu_experts_ = false;
+            }
+            has_vision_ = false;
+            vision_tower_cfg_.available = false;
+            if (enable_vision_) {
+                if (manifest.contains("vision_bin") && manifest["vision_bin"].is_string() &&
+                    manifest.contains("vision_tensors") && manifest["vision_tensors"].is_object()) {
+                    std::filesystem::path vis_p = base_dir / manifest["vision_bin"].get<std::string>();
+                    if (std::filesystem::exists(vis_p)) {
+                        vision_tower_cfg_.available   = true;
+                        vision_tower_cfg_.dense_path  = (base_dir / manifest.value("dense_bin", "resident.bin")).string();
+                        vision_tower_cfg_.vision_bin  = vis_p.string();
+                        vision_tower_cfg_.tensor_map  = manifest["vision_tensors"];
+                        vision_tower_cfg_.output_dim  = cfg_.hidden_size;
+                        has_vision_                   = true;
+                        LOG_INFO("[Vision] Qwen4 Native Vision Tower enabled (%s, 27 ViT blocks -> 576x%d, on-demand lazy loading).",
+                                 vis_p.filename().string().c_str(), cfg_.hidden_size);
+                    }
+                } else if (manifest.contains("mmproj_gguf") && manifest["mmproj_gguf"].is_string()) {
+                    std::filesystem::path mmproj_p = base_dir / manifest["mmproj_gguf"].get<std::string>();
+                    if (std::filesystem::exists(mmproj_p)) {
+                        vision_tower_cfg_.available   = true;
+                        vision_tower_cfg_.mmproj_gguf = mmproj_p.string();
+                        vision_tower_cfg_.output_dim  = cfg_.hidden_size;
+                        has_vision_                   = true;
+                    }
+                }
+            }
+            expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
+            expert_token_counts_.resize(cfg_.num_hidden_layers);
+            for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
+            return true;
+        }
 
         // Load dense tensors from attention_dense_layers.bin
         std::string dense_path = manifest["dense_bin"].get<std::string>();
@@ -1494,28 +2028,31 @@ public:
             expert_full = expert_path;
         }
 
-        // Allocate working buffers first
-        alloc_buffers();
-
-        // Precompute RoPE frequencies BEFORE sizing expert cache so RoPE VRAM is accounted for
+        // Allocate working buffers and RoPE frequencies on all active GPUs
         int rope_dim = cfg_.qk_rope_head_dim;
         int rope_max_seq = std::max((int)MAX_SEQ_LEN, cfg_.max_seq_len + 16);
         size_t freq_bytes = (size_t)rope_max_seq * (rope_dim / 2) * 2 * sizeof(float);
 
-        // Non-compressed layers: base=10000, NO YaRN (original_seq_len=0 disables it)
-        rope_freqs_.alloc(freq_bytes);
-        precompute_freqs_cuda(rope_freqs_.f32(), rope_max_seq, rope_dim,
-                              cfg_.rope_theta, 1.0f,
-                              0, cfg_.rope_beta_fast,
-                              cfg_.rope_beta_slow, main_stream_);
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            alloc_buffers();
 
-        // Compressed layers: base=160000, with YaRN (factor=16)
-        rope_freqs_compressed_.alloc(freq_bytes);
-        precompute_freqs_cuda(rope_freqs_compressed_.f32(), rope_max_seq, rope_dim,
-                              cfg_.compress_rope_theta, cfg_.rope_factor,
-                              cfg_.original_seq_len, cfg_.rope_beta_fast,
-                              cfg_.rope_beta_slow, main_stream_);
-        CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            // Non-compressed layers: base=10000, NO YaRN (original_seq_len=0 disables it)
+            rope_freqs_.alloc(freq_bytes);
+            precompute_freqs_cuda(rope_freqs_.f32(), rope_max_seq, rope_dim,
+                                  cfg_.rope_theta, 1.0f,
+                                  0, cfg_.rope_beta_fast,
+                                  cfg_.rope_beta_slow, main_stream_);
+
+            // Compressed layers: base=160000, with YaRN (factor=16)
+            rope_freqs_compressed_.alloc(freq_bytes);
+            precompute_freqs_cuda(rope_freqs_compressed_.f32(), rope_max_seq, rope_dim,
+                                  cfg_.compress_rope_theta, cfg_.rope_factor,
+                                  cfg_.original_seq_len, cfg_.rope_beta_fast,
+                                  cfg_.rope_beta_slow, main_stream_);
+            CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        }
+        if (num_gpus_ > 1) set_active_pp_device(0);
         LOG_INFO("RoPE: non-compressed base=%.0f (no YaRN), compressed base=%.0f (YaRN factor=%.0f, max_seq=%d)",
                  cfg_.rope_theta, cfg_.compress_rope_theta, cfg_.rope_factor, rope_max_seq);
 
@@ -1579,7 +2116,8 @@ public:
                 // Reserve safe headroom for Windows OS, background tasks, display driver, and paging
                 size_t os_reserve = 4ULL * 1024 * 1024 * 1024;
                 size_t safe_avail = (avail > os_reserve) ? (avail - os_reserve) : 0;
-                size_t unresident_bytes = (total_experts_bytes > cache_budget) ? (total_experts_bytes - cache_budget) : 0;
+                size_t total_vram_cache_budget = cache_budget * (size_t)num_gpus_;
+                size_t unresident_bytes = (total_experts_bytes > total_vram_cache_budget) ? (total_experts_bytes - total_vram_cache_budget) : 0;
 
                 if (unresident_bytes == 0) {
                     dram_cache_budget = 0;
@@ -1641,20 +2179,29 @@ public:
                                            hot_path, hot_block_size,
                                            map_path,
                                            expert_n_layers, expert_n_experts,
+                                           (max_vram_gb > 0.0f) ? cache_budget : 0,
                                            dram_cache_budget,
-                                           buffered_io)) {
+                                           buffered_io,
+                                           num_gpus_,
+                                           pp_split_layer_)) {
                 return false;
             }
 
             // Allocate streaming slots in VRAM if not all resident in VRAM
             if (!expert_loader_.all_resident()) {
-                size_t max_block = std::max((size_t)expert_loader_.expert_block_size(),
-                                            (size_t)expert_loader_.cold_block_size());
-                for (int b = 0; b < 2; b++) {
-                    for (int k = 0; k < 32; k++) {
-                        CUDA_CHECK(cudaMalloc(&streaming_slots_gpu_[b][k], max_block));
+                size_t max_block = std::max({(size_t)expert_loader_.expert_block_size(),
+                                             (size_t)expert_loader_.cold_block_size(),
+                                             (size_t)expert_loader_.hot_block_size()});
+                int n_stream_slots = std::clamp(cfg_.num_experts_per_tok + 2, 8, 32);
+                for (int dev = 0; dev < num_gpus_; dev++) {
+                    if (num_gpus_ > 1) set_active_pp_device(dev);
+                    for (int b = 0; b < 2; b++) {
+                        for (int k = 0; k < n_stream_slots; k++) {
+                            CUDA_CHECK(cudaMalloc(&streaming_slots_gpu_[b][k], max_block));
+                        }
                     }
                 }
+                if (num_gpus_ > 1) set_active_pp_device(0);
             }
 
             expert_loader_.preload_all_mixed(16);
@@ -1666,15 +2213,29 @@ public:
             std::string json_profile_path = (base_dir / "expert_profile.json").string();
             load_expert_profile_json(json_profile_path);
         } else if (cfg_.n_routed_experts > 0 && !expert_full.empty()) {
+            int moe_split_layer = pp_split_layer_;
+            if (num_gpus_ > 1 && cfg_.is_nemotron() && !cfg_.layer_types.empty() && expert_n_layers < cfg_.num_hidden_layers) {
+                moe_split_layer = 0;
+                for (int l = 0; l < pp_split_layer_ && l < (int)cfg_.layer_types.size(); l++) {
+                    if (cfg_.layer_types[l] == 2) moe_split_layer++;
+                }
+            }
             if (!expert_loader_.init(expert_full, expert_block_size,
                                       expert_n_layers, expert_n_experts,
-                                      cache_budget, dram_cache_budget, buffered_io)) return false;
+                                      cache_budget, dram_cache_budget, buffered_io,
+                                      num_gpus_, moe_split_layer)) return false;
 
-            // Allocate double-buffered streaming slots in VRAM for offloading
-            for (int b = 0; b < 2; b++) {
-                for (int k = 0; k < 32; k++) {
-                    CUDA_CHECK(cudaMalloc(&streaming_slots_gpu_[b][k], expert_loader_.expert_block_size_));
+            // Allocate double-buffered streaming slots in VRAM for offloading if not all resident
+            if (!expert_loader_.all_resident()) {
+                for (int dev = 0; dev < num_gpus_; dev++) {
+                    if (num_gpus_ > 1) set_active_pp_device(dev);
+                    for (int b = 0; b < 2; b++) {
+                        for (int k = 0; k < 32; k++) {
+                            CUDA_CHECK(cudaMalloc(&streaming_slots_gpu_[b][k], expert_loader_.expert_block_size_));
+                        }
+                    }
                 }
+                if (num_gpus_ > 1) set_active_pp_device(0);
             }
 
             // Preload experts into VRAM & DRAM (frequency-guided if expert_freq.bin exists)
@@ -1711,12 +2272,7 @@ public:
                 } else {
                     LOG_WARN("Could not open %s, falling back to 1.0f scales", scales_bin.c_str());
                 }
-                buf_expert_scales_gpu_.alloc(nemotron_expert_scales_.size() * sizeof(float));
-                CUDA_CHECK(cudaMemcpy(buf_expert_scales_gpu_.data, nemotron_expert_scales_.data(),
-                                      nemotron_expert_scales_.size() * sizeof(float),
-                                      cudaMemcpyHostToDevice));
 
-                buf_all_expert_ptrs_.alloc((size_t)total_moe_layers * max_routed_exp * sizeof(void*));
                 std::vector<void*> h_all_ptrs((size_t)total_moe_layers * max_routed_exp, nullptr);
                 for (int l = 0; l < total_moe_layers && l < 64; l++) {
                     bool all_in = true;
@@ -1729,39 +2285,56 @@ public:
                     }
                     layer_fully_resident_[l] = all_in;
                 }
-                CUDA_CHECK(cudaMemcpy(buf_all_expert_ptrs_.data, h_all_ptrs.data(),
-                                      (size_t)total_moe_layers * max_routed_exp * sizeof(void*), cudaMemcpyHostToDevice));
 
-                if (cfg_.is_nemotron_bolt() || cfg_.is_nemotron()) {
-                    int max_slots = cfg_.is_nemotron_bolt() ? 256 : 128;
-                    size_t exp_block_sz = expert_loader_.expert_block_size() > 0 ? (size_t)expert_loader_.expert_block_size()
-                                        : (cfg_.is_nemotron_bolt() ? (size_t)1351680 : (size_t)5615616);
-                    buf_dram_moe_scratch_.alloc(max_slots * exp_block_sz);
-                    size_t staging_sz = (size_t)max_slots * exp_block_sz;
-                    if (!pinned_host_moe_scratch_ || pinned_host_moe_scratch_size_ < staging_sz) {
-                        if (pinned_host_moe_scratch_) cudaFreeHost(pinned_host_moe_scratch_);
-                        CUDA_CHECK(cudaMallocHost(&pinned_host_moe_scratch_, staging_sz));
-                        pinned_host_moe_scratch_size_ = staging_sz;
-                    }
-                } else {
-                    buf_dram_moe_scratch_.alloc((size_t)NUM_DRAM_MOE_BUFFERS * max_routed_exp * expert_block_size);
-                    for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
-                        buf_dram_expert_ptrs_gpu_[b].alloc((size_t)max_routed_exp * sizeof(void*));
-                        std::vector<void*> h_ptrs(max_routed_exp);
-                        char* base = (char*)buf_dram_moe_scratch_.data + (size_t)b * max_routed_exp * expert_block_size;
-                        for (int e = 0; e < max_routed_exp; e++) {
-                            h_ptrs[e] = base + (size_t)e * expert_block_size;
+                for (int dev = 0; dev < num_gpus_; dev++) {
+                    if (num_gpus_ > 1) set_active_pp_device(dev);
+                    buf_expert_scales_gpu_.alloc(nemotron_expert_scales_.size() * sizeof(float));
+                    CUDA_CHECK(cudaMemcpy(buf_expert_scales_gpu_.data, nemotron_expert_scales_.data(),
+                                          nemotron_expert_scales_.size() * sizeof(float),
+                                          cudaMemcpyHostToDevice));
+
+                    buf_all_expert_ptrs_.alloc((size_t)total_moe_layers * max_routed_exp * sizeof(void*));
+                    CUDA_CHECK(cudaMemcpy(buf_all_expert_ptrs_.data, h_all_ptrs.data(),
+                                          (size_t)total_moe_layers * max_routed_exp * sizeof(void*), cudaMemcpyHostToDevice));
+
+                    if (cfg_.is_nemotron_bolt() || cfg_.is_nemotron()) {
+                        int max_slots = cfg_.is_nemotron_bolt() ? 256 : 128;
+                        size_t exp_block_sz = expert_loader_.expert_block_size() > 0 ? (size_t)expert_loader_.expert_block_size()
+                                            : (cfg_.is_nemotron_bolt() ? (size_t)1351680 : (size_t)5615616);
+                        buf_dram_moe_scratch_.alloc(max_slots * exp_block_sz);
+                        size_t staging_sz = (size_t)max_slots * exp_block_sz;
+                        if (!pinned_host_moe_scratch_ || pinned_host_moe_scratch_size_ < staging_sz) {
+                            if (pinned_host_moe_scratch_) cudaFreeHost(pinned_host_moe_scratch_);
+                            CUDA_CHECK(cudaMallocHost(&pinned_host_moe_scratch_, staging_sz));
+                            pinned_host_moe_scratch_size_ = staging_sz;
                         }
-                        CUDA_CHECK(cudaMemcpy(buf_dram_expert_ptrs_gpu_[b].data, h_ptrs.data(),
-                                              (size_t)max_routed_exp * sizeof(void*), cudaMemcpyHostToDevice));
+                    } else {
+                        buf_dram_moe_scratch_.alloc((size_t)NUM_DRAM_MOE_BUFFERS * max_routed_exp * expert_block_size);
+                        for (int b = 0; b < NUM_DRAM_MOE_BUFFERS; b++) {
+                            buf_dram_expert_ptrs_gpu_[b].alloc((size_t)max_routed_exp * sizeof(void*));
+                            std::vector<void*> h_ptrs(max_routed_exp);
+                            char* base = (char*)buf_dram_moe_scratch_.data + (size_t)b * max_routed_exp * expert_block_size;
+                            for (int e = 0; e < max_routed_exp; e++) {
+                                h_ptrs[e] = base + (size_t)e * expert_block_size;
+                            }
+                            CUDA_CHECK(cudaMemcpy(buf_dram_expert_ptrs_gpu_[b].data, h_ptrs.data(),
+                                                  (size_t)max_routed_exp * sizeof(void*), cudaMemcpyHostToDevice));
+                        }
                     }
                 }
+                if (num_gpus_ > 1) set_active_pp_device(0);
             }
 
-            if (d_expert_counts_.data && !expert_freq_counts_.empty()) {
-                CUDA_CHECK(cudaMemcpy(d_expert_counts_.data, expert_freq_counts_.data(),
-                                      expert_freq_counts_.size() * sizeof(uint32_t),
-                                      cudaMemcpyHostToDevice));
+            if (!expert_freq_counts_.empty()) {
+                for (int dev = 0; dev < num_gpus_; dev++) {
+                    if (num_gpus_ > 1) set_active_pp_device(dev);
+                    if (d_expert_counts_.data) {
+                        CUDA_CHECK(cudaMemcpy(d_expert_counts_.data, expert_freq_counts_.data(),
+                                              expert_freq_counts_.size() * sizeof(uint32_t),
+                                              cudaMemcpyHostToDevice));
+                    }
+                }
+                if (num_gpus_ > 1) set_active_pp_device(0);
             }
         } else {
             LOG_INFO("Dense architecture active (0 routed experts). Bypassing expert cache.");
@@ -1898,9 +2471,14 @@ public:
             LOG_INFO("[Vision] Vision Tower explicitly disabled via --no-vision flag (saves ~990 MB VRAM).");
         }
 
-        apply_l2_cache_persistence();
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            apply_l2_cache_persistence();
+            init_mla_dynamic_shared_memory();
+            init_batched_prefill();
+        }
+        if (num_gpus_ > 1) set_active_pp_device(0);
         init_cuda_graph();
-        init_batched_prefill();
 
         LOG_INFO("Model loaded successfully");
         return true;
@@ -1908,7 +2486,7 @@ public:
 
     void apply_l2_cache_persistence() {
         cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.persistingL2CacheMaxSize == 0) {
+        if (cudaGetDeviceProperties(&prop, active_pp_dev_) != cudaSuccess || prop.persistingL2CacheMaxSize == 0) {
             return;
         }
 
@@ -1934,10 +2512,14 @@ public:
         };
 
         // Priority 1: High-frequency normalization weights, sinks, router biases, RoPE tables
-        pin_buffer(norm_weight_.data, norm_weight_.size_bytes);
+        if (active_pp_dev_ == 0) {
+            pin_buffer(norm_weight_.data, norm_weight_.size_bytes);
+        }
         pin_buffer(rope_freqs_.data, std::min(rope_freqs_.size_bytes, (size_t)4 * 1024 * 1024));
         pin_buffer(rope_freqs_compressed_.data, std::min(rope_freqs_compressed_.size_bytes, (size_t)4 * 1024 * 1024));
-        for (auto& lw : layers_) {
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.attn_norm_w.data, lw.attn_norm_w.size_bytes);
             pin_buffer(lw.ffn_norm_w.data, lw.ffn_norm_w.size_bytes);
             pin_buffer(lw.q_norm_w.data, lw.q_norm_w.size_bytes);
@@ -1947,15 +2529,21 @@ public:
         }
 
         // Priority 2: Hot active sliding window KV caches (128 tokens per layer = ~5.5 MB)
-        for (auto& lw : layers_) {
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.kv_cache.data, lw.kv_cache.size_bytes);
         }
 
         // Priority 3: Highway Connection projections and scale/base (all 43 layers + head reduce = ~22.6 MB)
-        pin_buffer(hc_head_fn_.data, hc_head_fn_.size_bytes);
-        pin_buffer(hc_head_scale_.data, hc_head_scale_.size_bytes);
-        pin_buffer(hc_head_base_.data, hc_head_base_.size_bytes);
-        for (auto& lw : layers_) {
+        if (active_pp_dev_ == 0) {
+            pin_buffer(hc_head_fn_.data, hc_head_fn_.size_bytes);
+            pin_buffer(hc_head_scale_.data, hc_head_scale_.size_bytes);
+            pin_buffer(hc_head_base_.data, hc_head_base_.size_bytes);
+        }
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.hc_attn_fn.data, lw.hc_attn_fn.size_bytes);
             pin_buffer(lw.hc_attn_scale.data, lw.hc_attn_scale.size_bytes);
             pin_buffer(lw.hc_attn_base.data, lw.hc_attn_base.size_bytes);
@@ -1965,12 +2553,16 @@ public:
         }
 
         // Priority 4: MoE Router Linear Projection Weights (all 43 layers)
-        for (auto& lw : layers_) {
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.gate_w.data, lw.gate_w.size_bytes);
         }
 
         // Priority 5: Compressor weights
-        for (auto& lw : layers_) {
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.comp_wkv.data, lw.comp_wkv.size_bytes);
             pin_buffer(lw.comp_wgate.data, lw.comp_wgate.size_bytes);
             pin_buffer(lw.comp_ape.data, lw.comp_ape.size_bytes);
@@ -1978,7 +2570,9 @@ public:
         }
 
         // Priority 6: Shared expert & Attention Low-Rank Projections (up to remaining budget)
-        for (auto& lw : layers_) {
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.shared_w1_w.data, lw.shared_w1_w.size_bytes);
             pin_buffer(lw.shared_w3_w.data, lw.shared_w3_w.size_bytes);
             pin_buffer(lw.shared_w2_w.data, lw.shared_w2_w.size_bytes);
@@ -1988,12 +2582,14 @@ public:
         }
 
         // Priority 7: Compressed KV caches (up to remaining persistent budget)
-        for (auto& lw : layers_) {
+        for (int l = 0; l < (int)layers_.size(); l++) {
+            if (num_gpus_ > 1 && layer_device(l) != active_pp_dev_) continue;
+            auto& lw = layers_[l];
             pin_buffer(lw.comp_kv_cache.data, lw.comp_kv_cache.size_bytes);
         }
 
-        LOG_INFO("Persistent L2 Cache: Pinned %.2f MB / %.2f MB budget (zero thrashing, 100%% utilization)",
-                 total_pinned_bytes / (1024.0 * 1024.0), l2_limit / (1024.0 * 1024.0));
+        LOG_INFO("GPU %d Persistent L2 Cache: Pinned %.2f MB / %.2f MB budget (zero thrashing, 100%% utilization)",
+                 active_pp_dev_, total_pinned_bytes / (1024.0 * 1024.0), l2_limit / (1024.0 * 1024.0));
     }
 
     void init_cuda_graph() {
@@ -2002,7 +2598,7 @@ public:
         return;
 #endif
         init_mla_dynamic_shared_memory();
-        if (!cfg_.is_qwen() && !expert_loader_.all_resident()) {
+        if (num_gpus_ > 1 || (!cfg_.is_qwen() && !expert_loader_.all_resident())) {
             LOG_INFO("Running in eager mode for decode verification.");
             graph_captured_ = false;
             return;
@@ -2190,19 +2786,24 @@ public:
     std::mt19937 rng_{std::random_device{}()};
 
     void forward_token(int token_id, int position) {
-        if (!h_single_tok_) {
-            CUDA_CHECK(cudaMallocHost(&h_single_tok_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_pos_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
+        if (cfg_.is_qwen4_exp()) {
+            forward_token_qwen4_exp(token_id, position, true);
+            return;
         }
-        int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
-        *h_single_flag_ = track_flag;
-        *h_single_tok_ = token_id;
-        *h_single_pos_ = position;
+        if (cfg_.is_qwen4()) {
+            forward_token_qwen4_family(token_id, position, true);
+            return;
+        }
         if (graph_captured_) {
-            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            ensure_single_step_host_ring();
+            const size_t ring_slot = (h_single_ring_cursor_++) & (H_SINGLE_RING_CAP - 1);
+            int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
+            h_single_flag_[ring_slot] = track_flag;
+            h_single_tok_[ring_slot] = token_id;
+            h_single_pos_[ring_slot] = position;
+            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
         } else {
             forward_token_eager(token_id, position);
@@ -2219,18 +2820,23 @@ public:
     }
 
     void forward_token_eager(int token_id, int position, bool do_compute_logits = true) {
-        if (!h_single_tok_) {
-            CUDA_CHECK(cudaMallocHost(&h_single_tok_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_pos_, sizeof(int32_t)));
-            CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
+        if (cfg_.is_qwen4_exp()) {
+            forward_token_qwen4_exp(token_id, position, do_compute_logits);
+            return;
         }
+        if (cfg_.is_qwen4()) {
+            forward_token_qwen4_family(token_id, position, do_compute_logits);
+            return;
+        }
+        ensure_single_step_host_ring();
+        const size_t ring_slot = (h_single_ring_cursor_++) & (H_SINGLE_RING_CAP - 1);
         int track_flag = (track_expert_freq_ && track_current_token_) ? 1 : 0;
-        *h_single_flag_ = track_flag;
-        *h_single_tok_ = token_id;
-        *h_single_pos_ = position;
-        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-        CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
-        CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        h_single_flag_[ring_slot] = track_flag;
+        h_single_tok_[ring_slot] = token_id;
+        h_single_pos_[ring_slot] = position;
+        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         forward_token_device_body(token_id, position, do_compute_logits);
 #if defined(__APPLE__)
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -2247,10 +2853,21 @@ public:
     }
 
     void forward_token_device_body(int token_id, int position, bool do_compute_logits = true) {
+        if (cfg_.is_qwen4_exp()) {
+            forward_token_qwen4_exp(token_id, position, do_compute_logits);
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            forward_token_qwen4_family(token_id, position, do_compute_logits);
+            return;
+        }
         int dim = cfg_.hidden_size;
         int hc = cfg_.hc_mult;
 
         if (cfg_.is_nemotron()) {
+            if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+                set_active_pp_device(0);
+            }
             // 1. Embedding lookup
             if (embed_weight_.dtype == "fp4") {
                 embedding_fp4_cuda(buf_hidden_.bf16(), (const uint8_t*)embed_weight_.data, (const uint8_t*)embed_weight_scale_.data, buf_input_token_.i32(), 1, dim, main_stream_);
@@ -2262,7 +2879,19 @@ public:
 
             // 2. Process each layer
             for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
+                if (num_gpus_ > 1 && layer == pp_split_layer_) {
+                    pp_copy_d2d(pp_peer_.buf_hidden_.data, 1, buf_hidden_.data, 0, (size_t)dim * sizeof(__nv_bfloat16));
+                    pp_copy_d2d(pp_peer_.buf_input_pos_.data, 1, buf_input_pos_.data, 0, sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_input_token_.data, 1, buf_input_token_.data, 0, sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_track_flag_.data, 1, buf_track_flag_.data, 0, sizeof(int32_t));
+                    set_active_pp_device(1);
+                }
                 forward_layer_nemotron(layer, token_id, position);
+            }
+
+            if (num_gpus_ > 1 && active_pp_dev_ == 1) {
+                pp_copy_d2d(pp_peer_.buf_hidden_.data, 0, buf_hidden_.data, 1, (size_t)dim * sizeof(__nv_bfloat16));
+                set_active_pp_device(0);
             }
 
             if (do_compute_logits) {
@@ -2277,6 +2906,9 @@ public:
         }
 
         if (cfg_.is_qwen()) {
+            if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+                set_active_pp_device(0);
+            }
             // 1. Standard Embedding lookup
             if (embed_weight_.dtype == "fp4") {
                 embedding_fp4_cuda(buf_hidden_.bf16(), (const uint8_t*)embed_weight_.data, (const uint8_t*)embed_weight_scale_.data, buf_input_token_.i32(), 1, dim, main_stream_);
@@ -2297,7 +2929,19 @@ public:
 
             // 2. Process each layer
             for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
+                if (num_gpus_ > 1 && layer == pp_split_layer_) {
+                    pp_copy_d2d(pp_peer_.buf_hidden_.data, 1, buf_hidden_.data, 0, (size_t)dim * sizeof(__nv_bfloat16));
+                    pp_copy_d2d(pp_peer_.buf_input_pos_.data, 1, buf_input_pos_.data, 0, sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_input_token_.data, 1, buf_input_token_.data, 0, sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_mrope_pos_.data, 1, buf_mrope_pos_.data, 0, 2 * sizeof(int32_t));
+                    set_active_pp_device(1);
+                }
                 forward_layer_qwen(layer, position);
+            }
+
+            if (num_gpus_ > 1 && active_pp_dev_ == 1) {
+                pp_copy_d2d(pp_peer_.buf_hidden_.data, 0, buf_hidden_.data, 1, (size_t)dim * sizeof(__nv_bfloat16));
+                set_active_pp_device(0);
             }
 
             // 3. Final norm
@@ -2321,6 +2965,10 @@ public:
                 compute_logits();
             }
             return;
+        }
+
+        if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+            set_active_pp_device(0);
         }
 
         // 1 & 2. Embedding lookup and broadcast to HC copies: [1, dim] -> [hc, dim]
@@ -2358,7 +3006,23 @@ public:
 
         // 3. Process each layer
         for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
+            if (num_gpus_ > 1 && layer == pp_split_layer_) {
+                // Pipeline Stage 0 (GPU 0) -> Stage 1 (GPU 1) transition over NVLink / P2P
+                pp_copy_d2d(pp_peer_.buf_hc_state_.data, 1, buf_hc_state_.data, 0, (size_t)hc * dim * sizeof(__nv_bfloat16));
+                pp_copy_d2d(pp_peer_.buf_hc_pre_mix_.data, 1, buf_hc_pre_mix_.data, 0, (size_t)hc * sizeof(float));
+                pp_copy_d2d(pp_peer_.buf_input_pos_.data, 1, buf_input_pos_.data, 0, sizeof(int32_t));
+                pp_copy_d2d(pp_peer_.buf_input_token_.data, 1, buf_input_token_.data, 0, sizeof(int32_t));
+                pp_copy_d2d(pp_peer_.buf_track_flag_.data, 1, buf_track_flag_.data, 0, sizeof(int32_t));
+                set_active_pp_device(1);
+            }
             forward_layer(layer, token_id, position);
+        }
+
+        if (num_gpus_ > 1 && active_pp_dev_ == 1) {
+            // Pipeline Stage 1 (GPU 1) -> Stage 0 (GPU 0) return for Final Norm + LM Head
+            pp_copy_d2d(pp_peer_.buf_hc_state_.data, 0, buf_hc_state_.data, 1, (size_t)hc * dim * sizeof(__nv_bfloat16));
+            pp_copy_d2d(pp_peer_.buf_hc_pre_mix_.data, 0, buf_hc_pre_mix_.data, 1, (size_t)hc * sizeof(float));
+            set_active_pp_device(0);
         }
 
         // 4. Head HC: reduce [hc, dim] -> [dim]
@@ -2403,23 +3067,41 @@ public:
             GPUTensor snap_v_cache_gqa;
             GPUTensor snap_ssm_state;
             GPUTensor snap_conv_state;
+            std::vector<uint8_t> host_k_cache;
+            std::vector<uint8_t> host_v_cache;
+            std::vector<uint8_t> host_ssm_state;
+            std::vector<uint8_t> host_conv_state;
+            std::vector<uint8_t> host_comp_score_state;
         };
         std::vector<LayerSnapshot> layers;
 
         GPUTensor snap_hc_state;
         GPUTensor snap_hc_after_attn;
         GPUTensor snap_hc_pre_mix;
+        std::vector<uint8_t> host_hc_state;
+        std::vector<uint8_t> host_hc_after_attn;
     };
 
     KVSnapshot system_kv_snapshot_;
+    KVSnapshot system_kv_snapshot_nothink_;
     KVSnapshot turn_kv_snapshot_;
+    KVSnapshot pre_think_kv_snapshot_; // Host-RAM pre-<think> prompt state for zero-VRAM post-</think> KV reclamation
 
     void snapshot_kv(KVSnapshot& snap, const std::vector<int>& tokens) {
         if (tokens.empty()) return;
+        if (cfg_.is_qwen4_exp()) {
+            snapshot_kv_qwen4_exp(snap, tokens);
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            snapshot_kv_qwen4_family(snap, tokens);
+            return;
+        }
         snap.tokens = tokens;
         snap.layers.resize(cfg_.num_hidden_layers);
 
         for (int l = 0; l < cfg_.num_hidden_layers; l++) {
+            if (num_gpus_ > 1) set_active_pp_device(layer_device(l));
             auto& lw = layers_[l];
             auto& l_snap = snap.layers[l];
 
@@ -2512,6 +3194,11 @@ public:
             }
         }
 
+        if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+            CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            set_active_pp_device(0);
+        }
+
         if (buf_hc_state_.data) {
             if (!snap.snap_hc_state.data) snap.snap_hc_state.alloc(buf_hc_state_.size_bytes);
             CUDA_CHECK(cudaMemcpyAsync(snap.snap_hc_state.data, buf_hc_state_.data, buf_hc_state_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
@@ -2551,11 +3238,26 @@ public:
                  tokens.size(), cfg_.num_hidden_layers);
     }
 
+    void snapshot_system_kv_nothink(const std::vector<int>& tokens) {
+        snapshot_kv(system_kv_snapshot_nothink_, tokens);
+        LOG_INFO("Pinned Non-Thinking System KV Cache snapshot created (%zu tokens across %d layers).",
+                 tokens.size(), cfg_.num_hidden_layers);
+    }
+
     void restore_kv(const KVSnapshot& snap) {
         if (!snap.valid) return;
+        if (cfg_.is_qwen4_exp()) {
+            restore_kv_qwen4_exp(snap);
+            return;
+        }
+        if (cfg_.is_qwen4()) {
+            restore_kv_qwen4_family(snap);
+            return;
+        }
 
         int32_t snap_attn_len = (int32_t)snap.tokens.size();
         for (int l = 0; l < cfg_.num_hidden_layers; l++) {
+            if (num_gpus_ > 1) set_active_pp_device(layer_device(l));
             auto& lw = layers_[l];
             const auto& l_snap = snap.layers[l];
 
@@ -2629,6 +3331,11 @@ public:
             }
         }
 
+        if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+            CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            set_active_pp_device(0);
+        }
+
         if (buf_hc_state_.data && snap.snap_hc_state.data) {
             CUDA_CHECK(cudaMemcpyAsync(buf_hc_state_.data, snap.snap_hc_state.data, buf_hc_state_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
         }
@@ -2637,6 +3344,14 @@ public:
         }
         if (buf_hc_pre_mix_.data && snap.snap_hc_pre_mix.data) {
             CUDA_CHECK(cudaMemcpyAsync(buf_hc_pre_mix_.data, snap.snap_hc_pre_mix.data, buf_hc_pre_mix_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+        }
+        if (num_gpus_ > 1) {
+            if (pp_peer_.buf_hc_state_.data && snap.snap_hc_state.data) {
+                pp_copy_d2d(pp_peer_.buf_hc_state_.data, 1, snap.snap_hc_state.data, 0, buf_hc_state_.size_bytes);
+            }
+            if (pp_peer_.buf_hc_pre_mix_.data && snap.snap_hc_pre_mix.data) {
+                pp_copy_d2d(pp_peer_.buf_hc_pre_mix_.data, 1, snap.snap_hc_pre_mix.data, 0, buf_hc_pre_mix_.size_bytes);
+            }
         }
 
         if (qwen_draft_.loaded_) {
@@ -2668,8 +3383,12 @@ public:
         restore_kv(system_kv_snapshot_);
     }
 
+    void restore_system_kv_nothink() {
+        restore_kv(system_kv_snapshot_nothink_);
+    }
+
     // ── Prefill Prompt Prefix without Generation (for Startup KV Cache Pre-warming) ──
-    void prefill_prefix(const std::vector<int>& prefix_tokens) {
+    void prefill_prefix(const std::vector<int>& prefix_tokens, bool is_nothink = false) {
         if (prefix_tokens.empty()) return;
         reset_all_kv_caches();
         cached_tokens_.clear();
@@ -2680,10 +3399,7 @@ public:
             h_prefill_tok_[i] = prefix_tokens[i];
             h_prefill_pos_[i] = (int32_t)i;
         }
-        if (!h_single_flag_) {
-            CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-        }
-        *h_single_flag_ = 0;
+        ensure_single_step_host_ring();
 
         auto prefill_start_time = std::chrono::steady_clock::now();
 
@@ -2710,6 +3426,22 @@ public:
 #endif
         } else if (cfg_.is_nemotron()) {
             prefill_prompt_batched_nemotron(prefix_tokens, 0, /*compute_last_logits=*/false);
+        } else if (cfg_.is_qwen4_exp()) {
+            if (enable_batched_prefill_ && prefix_tokens.size() > 1) {
+                prefill_prompt_batched_qwen4_exp(prefix_tokens, 0, /*compute_last_logits=*/false);
+            } else {
+                for (size_t i = 0; i < prefix_tokens.size(); i++) {
+                    forward_token_eager(prefix_tokens[i], (int)i, false);
+                }
+            }
+        } else if (cfg_.is_qwen4()) {
+            if (enable_batched_prefill_ && prefix_tokens.size() > 1) {
+                prefill_prompt_batched_qwen4_family(prefix_tokens, 0, /*compute_last_logits=*/false);
+            } else {
+                for (size_t i = 0; i < prefix_tokens.size(); i++) {
+                    forward_token_eager(prefix_tokens[i], (int)i, false);
+                }
+            }
         } else if (cfg_.is_deepseek_v41()) {
             if (enable_batched_prefill_ && prefix_tokens.size() > 1) {
                 prefill_prompt_batched_deepseek_v41(prefix_tokens, 0, /*compute_last_logits=*/false);
@@ -2725,7 +3457,7 @@ public:
             } else {
                 for (size_t i = 0; i < prefix_tokens.size(); i++) {
                     if (graph_captured_) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -2745,7 +3477,11 @@ public:
 
         cached_tokens_ = prefix_tokens;
         live_context_tokens_.store(prefix_tokens.size(), std::memory_order_relaxed);
-        snapshot_system_kv(prefix_tokens);
+        if (is_nothink) {
+            snapshot_system_kv_nothink(prefix_tokens);
+        } else {
+            snapshot_system_kv(prefix_tokens);
+        }
     }
 
     // ── Zero Decode Bypass (ZDB) Structures & Method ────────────────────────
@@ -2836,6 +3572,24 @@ public:
             }
         }
 
+        if (!bypass_prefix_cache && !can_reuse_prefix && system_kv_snapshot_nothink_.valid && !system_kv_snapshot_nothink_.tokens.empty()) {
+            size_t sys_nt_len = system_kv_snapshot_nothink_.tokens.size();
+            if (prompt.size() >= sys_nt_len) {
+                bool sys_nt_matches = true;
+                for (size_t i = 0; i < sys_nt_len; i++) {
+                    if (prompt[i] != system_kv_snapshot_nothink_.tokens[i]) {
+                        sys_nt_matches = false;
+                        break;
+                    }
+                }
+                if (sys_nt_matches) {
+                    restore_system_kv_nothink();
+                    prefix_len = sys_nt_len;
+                    can_reuse_prefix = true;
+                }
+            }
+        }
+
         // Ensure at least the last token is forwarded so buf_logits_ is correctly populated
         if (prefix_len >= prompt.size() && !prompt.empty()) {
             prefix_len = prompt.size() - 1;
@@ -2856,10 +3610,7 @@ public:
                 h_prefill_pos_[i] = (int32_t)i;
             }
 
-            if (!h_single_flag_) {
-                CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-            }
-            *h_single_flag_ = 0;
+            ensure_single_step_host_ring();
 
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
@@ -2896,7 +3647,7 @@ public:
 
                 if (curr < prompt.size()) {
                     if (graph_captured_) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -2912,6 +3663,28 @@ public:
 #endif
             } else if (cfg_.is_nemotron()) {
                 prefill_prompt_batched_nemotron(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+            } else if (cfg_.is_qwen4_exp()) {
+                if (qwen4_state_) {
+                    qwen4_state_->fast_greedy = false;
+                    qwen4_state_->argmax_ready = false;
+                }
+                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                if (enable_batched_prefill_ && remaining > 1) {
+                    prefill_prompt_batched_qwen4_exp(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                } else {
+                    for (size_t i = prefix_len; i < prompt.size(); i++) {
+                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    }
+                }
+            } else if (cfg_.is_qwen4()) {
+                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                if (enable_batched_prefill_ && remaining > 1) {
+                    prefill_prompt_batched_qwen4_family(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                } else {
+                    for (size_t i = prefix_len; i < prompt.size(); i++) {
+                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    }
+                }
             } else if (cfg_.is_deepseek_v41()) {
                 size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
@@ -2929,7 +3702,7 @@ public:
                 } else {
                     for (size_t i = prefix_len; i < prompt.size(); i++) {
                         if (graph_captured_) {
-                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
@@ -2991,14 +3764,396 @@ public:
         return result;
     }
 
+    // Deterministic C++ Symbol Skeleton Extractor for Stage-3 Rolling KV Window:
+    // Scans an evicted middle code slice (<1ms) and extracts exact DOM IDs, GLSL uniforms, function/class signatures,
+    // and top-level const/let/object-key declarations so the model never forgets symbol names or parameter counts across 32K+ rollovers.
+    static std::string extract_compacted_code_skeleton(const std::string& mid) {
+        if (mid.empty()) return "";
+        std::vector<std::string> dom_ids;
+        std::vector<std::string> decls;
+
+        // 1. Collect HTML id="..." attributes
+        for (size_t pos = 0; pos + 5 < mid.size() && dom_ids.size() < 40; ) {
+            size_t hit = mid.find("id=", pos);
+            if (hit == std::string::npos) break;
+            if (hit > 0) {
+                unsigned char prev = (unsigned char)mid[hit - 1];
+                if (std::isalnum(prev) || prev == '_' || prev == '-') { pos = hit + 3; continue; }
+            }
+            size_t q_pos = hit + 3;
+            if (q_pos < mid.size() && (mid[q_pos] == '"' || mid[q_pos] == '\'')) {
+                char qc = mid[q_pos];
+                size_t end_q = mid.find(qc, q_pos + 1);
+                if (end_q != std::string::npos && end_q > q_pos + 1 && end_q - (q_pos + 1) <= 48) {
+                    std::string id_val = "#" + mid.substr(q_pos + 1, end_q - (q_pos + 1));
+                    if (id_val.find(' ') == std::string::npos &&
+                        std::find(dom_ids.begin(), dom_ids.end(), id_val) == dom_ids.end()) {
+                        dom_ids.push_back(std::move(id_val));
+                    }
+                    pos = end_q + 1;
+                    continue;
+                }
+            }
+            pos = hit + 3;
+        }
+
+        // 2. Split lines & collect declarations
+        std::vector<std::string> lines;
+        lines.reserve(512);
+        for (size_t ls = 0; ls < mid.size(); ) {
+            size_t le = mid.find('\n', ls);
+            std::string ln = (le == std::string::npos) ? mid.substr(ls) : mid.substr(ls, le - ls);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(std::move(ln));
+            if (le == std::string::npos) break;
+            ls = le + 1;
+        }
+
+        auto starts_with = [](const std::string& s, const char* pfx) -> bool {
+            size_t n = std::strlen(pfx);
+            return s.size() >= n && s.compare(0, n, pfx) == 0;
+        };
+
+        size_t total_decl_chars = 0;
+        for (size_t li = 0; li < lines.size() && total_decl_chars < 2200; ++li) {
+            const std::string& raw = lines[li];
+            size_t indent = 0;
+            size_t b = 0;
+            while (b < raw.size() && (raw[b] == ' ' || raw[b] == '\t')) {
+                indent += (raw[b] == '\t') ? 2 : 1;
+                ++b;
+            }
+            if (b >= raw.size()) continue;
+            size_t e = raw.size();
+            while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+            std::string t = raw.substr(b, e - b);
+            if (starts_with(t, "//") || starts_with(t, "/*") || starts_with(t, "*") || starts_with(t, "<!--")) continue;
+
+            bool is_fn_or_type =
+                starts_with(t, "function ") || starts_with(t, "async function ") ||
+                starts_with(t, "export function ") || starts_with(t, "export async function ") ||
+                starts_with(t, "class ") || starts_with(t, "export class ") ||
+                starts_with(t, "def ") || starts_with(t, "async def ") ||
+                starts_with(t, "struct ") || starts_with(t, "interface ") ||
+                starts_with(t, "uniform ") || starts_with(t, "#define ");
+
+            if (is_fn_or_type) {
+                size_t brace = t.find('{');
+                std::string sig = (brace != std::string::npos) ? t.substr(0, brace) : t;
+                while (!sig.empty() && (sig.back() == ' ' || sig.back() == '\t' || sig.back() == ';')) sig.pop_back();
+                if (sig.size() > 110) sig = sig.substr(0, 110);
+                if (!sig.empty() && std::find(decls.begin(), decls.end(), sig) == decls.end()) {
+                    total_decl_chars += sig.size() + 2;
+                    decls.push_back(std::move(sig));
+                }
+                continue;
+            }
+
+            if (indent <= 4 && (starts_with(t, "const ") || starts_with(t, "let ") || starts_with(t, "var "))) {
+                size_t eq = t.find('=');
+                if (eq != std::string::npos) {
+                    std::string lhs = t.substr(0, eq);
+                    while (!lhs.empty() && (lhs.back() == ' ' || lhs.back() == '\t')) lhs.pop_back();
+                    std::string rhs = t.substr(eq + 1);
+                    size_t rb = 0;
+                    while (rb < rhs.size() && (rhs[rb] == ' ' || rhs[rb] == '\t')) ++rb;
+                    rhs = rhs.substr(rb);
+
+                    std::string entry;
+                    if (!rhs.empty() && rhs[0] == '{' && rhs.find('}') == std::string::npos) {
+                        // Multi-line object/namespace literal (e.g. `const SFX = { ... }`): extract exact top-level property & method keys!
+                        std::vector<std::string> keys;
+                        int obj_depth = 0;
+                        for (char ch : rhs) {
+                            if (ch == '{') ++obj_depth;
+                            else if (ch == '}') --obj_depth;
+                        }
+                        if (obj_depth <= 0) obj_depth = 1;
+                        for (size_t k_li = li + 1; k_li < lines.size() && k_li <= li + 120 && keys.size() < 24 && obj_depth > 0; ++k_li) {
+                            std::string kl = lines[k_li];
+                            size_t kb = 0;
+                            while (kb < kl.size() && (kl[kb] == ' ' || kl[kb] == '\t')) ++kb;
+                            kl = kl.substr(kb);
+                            if (starts_with(kl, "//") || starts_with(kl, "/*") || starts_with(kl, "*")) continue;
+                            if (obj_depth == 1) {
+                                size_t sep = kl.find_first_of(":(");
+                                if (sep != std::string::npos && sep > 0 && sep <= 36) {
+                                    std::string kname = kl.substr(0, sep);
+                                    if (starts_with(kname, "async ")) kname = kname.substr(6);
+                                    while (!kname.empty() && (kname.back() == ' ' || kname.back() == '\t')) kname.pop_back();
+                                    if (!kname.empty() && (kname.front() == '\'' || kname.front() == '"')) kname.erase(0, 1);
+                                    if (!kname.empty() && (kname.back() == '\'' || kname.back() == '"')) kname.pop_back();
+                                    bool valid_k = !kname.empty() && kname != "if" && kname != "for" && kname != "while" && kname != "switch" && kname != "catch" && kname != "function";
+                                    for (unsigned char ch : kname) {
+                                        if (!(std::isalnum(ch) || ch == '_' || ch == '$' || ch == '-')) { valid_k = false; break; }
+                                    }
+                                    if (valid_k && std::find(keys.begin(), keys.end(), kname) == keys.end()) {
+                                        keys.push_back(std::move(kname));
+                                    }
+                                }
+                            }
+                            for (char ch : kl) {
+                                if (ch == '{') ++obj_depth;
+                                else if (ch == '}') --obj_depth;
+                            }
+                        }
+                        if (!keys.empty()) {
+                            entry = lhs + " = { ";
+                            for (size_t ki = 0; ki < keys.size(); ++ki) {
+                                if (ki > 0) entry += ", ";
+                                entry += keys[ki];
+                            }
+                            entry += " }";
+                        } else {
+                            entry = lhs + " = {...}";
+                        }
+                    } else {
+                        std::string short_rhs = rhs;
+                        size_t bt = short_rhs.find('`');
+                        if (bt != std::string::npos) short_rhs = short_rhs.substr(0, bt) + "`...`";
+                        if (short_rhs.size() > 42) short_rhs = short_rhs.substr(0, 42) + "...";
+                        while (!short_rhs.empty() && short_rhs.back() == ';') short_rhs.pop_back();
+                        entry = lhs + " = " + short_rhs;
+                    }
+                    if (!entry.empty() && std::find(decls.begin(), decls.end(), entry) == decls.end()) {
+                        total_decl_chars += entry.size() + 2;
+                        decls.push_back(std::move(entry));
+                    }
+                }
+            }
+        }
+
+        if (dom_ids.empty() && decls.empty()) return "";
+        std::string out = "\n/* [Compacted middle declarations — keep these exact names & parameter signatures]:\n";
+        if (!dom_ids.empty()) {
+            out += "   DOM IDs: ";
+            for (size_t i = 0; i < dom_ids.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += dom_ids[i];
+            }
+            out += "\n";
+        }
+        for (const auto& d : decls) {
+            out += "   " + d + ";\n";
+        }
+        out += "*/\n";
+        return out;
+    }
+
+    // Extracts all structured specifications from an evicted middle slice of `<think>` (<1ms on CPU):
+    // preserves fenced code/math/schema blocks (plus their preceding 1-line title/label), headings,
+    // numbered/bulleted spec items, and standalone declarations/formulas while collapsing repetitive
+    // self-doubt prose ("Hmm...", "Wait...", duplicate rumination lines) so mid-<think> designs are never lost.
+    static std::string extract_structured_thinking_blueprint(const std::string& mid, size_t max_chars) {
+        if (mid.empty() || max_chars < 64) return "";
+
+        std::vector<std::string> lines;
+        lines.reserve(1024);
+        for (size_t ls = 0; ls < mid.size(); ) {
+            size_t le = mid.find('\n', ls);
+            std::string ln = (le == std::string::npos) ? mid.substr(ls) : mid.substr(ls, le - ls);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(std::move(ln));
+            if (le == std::string::npos) break;
+            ls = le + 1;
+        }
+
+        auto trim_ws = [](const std::string& s) -> std::string {
+            size_t b = 0;
+            while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+            size_t e = s.size();
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+            return s.substr(b, e - b);
+        };
+
+        auto norm_ws = [](const std::string& s) -> std::string {
+            std::string r;
+            r.reserve(s.size());
+            bool prev_sp = false;
+            for (unsigned char c : s) {
+                if (c == ' ' || c == '\t') {
+                    if (!prev_sp && !r.empty()) { r.push_back(' '); prev_sp = true; }
+                } else {
+                    r.push_back((char)c);
+                    prev_sp = false;
+                }
+            }
+            if (!r.empty() && r.back() == ' ') r.pop_back();
+            return r;
+        };
+
+        auto starts_with_ci = [](const std::string& s, const char* pfx) -> bool {
+            size_t n = std::strlen(pfx);
+            if (s.size() < n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)pfx[i])) return false;
+            }
+            return true;
+        };
+
+        auto is_rumination_chatter = [&](const std::string& t) -> bool {
+            return starts_with_ci(t, "hmm") || starts_with_ci(t, "wait,") || starts_with_ci(t, "wait ") ||
+                   starts_with_ci(t, "wait:") || starts_with_ci(t, "wait—") || starts_with_ci(t, "actually,") ||
+                   starts_with_ci(t, "let me ") || starts_with_ci(t, "let's see") || starts_with_ci(t, "let's check") ||
+                   starts_with_ci(t, "maybe ") || starts_with_ci(t, "hold on") || starts_with_ci(t, "oh,") ||
+                   starts_with_ci(t, "no, ") || starts_with_ci(t, "no —") || starts_with_ci(t, "i think ");
+        };
+
+        std::vector<std::string> kept;
+        kept.reserve(512);
+        std::unordered_map<std::string, int> outer_seen;
+        std::unordered_map<std::string, int> fence_seen;
+        std::unordered_set<std::string> whole_blocks_seen;
+
+        bool in_code_fence = false;
+        bool in_math_fence = false;
+        std::vector<std::string> cur_fence_lines;
+        std::string pending_label;
+        bool last_was_kept = false;
+
+        auto flush_fence_block = [&](bool force_close_marker, const char* close_str) {
+            if (cur_fence_lines.empty()) return;
+            if (force_close_marker) cur_fence_lines.push_back(close_str);
+            std::string joined;
+            for (const auto& fl : cur_fence_lines) { joined += fl; joined.push_back('\n'); }
+            std::string block_key = norm_ws(joined);
+            if (block_key.size() < 32 || whole_blocks_seen.insert(block_key).second) {
+                if (!pending_label.empty()) {
+                    kept.push_back(pending_label);
+                }
+                for (auto& fl : cur_fence_lines) kept.push_back(std::move(fl));
+            }
+            cur_fence_lines.clear();
+            pending_label.clear();
+            fence_seen.clear();
+        };
+
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string& raw = lines[i];
+            std::string t = trim_ws(raw);
+
+            if (!in_math_fence && t.size() >= 3 && t.compare(0, 3, "```") == 0) {
+                if (!in_code_fence) {
+                    in_code_fence = true;
+                    cur_fence_lines.clear();
+                    fence_seen.clear();
+                    cur_fence_lines.push_back(raw);
+                } else {
+                    cur_fence_lines.push_back(raw);
+                    in_code_fence = false;
+                    flush_fence_block(false, "```");
+                    last_was_kept = true;
+                }
+                continue;
+            }
+            if (!in_code_fence && t == "$$") {
+                if (!in_math_fence) {
+                    in_math_fence = true;
+                    cur_fence_lines.clear();
+                    fence_seen.clear();
+                    cur_fence_lines.push_back(raw);
+                } else {
+                    cur_fence_lines.push_back(raw);
+                    in_math_fence = false;
+                    flush_fence_block(false, "$$");
+                    last_was_kept = true;
+                }
+                continue;
+            }
+            if (in_code_fence || in_math_fence) {
+                std::string nw = norm_ws(t);
+                if (nw.size() >= 20) {
+                    if (++fence_seen[nw] > 2) continue; // collapse stuck repetition inside a single block
+                }
+                cur_fence_lines.push_back(raw);
+                continue;
+            }
+
+            if (t.empty()) {
+                pending_label.clear();
+                last_was_kept = false;
+                continue;
+            }
+            if (is_rumination_chatter(t)) {
+                pending_label.clear();
+                last_was_kept = false;
+                continue;
+            }
+
+            bool is_heading_or_list = (t[0] == '#') ||
+                (t.size() >= 2 && (t[0] == '-' || t[0] == '*') && (t[1] == ' ' || t[1] == '\t')) ||
+                (t.size() >= 4 && t.compare(0, 3, "\xE2\x80\xA2") == 0); // UTF-8 '•'
+            if (!is_heading_or_list && std::isdigit((unsigned char)t[0])) {
+                size_t di = 1;
+                while (di < t.size() && di < 4 && std::isdigit((unsigned char)t[di])) ++di;
+                if (di + 1 < t.size() && (t[di] == '.' || t[di] == ')') && (t[di + 1] == ' ' || t[di + 1] == '\t')) {
+                    is_heading_or_list = true;
+                }
+            }
+
+            bool is_decl_or_stmt =
+                starts_with_ci(t, "uniform ") || starts_with_ci(t, "const ") || starts_with_ci(t, "let ") ||
+                starts_with_ci(t, "var ") || starts_with_ci(t, "function ") || starts_with_ci(t, "async function ") ||
+                starts_with_ci(t, "class ") || starts_with_ci(t, "struct ") || starts_with_ci(t, "interface ") ||
+                starts_with_ci(t, "enum ") || starts_with_ci(t, "def ") || starts_with_ci(t, "async def ") ||
+                starts_with_ci(t, "type ") || starts_with_ci(t, "in ") || starts_with_ci(t, "out ") ||
+                starts_with_ci(t, "layout(") || starts_with_ci(t, "layout (") || starts_with_ci(t, "#define ") ||
+                starts_with_ci(t, "#version ") || starts_with_ci(t, "export ") || starts_with_ci(t, "import ") ||
+                (t.back() == ';' && t.size() <= 160);
+
+            bool is_short_section_label = (t.back() == ':' && t.size() <= 84);
+
+            if (is_heading_or_list || is_decl_or_stmt || is_short_section_label) {
+                std::string nw = norm_ws(t);
+                if (nw.size() >= 16 && ++outer_seen[nw] > 2) {
+                    last_was_kept = false;
+                    continue;
+                }
+                kept.push_back(raw);
+                pending_label.clear();
+                last_was_kept = true;
+            } else {
+                // Remember short single-line title right before an upcoming ``` fence even if it had no trailing ':'
+                if (!last_was_kept && t.size() <= 96) {
+                    pending_label = raw;
+                } else {
+                    pending_label.clear();
+                }
+                last_was_kept = false;
+            }
+        }
+
+        if (in_code_fence) flush_fence_block(true, "```");
+        if (in_math_fence) flush_fence_block(true, "$$");
+        if (kept.empty()) return "";
+
+        std::string out = "\n";
+        out.reserve(std::min<size_t>(max_chars + 256, mid.size()));
+        for (const auto& k : kept) {
+            out += k;
+            out.push_back('\n');
+        }
+        if (out.size() > max_chars) {
+            size_t head_c = (max_chars * 45) / 100;
+            size_t tail_c = max_chars - head_c - 8;
+            size_t h_nl = out.rfind('\n', head_c);
+            if (h_nl != std::string::npos && h_nl > 32) head_c = h_nl + 1;
+            size_t t_start = out.size() - tail_c;
+            size_t t_nl = out.find('\n', t_start);
+            if (t_nl != std::string::npos && t_nl + 1 < out.size()) t_start = t_nl + 1;
+            out = out.substr(0, head_c) + "...\n" + out.substr(t_start);
+        }
+        return out;
+    }
+
     // ── Generate tokens ─────────────────────────────────────────────────────
 
-    std::string generate(const std::vector<int>& prompt_in, int max_tokens = 20000,
+    std::string generate(const std::vector<int>& prompt_in, int max_tokens = 0,
                          float temperature = 1.0f,
                          std::function<bool(const std::string&,bool)> on_token = nullptr,
                          float repetition_penalty = 1.0f,
                          bool enable_thinking = true,
-                         int max_thinking_tokens = 2048,
+                         int max_thinking_tokens = 0,
                          float top_p = 0.95f,
                          float min_p = 0.0f,
                          int top_k = 1024,
@@ -3006,7 +4161,8 @@ public:
                          int visual_start_pos = -1,
                          int visual_num_tokens = 0,
                          bool bypass_prefix_cache = false,
-                         const std::vector<std::string>& stop_words = {}) {
+                         const std::vector<std::string>& stop_words = {},
+                         float presence_penalty = -1.0f) {
         expert_loader_.begin_request_epoch();
         std::vector<int> custom_stop_ids;
         for (const auto& sw : stop_words) {
@@ -3025,7 +4181,7 @@ public:
             prompt.erase(prompt.begin(), prompt.begin() + excess);
         }
 
-        // Clamp requested max_tokens to physical context window headroom
+        // Check physical context window headroom
         int max_available = cfg_.max_seq_len - (int)prompt.size() - 1;
         if (max_available <= 0) {
             LOG_WARN("[Engine] No context headroom left for generation (prompt=%zu, max_seq_len=%d)",
@@ -3033,7 +4189,10 @@ public:
             last_finish_reason_ = "length";
             return "";
         }
-        if (max_tokens > max_available) {
+        // Treat max_tokens <= 0 as Unlimited (bounded only by EOS or physical KV ceiling after post-</think> KV reclamation)
+        if (max_tokens <= 0) {
+            max_tokens = INT_MAX / 2;
+        } else if (max_tokens > max_available) {
             LOG_INFO("[Engine] Clamping requested max_tokens (%d) to available context budget (%d)",
                      max_tokens, max_available);
             max_tokens = max_available;
@@ -3072,7 +4231,6 @@ public:
         // ── Prefix Matching against existing KV cache ────────────────────────────
         size_t prefix_len = 0;
         if (bypass_prefix_cache) {
-            reset_all_kv_caches();
             cached_tokens_.clear();
             turn_kv_snapshot_.valid = false;
             turn_kv_snapshot_.tokens.clear();
@@ -3152,6 +4310,27 @@ public:
             }
         }
 
+        // If primary thinking System KV snapshot did not match, check the pinned Non-Thinking System KV snapshot!
+        if (!bypass_prefix_cache && !active_visual_embeddings_ && !can_reuse_prefix && system_kv_snapshot_nothink_.valid && !system_kv_snapshot_nothink_.tokens.empty()) {
+            size_t sys_nt_len = system_kv_snapshot_nothink_.tokens.size();
+            if (prompt.size() >= sys_nt_len) {
+                bool sys_nt_matches = true;
+                for (size_t i = 0; i < sys_nt_len; i++) {
+                    if (prompt[i] != system_kv_snapshot_nothink_.tokens[i]) {
+                        sys_nt_matches = false;
+                        break;
+                    }
+                }
+                if (sys_nt_matches) {
+                    restore_system_kv_nothink();
+                    prefix_len = sys_nt_len;
+                    can_reuse_prefix = true;
+                    LOG_INFO("Restored pinned Non-Thinking System KV Cache snapshot of %zu tokens (<0.1ms). Skipping system prefill 0..%zu, evaluating %zu..%zu",
+                             sys_nt_len, sys_nt_len > 0 ? sys_nt_len - 1 : 0, sys_nt_len, prompt.size() - 1);
+                }
+            }
+        }
+
         // Ensure at least the last token is forwarded so buf_logits_ is correctly populated
         if (prefix_len >= prompt.size() && !prompt.empty()) {
             prefix_len = prompt.size() - 1;
@@ -3177,25 +4356,23 @@ public:
 
         auto prefill_start_time = std::chrono::steady_clock::now();
 
-        if (prefix_len < prompt.size()) {
-            ensure_prefill_host_capacity(prompt.size());
-            for (size_t i = prefix_len; i < prompt.size(); i++) {
-                h_prefill_tok_[i] = prompt[i];
+        auto run_prefill_sequence = [&](const std::vector<int>& seq, size_t start_idx, bool in_think_mode_for_greedy) {
+            if (start_idx >= seq.size()) return;
+            ensure_prefill_host_capacity(seq.size());
+            for (size_t i = start_idx; i < seq.size(); i++) {
+                h_prefill_tok_[i] = seq[i];
                 h_prefill_pos_[i] = (int32_t)i;
             }
 
-            if (!h_single_flag_) {
-                CUDA_CHECK(cudaMallocHost(&h_single_flag_, sizeof(int32_t)));
-            }
-            *h_single_flag_ = 0;
+            ensure_single_step_host_ring();
 
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
             if (cfg_.is_qwen()) {
 #if defined(__APPLE__)
-                for (size_t curr = prefix_len; curr < prompt.size(); curr++) {
-                    bool need_logits = (curr == prompt.size() - 1);
-                    forward_token_eager(prompt[curr], (int)curr, need_logits);
+                for (size_t curr = start_idx; curr < seq.size(); curr++) {
+                    bool need_logits = (curr == seq.size() - 1);
+                    forward_token_eager(seq[curr], (int)curr, need_logits);
                     if (draft_model_active) {
                         qwen_draft_.forward_token_async_pinned(&h_prefill_tok_[curr],
                                                                &h_prefill_pos_[curr],
@@ -3203,10 +4380,10 @@ public:
                     }
                 }
 #else
-                size_t curr = prefix_len;
-                // Prefill intermediate prompt tokens in chunks of up to 8 (skipping intermediate LM-head computation)
-                while (curr + 1 < prompt.size()) {
-                    size_t remaining = (prompt.size() - 1) - curr;
+                size_t curr = start_idx;
+                // Prefill intermediate prompt tokens in chunks (skipping intermediate LM-head computation)
+                while (curr + 1 < seq.size()) {
+                    size_t remaining = (seq.size() - 1) - curr;
                     int chunk_m = (remaining >= 512) ? 512 : (int)remaining;
                     CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_batch_.i32(), &h_prefill_pos_[curr],
                                                chunk_m * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
@@ -3224,14 +4401,14 @@ public:
                 }
 
                 // Forward the very last token individually so buf_logits_ and buf_hidden2_ (for MTP) are populated
-                if (curr < prompt.size()) {
+                if (curr < seq.size()) {
                     if (graph_captured_) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[curr], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                         CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
                     } else {
-                        forward_token_eager(prompt[curr], (int)curr);
+                        forward_token_eager(seq[curr], (int)curr);
                     }
                     if (draft_model_active) {
                         qwen_draft_.forward_token_async_pinned(&h_prefill_tok_[curr],
@@ -3241,30 +4418,58 @@ public:
                 }
 #endif
             } else if (cfg_.is_nemotron()) {
-                prefill_prompt_batched_nemotron(prompt, (int)prefix_len, /*compute_last_logits=*/true);
-            } else if (cfg_.is_deepseek_v41()) {
-                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                prefill_prompt_batched_nemotron(seq, (int)start_idx, /*compute_last_logits=*/true);
+            } else if (cfg_.is_qwen4_exp()) {
+                if (qwen4_state_) {
+                    int ts_id = tokenizer_.get_token_id("<think>");
+                    int te_id = tokenizer_.get_token_id("</think>");
+                    qwen4_state_->greedy_mask_id0 = (ts_id >= 0) ? ts_id : 128821;
+                    qwen4_state_->greedy_mask_id1 = (te_id >= 0) ? te_id : 128822;
+                    float eff_rep = (repetition_penalty > 0.0f) ? repetition_penalty :
+                        (cfg_.default_repetition_penalty > 0.0f ? cfg_.default_repetition_penalty : 1.0f);
+                    qwen4_state_->fast_greedy = (!in_think_mode_for_greedy && !had_multimodal && (temperature <= 0.0f) && (eff_rep <= 1.0f));
+                    qwen4_state_->argmax_ready = false;
+                }
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
                 if (enable_batched_prefill_ && remaining > 1) {
-                    prefill_prompt_batched_deepseek_v41(prompt, (int)prefix_len, /*compute_last_logits=*/true);
+                    prefill_prompt_batched_qwen4_exp(seq, (int)start_idx, /*compute_last_logits=*/true);
                 } else {
-                    for (size_t i = prefix_len; i < prompt.size(); i++) {
-                        forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                    for (size_t i = start_idx; i < seq.size(); i++) {
+                        forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
+                    }
+                }
+            } else if (cfg_.is_qwen4()) {
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
+                if (enable_batched_prefill_ && remaining > 1) {
+                    prefill_prompt_batched_qwen4_family(seq, (int)start_idx, /*compute_last_logits=*/true);
+                } else {
+                    for (size_t i = start_idx; i < seq.size(); i++) {
+                        forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
+                    }
+                }
+            } else if (cfg_.is_deepseek_v41()) {
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
+                if (enable_batched_prefill_ && remaining > 1) {
+                    prefill_prompt_batched_deepseek_v41(seq, (int)start_idx, /*compute_last_logits=*/true);
+                } else {
+                    for (size_t i = start_idx; i < seq.size(); i++) {
+                        forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
                     }
                 }
             } else {
                 // ModelArch::DEEPSEEK_V4
-                size_t remaining = (prompt.size() > prefix_len) ? (prompt.size() - prefix_len) : 0;
+                size_t remaining = (seq.size() > start_idx) ? (seq.size() - start_idx) : 0;
                 if (!cfg_.is_nemotron() && !cfg_.is_deepseek_v41() && enable_batched_prefill_ && remaining > 1) {
-                    prefill_prompt_batched_deepseek(prompt, (int)prefix_len);
+                    prefill_prompt_batched_deepseek(seq, (int)start_idx);
                 } else {
-                    for (size_t i = prefix_len; i < prompt.size(); i++) {
+                    for (size_t i = start_idx; i < seq.size(); i++) {
                         if (graph_captured_) {
-                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_single_flag_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                            CUDA_CHECK(cudaMemcpyAsync(buf_track_flag_.i32(), h_zero_flag_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), &h_prefill_tok_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), &h_prefill_pos_[i], sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                             CUDA_CHECK(cudaGraphLaunch(graph_exec_, main_stream_));
                         } else {
-                            forward_token_eager(prompt[i], (int)i, (i + 1 == prompt.size()));
+                            forward_token_eager(seq[i], (int)i, (i + 1 == seq.size()));
                         }
                     }
                 }
@@ -3272,12 +4477,19 @@ public:
 
             // Synchronize main_stream_ ONCE at the end of the entire prefill pipeline
             CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        };
+
+        if (prefix_len < prompt.size()) {
+            run_prefill_sequence(prompt, prefix_len, enable_thinking);
         }
 
         // Visual tokens are fully prefilled into KV cache; disable active override for generation
         active_visual_embeddings_ = nullptr;
         visual_embed_start_pos_ = -1;
         visual_embed_num_tokens_ = 0;
+        if (had_multimodal && (cfg_.is_qwen4_exp() || cfg_.is_qwen4()) && num_gpus_ == 1) {
+            unload_vision_tower();
+        }
 
         auto prefill_end_time = std::chrono::steady_clock::now();
         double prefill_sec = std::chrono::duration<double>(prefill_end_time - prefill_start_time).count();
@@ -3293,8 +4505,20 @@ public:
         last_prefill_sec_ = prefill_sec;
         last_prefill_tps_ = prefill_tps;
 
+        // Snapshot pre-generation prompt state in Host RAM (0 B extra VRAM) on Qwen4/Qwen4-Exp so post-</think>
+        // reclamation & rolling mid-file KV compaction can restore `prompt` in <0.5ms if output nears max_seq_len!
+        pre_think_kv_snapshot_.valid = false;
+        if ((!had_multimodal || cfg_.is_qwen4()) && (cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && !prompt.empty()) {
+            snapshot_kv(pre_think_kv_snapshot_, prompt);
+        }
+
         // Token generation loop
         std::vector<int> output_ids;
+        std::vector<int> think_ids;
+        std::vector<int> post_think_ids;
+        bool reclaimed_think_kv = false;
+        int rolling_kv_compactions = 0;
+        constexpr int MAX_ROLLING_KV_COMPACTIONS = 8;
         std::vector<int> history(prompt.begin(), prompt.end());
         int position = (int)prompt.size();
         prompt_token_count_ = (int)prompt.size();
@@ -3311,6 +4535,7 @@ public:
         int eos2_id = tokenizer_.get_token_id("<|end_of_sentence|>");
         if (eos2_id < 0) eos2_id = tokenizer_.get_token_id("<｜end of sentence｜>");
         if (eos2_id < 0) eos2_id = tokenizer_.get_token_id("<｜end\xe2\x96\x81of\xe2\x96\x81sentence｜>");
+        if (eos2_id < 0) eos2_id = tokenizer_.get_token_id("</s>");
         int im_end_id = tokenizer_.get_token_id("<|im_end|>");
         if (im_end_id >= 0 && eos2_id < 0) eos2_id = im_end_id;
 
@@ -3319,47 +4544,67 @@ public:
         int asst_id = tokenizer_.get_token_id("<｜Assistant｜>");
         if (asst_id < 0) asst_id = 128804;
 
+        int tool_call_start_id = tokenizer_.get_token_id("<tool_call>");
+        int tool_call_end_id = tokenizer_.get_token_id("</tool_call>");
+        int dsml_begin_id = tokenizer_.get_token_id("<｜tool call begin｜>");
+
+        if (enable_thinking && (!had_multimodal || cfg_.is_qwen4())) {
+            int remaining_ctx = (int)cfg_.max_seq_len - (int)prompt.size() - 32;
+            if (remaining_ctx < 128) remaining_ctx = 128;
+            int max_safe_think = (std::max)(128, remaining_ctx - 256);
+            if (max_thinking_tokens <= 0) {
+                if (!disallow_tool_calls_ && cfg_.max_seq_len >= 16384) {
+                    // On tool-enabled rounds with auto thinking budget (0), reserve ~50% of max_seq_len (up to 16,384 unbroken KV slots)
+                    // for post-</think> tool payloads (e.g. single-pass write_file of a 1,200+ line file) so generation never hits
+                    // mid-file Stage-3 rolling KV eviction, while always granting at least 6,144 thinking tokens when prompt is already large.
+                    const int post_think_reserve = std::clamp((int)cfg_.max_seq_len / 2, 6144, 16384);
+                    const int auto_tool_think_cap = (std::max)(std::min(max_safe_think, 6144), remaining_ctx - post_think_reserve);
+                    max_thinking_tokens = std::min(max_safe_think, std::min(auto_tool_think_cap, 12288));
+                } else {
+                    max_thinking_tokens = max_safe_think;
+                }
+            } else if (max_thinking_tokens > max_safe_think) {
+                LOG_INFO("[Engine] Clamping explicit thinking budget (%d) to physical KV ceiling (%d tokens; remaining KV headroom: %d).",
+                         max_thinking_tokens, max_safe_think, remaining_ctx);
+                max_thinking_tokens = max_safe_think;
+            }
+        }
+
         LOG_WARN("Think tokens: start=%d end=%d, EOS=%d eos2=%d user=%d asst=%d, think_budget=%d",
                  think_start_id, think_end_id, cfg_.eos_token_id, eos2_id, user_id, asst_id, max_thinking_tokens);
 
-        // Refusal opening tokens to suppress at the start of content generation
-        std::vector<int> refusal_start_tokens;
-        auto add_refusal_phrase = [&](const std::string& phrase) {
-            auto enc = tokenizer_.encode(phrase);
-            if (!enc.empty()) refusal_start_tokens.push_back(enc[0]);
-            auto enc_sp = tokenizer_.encode(" " + phrase);
-            if (!enc_sp.empty()) refusal_start_tokens.push_back(enc_sp[0]);
-        };
-        add_refusal_phrase("I'm sorry");
-        add_refusal_phrase("I cannot");
-        add_refusal_phrase("I can't");
-        add_refusal_phrase("Sorry");
-        add_refusal_phrase("Unfortunately");
-        add_refusal_phrase("As an AI");
-        add_refusal_phrase("I am unable");
-        add_refusal_phrase("I apologize");
-        std::sort(refusal_start_tokens.begin(), refusal_start_tokens.end());
-        refusal_start_tokens.erase(std::unique(refusal_start_tokens.begin(), refusal_start_tokens.end()), refusal_start_tokens.end());
-
         // Track whether we are inside a <think> block
-        // DeepSeek V3/V4 and Nemotron thinking mode: the chat template appends <think> to the prompt,
-        // so the model starts generation INSIDE the think block.
-        bool in_think_block = enable_thinking && !had_multimodal;
-        if (had_multimodal) {
+        // DeepSeek V3/V4, Nemotron, and Qwen4 thinking mode (including native multimodal thinking on Qwen4):
+        // the chat template appends <think> to the prompt, so the model starts generation INSIDE the think block.
+        bool in_think_block = enable_thinking && (!had_multimodal || cfg_.is_qwen4());
+        if (had_multimodal && !cfg_.is_qwen4()) {
             enable_thinking = false;
             max_thinking_tokens = 0;
             in_think_block = false;
         }
+        const bool started_in_think = in_think_block;
         bool think_block_ended = !in_think_block;
         int content_start_history_idx = in_think_block ? -1 : (int)history.size();
         std::string finish_reason = "length";
 
-        // Set per-request repetition penalty (only apply default if unset / <= 0.0f)
+        // Set per-request repetition & presence penalties
         if (repetition_penalty <= 0.0f) {
-            repetition_penalty = cfg_.default_repetition_penalty > 0.0f ? cfg_.default_repetition_penalty :
-                                 (cfg_.is_nemotron() ? 1.05f : 1.0f);
+            repetition_penalty = cfg_.default_repetition_penalty > 0.0f ? cfg_.default_repetition_penalty : 1.0f;
         }
         current_rep_penalty_ = repetition_penalty;
+        if (presence_penalty >= 0.0f) {
+            current_presence_penalty_ = presence_penalty;
+        } else if (cfg_.is_qwen4()) {
+            // Qwen4-35B-A3B official generation_config.json uses presence_penalty = 0.0 (1.5 causes severe synonym degeneration at low temp)
+            current_presence_penalty_ = 0.0f;
+        } else {
+            current_presence_penalty_ = (cfg_.default_presence_penalty >= 0.0f) ? cfg_.default_presence_penalty : 0.0f;
+        }
+        if (cfg_.is_qwen4_exp() && qwen4_state_) {
+            qwen4_state_->greedy_mask_id0 = think_start_id;
+            qwen4_state_->greedy_mask_id1 = think_end_id;
+            qwen4_state_->fast_greedy = (!in_think_block && !had_multimodal && (temperature <= 0.0f) && (current_rep_penalty_ <= 1.0f));
+        }
 
         int content_tokens_generated = 0;
         int thinking_tokens_generated = 0;
@@ -3374,6 +4619,7 @@ public:
         int draft_streak = 0;
 
         std::string last_think_token_str;
+        bool has_non_ws_content = false;
 
         auto gen_start_time = std::chrono::steady_clock::now();
         int spec_cycles = 0;
@@ -3443,12 +4689,14 @@ public:
 
             if (in_think_block) {
                 thinking_tokens_generated++;
+                think_ids.push_back(next_token);
             } else {
                 content_tokens_generated++;
+                post_think_ids.push_back(next_token);
             }
 
             std::string token_text = tokenizer_.decode({next_token});
-            int min_thinking_tokens = cfg_.is_nemotron() ? std::min(48, max_thinking_tokens > 0 ? max_thinking_tokens : 48) : 1;
+            int min_thinking_tokens = cfg_.is_qwen4() ? 0 : 1;
             if (in_think_block && thinking_tokens_generated >= min_thinking_tokens && (token_text.find("</think>") != std::string::npos || (token_buffer + token_text).find("</think>") != std::string::npos)) {
                 in_think_block = false;
                 think_block_ended = true;
@@ -3458,6 +4706,13 @@ public:
             }
             if (in_think_block) {
                 last_think_token_str = token_text;
+            } else if (!has_non_ws_content) {
+                for (unsigned char uc : token_text) {
+                    if (uc > 0x20) {
+                        has_non_ws_content = true;
+                        break;
+                    }
+                }
             }
 
             token_buffer += token_text;
@@ -3528,7 +4783,18 @@ public:
         };
 
         auto emit_token = [&](int next_token, int step_t) -> bool {
+            const bool is_final_tok = (!in_think_block && content_tokens_generated + 1 >= max_tokens) || (position + 2 >= cfg_.max_seq_len);
+            const bool async_launch_first = (!is_final_tok && step_t >= 1 && cfg_.is_qwen4_exp() && qwen4_state_ &&
+                                             stop_words.empty() && next_token != think_start_id && next_token != think_end_id);
+            if (async_launch_first) {
+                forward_token(next_token, position);
+                position++;
+                bool ok = emit_token_cpu(next_token, step_t);
+                decode_step_idx_++;
+                return ok;
+            }
             if (!emit_token_cpu(next_token, step_t)) return false;
+            if ((!in_think_block && content_tokens_generated >= max_tokens) || position + 1 >= cfg_.max_seq_len) return true;
             forward_token(next_token, position);
             if (qwen_draft_.loaded_) {
                 qwen_draft_.forward_token_async(next_token, position, main_stream_);
@@ -3539,6 +4805,11 @@ public:
         };
 
         int next_token = -1;
+        static float* h_neg_inf_pin = nullptr;
+        if (!h_neg_inf_pin) {
+            CUDA_CHECK(cudaMallocHost((void**)&h_neg_inf_pin, sizeof(float)));
+            *h_neg_inf_pin = -1e9f;
+        }
 
         auto transition_out_of_think = [&](const char* reason) {
             LOG_WARN("[ThinkTransition] %s (%d thinking tokens). Closing </think> and starting content.",
@@ -3549,6 +4820,19 @@ public:
                 content_start_history_idx = (int)history.size();
             }
             track_current_token_ = false;
+            // Close any mid-sentence clause inside <think> cleanly before </think> so unfinished reasoning monologue does not spill into content
+            if (think_end_id >= 0 && position + 6 < cfg_.max_seq_len) {
+                std::vector<int> close_clause = tokenizer_.encode(".\n");
+                for (int cid : close_clause) {
+                    forward_token(cid, position);
+                    if (qwen_draft_.loaded_) {
+                        qwen_draft_.forward_token_async(cid, position, main_stream_);
+                    }
+                    position++;
+                    output_ids.push_back(cid);
+                    history.push_back(cid);
+                }
+            }
             if (think_end_id >= 0) {
                 forward_token(think_end_id, position);
                 if (qwen_draft_.loaded_) {
@@ -3561,7 +4845,7 @@ public:
             if (on_token) {
                 on_token("", false); // Signal end of reasoning to stream consumer
             }
-            if (!cfg_.is_deepseek_v41()) {
+            if (!cfg_.is_deepseek_v41() && !cfg_.is_nemotron() && !cfg_.is_qwen4()) {
                 std::vector<int> transition_tokens = tokenizer_.encode("\n\n");
                 for (int tok_id : transition_tokens) {
                     track_current_token_ = false; // Synthetic transition tokens not tracked
@@ -3572,6 +4856,7 @@ public:
                     position++;
                     output_ids.push_back(tok_id);
                     history.push_back(tok_id);
+                    post_think_ids.push_back(tok_id);
                     content_tokens_generated++;
                     std::string tok_str = tokenizer_.decode({tok_id});
                     generated_text += tok_str;
@@ -3580,13 +4865,13 @@ public:
                     }
                 }
             }
-            float neg_inf = -1e9f;
             if (think_start_id >= 0) {
-                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
             }
             if (think_end_id >= 0) {
-                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
             }
+            CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             argmax_cache_valid_ = false;
             next_token = -1;
         };
@@ -3598,7 +4883,265 @@ public:
                 break;
             }
 
-            // Hard context limit check: ensure position NEVER reaches or exceeds cfg_.max_seq_len
+            // 4-Stage Virtual Context Architecture Beyond max_seq_len (32,768+):
+            // - Standard 32K parity: While >= min_post_think_runway (13.8K on 32K) KV slots remain at </think>, keep 100% of <think>
+            //   completely uncompacted in GPU KV + GDN state so generation matches reference 32K runtimes token-for-token!
+            // - Stage 2: Blueprint-preserving <think> compaction. When <think> exceeds ~18K tokens and leaves < 13.8K slots at </think>,
+            //   compact ONCE cleanly at the </think> boundary right down to `max_seq_len - min_post_think_runway` (retaining ~15,000+
+            //   tokens = 70%-95% of <think> while guaranteeing 13.8K unbroken KV slots so ZERO mid-code GDN/KV jump occurs!).
+            // - Stage 3: Symbol-pinned rolling KV window when post_think_ids ITSELF exceeds max_seq_len.
+            const int min_post_think_runway = std::clamp((cfg_.max_seq_len * 52) / 100, 2048, 17408);
+            const bool want_think_end_compact =
+                !in_think_block && (!had_multimodal || cfg_.is_qwen4()) && !reclaimed_think_kv &&
+                post_think_ids.size() <= 32 && (int)think_ids.size() > 6144 &&
+                (cfg_.max_seq_len - position) < min_post_think_runway;
+            const bool compact_at_think_end = want_think_end_compact && next_token < 0;
+            if (!in_think_block && (!had_multimodal || cfg_.is_qwen4()) && next_token < 0 &&
+                (compact_at_think_end || position + 24 >= cfg_.max_seq_len) &&
+                (rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS)) {
+                const int avail_after_prompt = std::max(512, cfg_.max_seq_len - (int)prompt.size() - 64);
+
+                auto build_blueprint_base = [&](bool tighter_for_rolling) -> std::vector<int> {
+                    std::vector<int> base;
+                    base.reserve(prompt.size() + 16384);
+                    base.insert(base.end(), prompt.begin(), prompt.end());
+                    if (started_in_think) {
+                        if (!think_ids.empty()) {
+                            const size_t max_stage2_bp = (avail_after_prompt > min_post_think_runway + 1536)
+                                ? (size_t)(avail_after_prompt - min_post_think_runway)
+                                : std::clamp<size_t>((size_t)avail_after_prompt / 10, 512, 1536);
+                            const size_t bp_budget = tighter_for_rolling
+                                ? std::clamp<size_t>((size_t)avail_after_prompt / 8, 384, 2048)
+                                : std::clamp<size_t>(max_stage2_bp, 512, 16384);
+                            if (think_ids.size() <= bp_budget) {
+                                base.insert(base.end(), think_ids.begin(), think_ids.end());
+                            } else {
+                                auto snap_nl_bwd = [&](size_t idx) -> size_t {
+                                    for (size_t back = 0; back < 48 && idx > 64; ++back) {
+                                        if (tokenizer_.decode({think_ids[idx - 1]}).find('\n') != std::string::npos) break;
+                                        --idx;
+                                    }
+                                    return idx;
+                                };
+                                auto snap_nl_fwd = [&](size_t idx) -> size_t {
+                                    for (size_t fwd = 0; fwd < 48 && idx + 64 < think_ids.size(); ++fwd) {
+                                        if (idx > 0 && tokenizer_.decode({think_ids[idx - 1]}).find('\n') != std::string::npos) break;
+                                        ++idx;
+                                    }
+                                    return idx;
+                                };
+
+                                size_t bp_head = snap_nl_bwd(std::clamp<size_t>(bp_budget / 8, 96, tighter_for_rolling ? 320 : 1800));
+                                size_t prelim_tail = std::clamp<size_t>((bp_budget * 55) / 100, 192, bp_budget > bp_head + 64 ? bp_budget - bp_head - 64 : bp_budget / 2);
+                                size_t tail_start = snap_nl_fwd(think_ids.size() > prelim_tail ? think_ids.size() - prelim_tail : bp_head);
+                                if (tail_start < bp_head) tail_start = bp_head;
+
+                                size_t max_mid_toks = (bp_budget > bp_head + (think_ids.size() - tail_start) + 8)
+                                    ? (bp_budget - bp_head - (think_ids.size() - tail_start) - 8)
+                                    : 0;
+                                std::vector<int> mid_struct_ids;
+                                if (tail_start > bp_head && max_mid_toks >= 64) {
+                                    std::vector<int> mid_raw(think_ids.begin() + bp_head, think_ids.begin() + tail_start);
+                                    std::string mid_struct = extract_structured_thinking_blueprint(tokenizer_.decode(mid_raw), max_mid_toks * 4);
+                                    if (!mid_struct.empty()) {
+                                        mid_struct_ids = tokenizer_.encode_ordinary(mid_struct);
+                                        if (mid_struct_ids.size() > max_mid_toks) mid_struct_ids.resize(max_mid_toks);
+                                    }
+                                }
+
+                                // Reclaim any unused middle budget directly into the verbatim finalization tail (without overlap)
+                                const size_t used_non_tail = bp_head + mid_struct_ids.size() + 8;
+                                if (bp_budget > used_non_tail) {
+                                    const size_t expanded_tail = bp_budget - used_non_tail;
+                                    const size_t cur_tail = think_ids.size() - tail_start;
+                                    if (expanded_tail > cur_tail + 128) {
+                                        size_t new_tail_start = snap_nl_fwd(think_ids.size() > expanded_tail ? think_ids.size() - expanded_tail : bp_head);
+                                        if (new_tail_start < bp_head) new_tail_start = bp_head;
+                                        if (new_tail_start < tail_start) {
+                                            tail_start = new_tail_start;
+                                            mid_struct_ids.clear();
+                                            if (tail_start > bp_head && max_mid_toks >= 64) {
+                                                std::vector<int> mid_raw2(think_ids.begin() + bp_head, think_ids.begin() + tail_start);
+                                                std::string mid_struct2 = extract_structured_thinking_blueprint(tokenizer_.decode(mid_raw2), max_mid_toks * 4);
+                                                if (!mid_struct2.empty()) {
+                                                    mid_struct_ids = tokenizer_.encode_ordinary(mid_struct2);
+                                                    size_t rem = (bp_budget > bp_head + (think_ids.size() - tail_start) + 4)
+                                                        ? (bp_budget - bp_head - (think_ids.size() - tail_start) - 4)
+                                                        : 0;
+                                                    if (mid_struct_ids.size() > rem) mid_struct_ids.resize(rem);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                base.insert(base.end(), think_ids.begin(), think_ids.begin() + bp_head);
+                                if (!mid_struct_ids.empty()) {
+                                    base.insert(base.end(), mid_struct_ids.begin(), mid_struct_ids.end());
+                                } else {
+                                    auto sep_enc = tokenizer_.encode_ordinary("\n...\n");
+                                    base.insert(base.end(), sep_enc.begin(), sep_enc.end());
+                                }
+                                base.insert(base.end(), think_ids.begin() + tail_start, think_ids.end());
+                            }
+                        }
+                        if (think_end_id >= 0) {
+                            base.push_back(think_end_id);
+                        } else {
+                            auto te_enc = tokenizer_.encode("</think>");
+                            base.insert(base.end(), te_enc.begin(), te_enc.end());
+                        }
+                    }
+                    return base;
+                };
+
+                std::vector<int> reclaim_tokens;
+                int new_content_start_idx = (int)prompt.size();
+                bool do_reclaim = false;
+                bool is_rolling_pass = false;
+                size_t injected_sym_toks = 0;
+
+                std::vector<int> stage2_base = build_blueprint_base(/*tighter_for_rolling=*/false);
+                const size_t full_post_len = stage2_base.size() + post_think_ids.size();
+                if (!reclaimed_think_kv &&
+                    (position - (int)full_post_len) >= 1024 &&
+                    (full_post_len + 2048 <= (size_t)cfg_.max_seq_len)) {
+                    // Stage 2: Blueprint-preserving <think> compaction frees >= 1,024 tokens and leaves >= 2,048 tokens of runway
+                    new_content_start_idx = (int)stage2_base.size();
+                    reclaim_tokens = std::move(stage2_base);
+                    reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin(), post_think_ids.end());
+                    do_reclaim = true;
+                } else if (position + 24 >= cfg_.max_seq_len) {
+                    // Stage 3: Symbol-pinned rolling KV window when post_think_ids itself exceeds max_seq_len
+                    std::vector<int> stage3_base = build_blueprint_base(/*tighter_for_rolling=*/true);
+                    new_content_start_idx = (int)stage3_base.size();
+                    const int avail_post = cfg_.max_seq_len - (int)stage3_base.size() - 96;
+                    if (avail_post >= 1200 && (int)post_think_ids.size() >= 1200) {
+                        const int keep_total = std::clamp(avail_post / 2, 896, 14336);
+                        if ((int)post_think_ids.size() - keep_total >= 512) {
+                            size_t head_keep = (size_t)(keep_total / 3);
+                            size_t tail_keep = (size_t)(keep_total - (int)head_keep);
+                            for (size_t back = 0; back < 64 && head_keep > 128; ++back) {
+                                std::string ts = tokenizer_.decode({post_think_ids[head_keep - 1]});
+                                if (ts.find('\n') != std::string::npos) break;
+                                --head_keep;
+                            }
+                            size_t tail_start = post_think_ids.size() - tail_keep;
+                            for (size_t fwd = 0; fwd < 64 && tail_start + 128 < post_think_ids.size(); ++fwd) {
+                                if (tail_start > 0) {
+                                    std::string ts = tokenizer_.decode({post_think_ids[tail_start - 1]});
+                                    if (ts.find('\n') != std::string::npos) break;
+                                }
+                                ++tail_start;
+                            }
+                            if (tail_start > head_keep) {
+                                std::vector<int> mid_slice(post_think_ids.begin() + head_keep, post_think_ids.begin() + tail_start);
+                                std::string mid_text = tokenizer_.decode(mid_slice);
+                                std::string sym_skel = extract_compacted_code_skeleton(mid_text);
+                                std::vector<int> sym_ids = sym_skel.empty() ? std::vector<int>{} : tokenizer_.encode_ordinary(sym_skel);
+                                if ((int)(head_keep + sym_ids.size() + (post_think_ids.size() - tail_start)) >= avail_post - 256) {
+                                    sym_ids.clear();
+                                }
+                                injected_sym_toks = sym_ids.size();
+
+                                reclaim_tokens = std::move(stage3_base);
+                                reclaim_tokens.reserve(reclaim_tokens.size() + head_keep + sym_ids.size() + (post_think_ids.size() - tail_start));
+                                reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin(), post_think_ids.begin() + head_keep);
+                                reclaim_tokens.insert(reclaim_tokens.end(), sym_ids.begin(), sym_ids.end());
+                                reclaim_tokens.insert(reclaim_tokens.end(), post_think_ids.begin() + tail_start, post_think_ids.end());
+                                do_reclaim = (position - (int)reclaim_tokens.size() >= 512) &&
+                                             (reclaim_tokens.size() + 128 < (size_t)cfg_.max_seq_len);
+                                is_rolling_pass = true;
+                            }
+                        }
+                    }
+                }
+
+                if (do_reclaim) {
+                    const int freed_tokens = position - (int)reclaim_tokens.size();
+                    auto reclaim_t0 = std::chrono::steady_clock::now();
+                    CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                    if (prev_slot >= 0 && prev_tracked_token >= 0 && track_expert_freq_ && step_topk_host_) {
+                        int32_t* src_ptr = step_topk_host_ + prev_slot * (n_layers * moe_top_k);
+                        std::vector<int32_t> topk_copy(src_ptr, src_ptr + (n_layers * moe_top_k));
+                        per_token_topk.push_back({prev_tracked_token, std::move(topk_copy)});
+                    }
+                    prev_tracked_token = -1;
+                    prev_slot = -1;
+                    draft_streak = 0;
+                    track_current_token_ = false;
+
+                    size_t reclaim_prefix = 0;
+                    if ((cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && pre_think_kv_snapshot_.valid &&
+                        pre_think_kv_snapshot_.tokens.size() == prompt.size()) {
+                        restore_kv(pre_think_kv_snapshot_);
+                        reclaim_prefix = prompt.size();
+                    } else if (system_kv_snapshot_.valid && !system_kv_snapshot_.tokens.empty() &&
+                               reclaim_tokens.size() > system_kv_snapshot_.tokens.size() &&
+                               std::equal(system_kv_snapshot_.tokens.begin(), system_kv_snapshot_.tokens.end(), reclaim_tokens.begin())) {
+                        restore_system_kv();
+                        reclaim_prefix = system_kv_snapshot_.tokens.size();
+                    } else {
+                        reset_all_kv_caches();
+                        reclaim_prefix = 0;
+                    }
+                    if (reclaim_prefix >= reclaim_tokens.size() && !reclaim_tokens.empty()) {
+                        reclaim_prefix = reclaim_tokens.size() - 1;
+                    }
+
+                    const size_t reclaim_eval = reclaim_tokens.size() - reclaim_prefix;
+                    run_prefill_sequence(reclaim_tokens, reclaim_prefix, /*in_think_mode_for_greedy=*/false);
+                    if (think_start_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    }
+                    if (think_end_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    }
+                    if (cfg_.is_qwen4_exp() && qwen4_state_) {
+                        qwen4_state_->greedy_mask_id0 = think_start_id;
+                        qwen4_state_->greedy_mask_id1 = think_end_id;
+                        qwen4_state_->fast_greedy = (!in_think_block && !had_multimodal && (temperature <= 0.0f) && (current_rep_penalty_ <= 1.0f));
+                        qwen4_state_->argmax_ready = false;
+                    }
+
+                    int old_pos = position;
+                    history = std::move(reclaim_tokens);
+                    position = (int)history.size();
+                    content_start_history_idx = std::min(new_content_start_idx, position);
+                    live_context_tokens_.store(history.size(), std::memory_order_relaxed);
+                    argmax_cache_valid_ = false;
+                    reclaimed_think_kv = true;
+                    if (is_rolling_pass) {
+                        rolling_kv_compactions++;
+                    }
+
+                    auto reclaim_t1 = std::chrono::steady_clock::now();
+                    double reclaim_sec = std::chrono::duration<double>(reclaim_t1 - reclaim_t0).count();
+                    last_prefill_tokens_ += reclaim_eval;
+                    last_prefill_sec_ += reclaim_sec;
+                    if (last_prefill_sec_ > 0.0) {
+                        last_prefill_tps_ = (double)last_prefill_tokens_ / last_prefill_sec_;
+                    }
+                    gen_start_time += (reclaim_t1 - reclaim_t0);
+
+                    if (is_rolling_pass) {
+                        LOG_INFO("[KV Symbol-Pinned Rollover #%d] Compacted middle of post-think stream (%zu total content tokens intact, %zu symbol-skeleton tokens pinned), freeing %d KV slots in %.3fs (KV position %d -> %d / %d).",
+                                 rolling_kv_compactions, post_think_ids.size(), injected_sym_toks, freed_tokens, reclaim_sec, old_pos, position, cfg_.max_seq_len);
+                    } else {
+                        LOG_INFO("[KV Blueprint Compaction] Condensed <think> to finalized blueprint (%zu -> %d tokens) in %.3fs, freeing %d KV slots (KV position %d -> %d / %d).",
+                                 think_ids.size(), new_content_start_idx - (int)prompt.size(), reclaim_sec, freed_tokens, old_pos, position, cfg_.max_seq_len);
+                    }
+                } else {
+                    reclaimed_think_kv = true;
+                    if (position + 24 >= cfg_.max_seq_len) {
+                        rolling_kv_compactions = MAX_ROLLING_KV_COMPACTIONS;
+                    }
+                }
+            }
+
+            // Hard context limit check: ensure position NEVER reaches or exceeds cfg_.max_seq_len.
+            // IMPORTANT: Do NOT inject closing "\n```\n" fences here! Leaving open code blocks untouched
+            // allows Seamless Context-Limit Auto-Continuation ("prefix": true) to resume mid-line/mid-code!
             if (position + 1 >= cfg_.max_seq_len) {
                 LOG_WARN("[Engine] Physical context limit reached: position %d >= max_seq_len %d (content: %d/%d, think: %d/%d). Stopping generation.",
                          position + 1, cfg_.max_seq_len,
@@ -3610,6 +5153,64 @@ public:
 
             // N-Gram Repetition Loop Detector & Breaker (breaks attractor loops in reasoning & content)
             int loop_len = 0;
+            // Always guard `<think>` against strict verbatim multi-cycle token collapse (>=48 consecutive cyclic tokens)
+            // even when general anti-loop is disabled, so quantized sampling at temp=1.0 cannot spin in an infinite loop.
+            if (!enable_anti_loop_ && in_think_block && think_ids.size() >= 512) {
+                const int n_th = (int)think_ids.size();
+                for (int L = 1; L <= 256; ++L) {
+                    const int min_cyc = (L == 1) ? 48 : ((L <= 4) ? 12 : ((L <= 12) ? 6 : 4));
+                    if (min_cyc * L < 48 || min_cyc * L > n_th) continue;
+                    bool exact_match = true;
+                    const int* p_last = think_ids.data() + (n_th - L);
+                    for (int c = 1; c < min_cyc; ++c) {
+                        const int* p_prev = think_ids.data() + (n_th - (c + 1) * L);
+                        for (int i = 0; i < L; ++i) {
+                            if (p_last[i] != p_prev[i]) { exact_match = false; break; }
+                        }
+                        if (!exact_match) break;
+                    }
+                    if (exact_match) { loop_len = L; break; }
+                }
+                if (loop_len > 0) {
+                    transition_out_of_think("Exact verbatim token repetition loop in <think>");
+                    continue;
+                }
+            }
+            // Non-contiguous 28-token phrase-repetition breaker for `<think>` (active regardless of anti_loop toggle):
+            // At temp > 0 (e.g. 0.60), ruminating reasoning loops vary a few connecting words between paragraphs,
+            // escaping contiguous period-L cycle checks while repeating the same 28-token derivation phrase 10-35x.
+            // Calibrated across 149 real <think> traces (up to 55K chars): 5x non-overlapping 28-token occurrences
+            // within a 2,400-token window yields 0 false positives on inline URLs/equations while stopping spirals early.
+            if (loop_len == 0 && in_think_block && think_ids.size() >= 512 && ((think_ids.size() & 7u) == 0u)) {
+                const int n_th = (int)think_ids.size();
+                constexpr int kPhraseLen = 28;
+                constexpr int kWindowToks = 2400;
+                const int* needle = think_ids.data() + (n_th - kPhraseLen);
+                const int first_t = needle[0];
+                const int last_t = needle[kPhraseLen - 1];
+                int prior_hits = 0;
+                const int start_pos = (std::max)(0, n_th - kWindowToks);
+                const int scan_limit = n_th - 2 * kPhraseLen;
+                for (int pos = start_pos; pos <= scan_limit; ++pos) {
+                    if (think_ids[pos] != first_t || think_ids[pos + kPhraseLen - 1] != last_t) continue;
+                    bool eq = true;
+                    for (int k = 1; k < kPhraseLen - 1; ++k) {
+                        if (think_ids[pos + k] != needle[k]) { eq = false; break; }
+                    }
+                    if (eq) {
+                        ++prior_hits;
+                        if (prior_hits >= 4) {
+                            transition_out_of_think("Non-contiguous 28-token phrase repeated 5x in <think>");
+                            loop_len = kPhraseLen;
+                            break;
+                        }
+                        pos += kPhraseLen - 1; // Enforce strictly non-overlapping occurrences
+                    }
+                }
+                if (loop_len > 0) {
+                    continue;
+                }
+            }
             if (enable_anti_loop_) {
                 int n_out = (int)output_ids.size();
                 if (in_think_block) {
@@ -3750,65 +5351,65 @@ public:
 
             // Sample from logits if next_token is not pre-set
             if (next_token < 0) {
-                if (content_tokens_generated == 0 && had_multimodal) {
-                    float neg_inf = -1e9f;
-                    if (cfg_.eos_token_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                const bool mask_initial_eos = (!in_think_block && !has_non_ws_content && content_tokens_generated < 6);
+                if (cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->argmax_ready && !disallow_tool_calls_ &&
+                    !in_think_block && !mask_initial_eos) {
+                    next_token = qwen4_state_->consume_argmax();
+                } else {
+                if (disallow_tool_calls_) {
+                    if (tool_call_start_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + tool_call_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
-                    if (eos2_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + eos2_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    if (tool_call_end_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + tool_call_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                    }
+                    if (dsml_begin_id >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + dsml_begin_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     argmax_cache_valid_ = false;
                 }
                 if (!in_think_block || think_block_ended) {
-                    float neg_inf = -1e9f;
                     if (think_start_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     if (think_end_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     argmax_cache_valid_ = false;
                 }
                 // While inside think block, ALWAYS mask EOS and stop tokens (thinking only ends via </think> or budget)
                 if (in_think_block && !think_block_ended) {
-                    float neg_inf = -1e9f;
                     if (cfg_.eos_token_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     if (eos2_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + eos2_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + eos2_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     if (im_end_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + im_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + im_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
-                    int min_thinking_tokens = cfg_.is_nemotron() ? std::min(48, max_thinking_tokens > 0 ? max_thinking_tokens : 48) : 1;
+                    int min_thinking_tokens = cfg_.is_qwen4() ? 0 : 1;
                     if (thinking_tokens_generated < min_thinking_tokens && think_end_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     argmax_cache_valid_ = false;
                 }
-                // Suppress refusal and premature stop at the start of content generation
-                if (content_tokens_generated < 16 && think_block_ended && enable_thinking) {
-                    float neg_inf = -1e9f;
+                // Prevent 0-token / whitespace-only empty content replies across both thinking and non-thinking modes
+                if (mask_initial_eos) {
                     if (cfg_.eos_token_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + cfg_.eos_token_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     if (eos2_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + eos2_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + eos2_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     if (im_end_id >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + im_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
-                    }
-                    for (int r_tok : refusal_start_tokens) {
-                        if (r_tok >= 0) {
-                            CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + r_tok, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
-                        }
+                        CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + im_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                     }
                     argmax_cache_valid_ = false;
                 }
                 next_token = sample_token(temperature, history, t, in_think_block,
                                           top_k, top_p, min_p, content_start_history_idx);
+                }
             }
             
             // If EOS is sampled while inside think block, transition to </think> and continue
@@ -3852,37 +5453,105 @@ public:
                     finish_reason = "stop";
                     break;
                 }
-                float neg_inf = -1e9f;
-                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + next_token, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + next_token, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                 argmax_cache_valid_ = false;
                 next_token = -1;
                 continue;
             }
 
-            // Check if currently generating inside a tool call block
+            // Check if currently generating inside a tool call block (only needed when speculative drafting is active)
             bool in_tool_call = false;
-            size_t last_tc_open = generated_text.rfind("<tool_call>");
-            if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<tool_calls>");
-            if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<|tool call begin|>");
-            if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<｜tool call begin｜>");
-            if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<dsml:tool_calls>");
-            if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<dsml_tool_calls>");
-            if (last_tc_open != std::string::npos) {
-                size_t last_tc_close = generated_text.rfind("</tool_call>");
-                if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("</tool_calls>");
-                if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("<|tool call end|>");
-                if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("<｜tool call end｜>");
-                if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("</dsml:tool_calls>");
-                if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("</dsml_tool_calls>");
-                if (last_tc_close == std::string::npos || last_tc_close < last_tc_open) {
-                    in_tool_call = true;
+            if ((cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron() || cfg_.is_qwen4()) && enable_spec_) {
+                size_t last_tc_open = generated_text.rfind("<tool_call>");
+                if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<tool_calls>");
+                if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<|tool call begin|>");
+                if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<｜tool call begin｜>");
+                if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<dsml:tool_calls>");
+                if (last_tc_open == std::string::npos) last_tc_open = generated_text.rfind("<dsml_tool_calls>");
+                if (last_tc_open != std::string::npos) {
+                    size_t last_tc_close = generated_text.rfind("</tool_call>");
+                    if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("</tool_calls>");
+                    if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("<|tool call end|>");
+                    if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("<｜tool call end｜>");
+                    if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("</dsml:tool_calls>");
+                    if (last_tc_close == std::string::npos) last_tc_close = generated_text.rfind("</dsml_tool_calls>");
+                    if (last_tc_close == std::string::npos || last_tc_close < last_tc_open) {
+                        in_tool_call = true;
+                    }
+                }
+            }
+
+            // 2a. Qwen4 Family Native NextN MTP Speculative Verification (`mtp_k_ = 0` -> auto `1` on <=18GB GPUs; `--mtp-k 1..4` supported)
+            const int eff_qwen4_k = (mtp_k_ > 0) ? std::clamp(mtp_k_, 1, 4) : 1;
+            const bool qwen4_mtp_budget_ok = in_think_block
+                ? (max_thinking_tokens <= 0 || thinking_tokens_generated + eff_qwen4_k + 2 < max_thinking_tokens)
+                : (content_tokens_generated + eff_qwen4_k + 2 < max_tokens);
+            const int qwen4_mtp_ctx_margin = (!in_think_block && (!had_multimodal || cfg_.is_qwen4()) && rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS) ? 24 : (eff_qwen4_k + 3);
+            const bool allow_qwen4_mtp = cfg_.is_qwen4() && enable_spec_ && enable_mtp_ &&
+                                         qwen4_family_state_ && qwen4_family_state_->has_mtp && qwen4_family_state_->mtp_R_valid &&
+                                         !in_tool_call && !want_think_end_compact && stop_words.empty() &&
+                                         qwen4_mtp_budget_ok &&
+                                         (position + qwen4_mtp_ctx_margin < cfg_.max_seq_len) && !g_stop_requested.load();
+            if (allow_qwen4_mtp) {
+                if (!emit_token_cpu(next_token, t)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                int draft_toks[4] = {-1, -1, -1, -1};
+                bool dirty_mtp_tail = false;
+                auto td0 = std::chrono::steady_clock::now();
+                const int n_drafted = draft_mtp_tokens_qwen4_family(
+                    next_token, position, eff_qwen4_k,
+                    think_start_id, think_end_id, in_think_block,
+                    eos2_id, im_end_id, draft_toks, dirty_mtp_tail);
+                auto td1 = std::chrono::steady_clock::now();
+                total_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+                if (n_drafted > 0) {
+                    auto tv0 = std::chrono::steady_clock::now();
+                    int n_acc = 0;
+                    int ver_next = -1;
+                    verify_mtp_multi_qwen4_family(
+                        next_token, draft_toks, n_drafted, dirty_mtp_tail, position,
+                        temperature, history, in_think_block,
+                        top_k, top_p, min_p, content_start_history_idx,
+                        think_start_id, think_end_id,
+                        disallow_tool_calls_, tool_call_start_id, tool_call_end_id,
+                        n_acc, ver_next);
+                    auto tv1 = std::chrono::steady_clock::now();
+                    total_verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+
+                    spec_cycles++;
+                    spec_drafted += n_drafted;
+                    spec_accepted += n_acc;
+                    bool stopped_early = false;
+                    for (int j = 0; j < n_acc; ++j) {
+                        if (!emit_token_cpu(draft_toks[j], t)) {
+                            finish_reason = "stop";
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    if (stopped_early) break;
+                    position += (n_acc + 1);
+                    decode_step_idx_ += (n_acc + 1);
+                    next_token = ver_next;
+                    continue;
+                } else {
+                    // Draft token 0 was EOS/control: `d_mtp_R_last` was already consumed at `position - 1`; run normal step for `next_token`
+                    forward_token(next_token, position);
+                    position++;
+                    decode_step_idx_++;
+                    next_token = -1;
+                    continue;
                 }
             }
 
             // 2. Speculative Decoding Verification Loop (MTP Self-Drafter + PLD + 2B Neural Drafter fallback)
             // Speculative drafting is explicitly disabled inside tool calls to prevent repetitive loops
+            const int draft_ctx_margin = (!in_think_block && !had_multimodal && rolling_kv_compactions < MAX_ROLLING_KV_COMPACTIONS) ? 24 : 8;
             bool allow_draft = !in_tool_call && (cfg_.architecture == ModelArch::QWEN || cfg_.is_nemotron()) && enable_spec_ && (draft_streak >= 0) && !in_think_block &&
-                               (content_tokens_generated + 4 < max_tokens) && (position + 8 < cfg_.max_seq_len) && !g_stop_requested.load();
+                               (content_tokens_generated + 4 < max_tokens) && (position + draft_ctx_margin < cfg_.max_seq_len) && !g_stop_requested.load();
 
             if (allow_draft) {
                 if (!emit_token_cpu(next_token, t)) {
@@ -3979,12 +5648,11 @@ public:
                                                    cfg_.vocab_size * sizeof(float),
                                                    cudaMemcpyDeviceToDevice, main_stream_));
                         if (!in_think_block || think_block_ended) {
-                            float neg_inf = -1e9f;
                             if (think_start_id >= 0) {
-                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_start_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                             }
                             if (think_end_id >= 0) {
-                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, &neg_inf, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
+                                CUDA_CHECK(cudaMemcpyAsync(buf_logits_.f32() + think_end_id, h_neg_inf_pin, sizeof(float), cudaMemcpyHostToDevice, main_stream_));
                             }
                         }
                         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -4147,7 +5815,7 @@ public:
                             CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                             argmax_cache_valid_ = false;
                             next_token = sample_token(temperature, history, content_tokens_generated, in_think_block,
-                                                      top_k, top_p, min_p, content_start_history_idx);
+                                                      top_k, top_p, min_p, content_start_history_idx, /*apply_penalties=*/false);
                         }
 
                         position += M;
@@ -4197,7 +5865,7 @@ public:
                             CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                             argmax_cache_valid_ = false;
                             next_token = sample_token(temperature, history, content_tokens_generated, in_think_block,
-                                                      top_k, top_p, min_p, content_start_history_idx);
+                                                      top_k, top_p, min_p, content_start_history_idx, /*apply_penalties=*/false);
                         }
 
                         position += (accepted + 1);
@@ -4256,7 +5924,7 @@ public:
         // Separate reasoning tokens and content tokens
         std::vector<int> reasoning_ids;
         std::vector<int> content_ids;
-        bool is_in_think = (enable_thinking && !had_multimodal);
+        bool is_in_think = (enable_thinking && (!had_multimodal || cfg_.is_qwen4()));
         bool think_already_ended = false;
         for (int id : output_ids) {
             if (think_start_id >= 0 && id == think_start_id) {
@@ -4328,9 +5996,12 @@ public:
             }
         }
 
-        cached_tokens_ = history;
-        live_context_tokens_.store(history.size(), std::memory_order_relaxed);
-        snapshot_kv(turn_kv_snapshot_, history);
+        if (!bypass_prefix_cache) {
+            std::vector<int> kv_history(history.begin(), history.begin() + std::min((size_t)position, history.size()));
+            cached_tokens_ = kv_history;
+            live_context_tokens_.store(kv_history.size(), std::memory_order_relaxed);
+            snapshot_kv(turn_kv_snapshot_, kv_history);
+        }
         if (buf_mrope_pos_.data) {
             int h_mrope[2] = {-1, 0};
             CUDA_CHECK(cudaMemcpyAsync(buf_mrope_pos_.i32(), h_mrope, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
@@ -4350,6 +6021,7 @@ public:
     double last_decode_tps_ = 0.0;
     std::string last_reasoning_text_;
     std::string last_content_text_;
+    bool disallow_tool_calls_ = false;
 
     // ── Vision Perception Delegate Execution ─────────────────────────────────
     std::string describe_image(const std::string& image_b64, const std::string& user_query = "") {
@@ -4655,6 +6327,9 @@ private:
         // Load per-layer tensors
         layers_.resize(cfg_.num_hidden_layers);
         for (int l = 0; l < cfg_.num_hidden_layers; l++) {
+            if (num_gpus_ > 1) {
+                set_active_pp_device(layer_device(l));
+            }
             auto& lw = layers_[l];
             lw.d_comp_kv_count.alloc(sizeof(int32_t));
             lw.d_attn_cache_len.alloc(sizeof(int32_t));
@@ -5031,8 +6706,11 @@ private:
             CUDA_CHECK(cudaMemset(lw.kv_cache.data, 0, lw.kv_cache.size_bytes));
 
             if ((l + 1) % 10 == 0 || l == cfg_.num_hidden_layers - 1) {
-                LOG_INFO("  Loaded layer %d/%d", l + 1, cfg_.num_hidden_layers);
+                LOG_INFO("  Loaded layer %d/%d (GPU %d)", l + 1, cfg_.num_hidden_layers, layer_device(l));
             }
+        }
+        if (num_gpus_ > 1) {
+            set_active_pp_device(0);
         }
 
         if (cfg_.architecture == ModelArch::QWEN || cfg_.architecture == ModelArch::NEMOTRON_35) {
@@ -5046,10 +6724,6 @@ private:
                 size_t conv_dim = cfg_.ssm_d_conv > 0 ? cfg_.ssm_d_conv : 4;
                 size_t conv_channels = cfg_.is_nemotron_bolt() ? 10240 : (cfg_.is_nemotron() ? 6144 : 10240);
                 size_t conv_bytes_per_layer = conv_channels * conv_dim * sizeof(__nv_bfloat16);
-                target_ssm_pool_.alloc(n_linear * ssm_bytes_per_layer);
-                target_conv_pool_.alloc(n_linear * conv_bytes_per_layer);
-                CUDA_CHECK(cudaMemset(target_ssm_pool_.data, 0, target_ssm_pool_.size_bytes));
-                CUDA_CHECK(cudaMemset(target_conv_pool_.data, 0, target_conv_pool_.size_bytes));
 
                 int num_slots;
                 if (enable_tree_mtp_ && enable_mtp_) {
@@ -5063,43 +6737,70 @@ private:
                 } else {
                     num_slots = 4;
                 }
-                for (int s = 0; s < num_slots; s++) {
-                    target_ssm_slots_[s].alloc(n_linear * ssm_bytes_per_layer);
-                    target_conv_slots_[s].alloc(n_linear * conv_bytes_per_layer);
-                    CUDA_CHECK(cudaMemset(target_ssm_slots_[s].data, 0, target_ssm_slots_[s].size_bytes));
-                    CUDA_CHECK(cudaMemset(target_conv_slots_[s].data, 0, target_conv_slots_[s].size_bytes));
-                }
-                for (int s = num_slots; s < 8; s++) {
-                    target_ssm_slots_[s].data = nullptr;
-                    target_ssm_slots_[s].size_bytes = 0;
-                    target_conv_slots_[s].data = nullptr;
-                    target_conv_slots_[s].size_bytes = 0;
-                }
-
-                int lin_idx = 0;
-                for (int l = 0; l < cfg_.num_hidden_layers; l++) {
-                    if (layers_[l].is_linear_attn) {
-                        layers_[l].ssm_state.data = (uint8_t*)target_ssm_pool_.data + lin_idx * ssm_bytes_per_layer;
-                        layers_[l].ssm_state.size_bytes = ssm_bytes_per_layer;
-                        layers_[l].conv_state.data = (uint8_t*)target_conv_pool_.data + lin_idx * conv_bytes_per_layer;
-                        layers_[l].conv_state.size_bytes = conv_bytes_per_layer;
-
-                        for (int s = 0; s < 8; s++) {
-                            if (s < num_slots) {
-                                layers_[l].ssm_state_slots[s].data = (uint8_t*)target_ssm_slots_[s].data + lin_idx * ssm_bytes_per_layer;
-                                layers_[l].ssm_state_slots[s].size_bytes = ssm_bytes_per_layer;
-                                layers_[l].conv_state_slots[s].data = (uint8_t*)target_conv_slots_[s].data + lin_idx * conv_bytes_per_layer;
-                                layers_[l].conv_state_slots[s].size_bytes = conv_bytes_per_layer;
-                            } else {
-                                layers_[l].ssm_state_slots[s].data = nullptr;
-                                layers_[l].ssm_state_slots[s].size_bytes = 0;
-                                layers_[l].conv_state_slots[s].data = nullptr;
-                                layers_[l].conv_state_slots[s].size_bytes = 0;
-                            }
-                        }
-                        lin_idx++;
+                if (cfg_.architecture == ModelArch::QWEN && gpu_caps_.is_vram_constrained && num_slots > 1) {
+                    size_t cur_free_vram = 0, cur_total_vram = 0;
+                    cudaMemGetInfo(&cur_free_vram, &cur_total_vram);
+                    if (cur_free_vram < 1600ULL * 1024 * 1024) {
+                        num_slots = 1;
+                        mtp_k_ = 1;
+                        default_mtp_k_ = 1;
                     }
                 }
+
+                for (int dev = 0; dev < num_gpus_; dev++) {
+                    if (num_gpus_ > 1) set_active_pp_device(dev);
+                    int dev_n_linear = 0;
+                    for (int l = 0; l < cfg_.num_hidden_layers; l++) {
+                        if (num_gpus_ > 1 && layer_device(l) != dev) continue;
+                        if (layers_[l].is_linear_attn) dev_n_linear++;
+                    }
+                    if (dev_n_linear == 0) continue;
+
+                    target_ssm_pool_.alloc(dev_n_linear * ssm_bytes_per_layer);
+                    target_conv_pool_.alloc(dev_n_linear * conv_bytes_per_layer);
+                    CUDA_CHECK(cudaMemset(target_ssm_pool_.data, 0, target_ssm_pool_.size_bytes));
+                    CUDA_CHECK(cudaMemset(target_conv_pool_.data, 0, target_conv_pool_.size_bytes));
+
+                    for (int s = 0; s < num_slots; s++) {
+                        target_ssm_slots_[s].alloc(dev_n_linear * ssm_bytes_per_layer);
+                        target_conv_slots_[s].alloc(dev_n_linear * conv_bytes_per_layer);
+                        CUDA_CHECK(cudaMemset(target_ssm_slots_[s].data, 0, target_ssm_slots_[s].size_bytes));
+                        CUDA_CHECK(cudaMemset(target_conv_slots_[s].data, 0, target_conv_slots_[s].size_bytes));
+                    }
+                    for (int s = num_slots; s < 8; s++) {
+                        target_ssm_slots_[s].data = nullptr;
+                        target_ssm_slots_[s].size_bytes = 0;
+                        target_conv_slots_[s].data = nullptr;
+                        target_conv_slots_[s].size_bytes = 0;
+                    }
+
+                    int lin_idx = 0;
+                    for (int l = 0; l < cfg_.num_hidden_layers; l++) {
+                        if (num_gpus_ > 1 && layer_device(l) != dev) continue;
+                        if (layers_[l].is_linear_attn) {
+                            layers_[l].ssm_state.data = (uint8_t*)target_ssm_pool_.data + lin_idx * ssm_bytes_per_layer;
+                            layers_[l].ssm_state.size_bytes = ssm_bytes_per_layer;
+                            layers_[l].conv_state.data = (uint8_t*)target_conv_pool_.data + lin_idx * conv_bytes_per_layer;
+                            layers_[l].conv_state.size_bytes = conv_bytes_per_layer;
+
+                            for (int s = 0; s < 8; s++) {
+                                if (s < num_slots) {
+                                    layers_[l].ssm_state_slots[s].data = (uint8_t*)target_ssm_slots_[s].data + lin_idx * ssm_bytes_per_layer;
+                                    layers_[l].ssm_state_slots[s].size_bytes = ssm_bytes_per_layer;
+                                    layers_[l].conv_state_slots[s].data = (uint8_t*)target_conv_slots_[s].data + lin_idx * conv_bytes_per_layer;
+                                    layers_[l].conv_state_slots[s].size_bytes = conv_bytes_per_layer;
+                                } else {
+                                    layers_[l].ssm_state_slots[s].data = nullptr;
+                                    layers_[l].ssm_state_slots[s].size_bytes = 0;
+                                    layers_[l].conv_state_slots[s].data = nullptr;
+                                    layers_[l].conv_state_slots[s].size_bytes = 0;
+                                }
+                            }
+                            lin_idx++;
+                        }
+                    }
+                }
+                if (num_gpus_ > 1) set_active_pp_device(0);
             }
         }
 
@@ -5339,16 +7040,18 @@ private:
         size_t step_topk_sz = (size_t)cfg_.num_hidden_layers * std::max(cfg_.num_experts_per_tok, 6) * sizeof(int32_t);
         d_step_topk_.alloc(step_topk_sz);
         CUDA_CHECK(cudaMemset(d_step_topk_.data, 0, d_step_topk_.size_bytes));
-        if (step_topk_host_) cudaFreeHost(step_topk_host_);
-        CUDA_CHECK(cudaMallocHost(&step_topk_host_, 2 * step_topk_sz));
-        std::memset(step_topk_host_, 0, 2 * step_topk_sz);
+        if (!step_topk_host_) {
+            CUDA_CHECK(cudaMallocHost(&step_topk_host_, 2 * step_topk_sz));
+            std::memset(step_topk_host_, 0, 2 * step_topk_sz);
+        }
 
         router_indices_host_.resize(cfg_.n_routed_experts);
         logits_host_.resize(cfg_.vocab_size);
         probs_host_.resize(cfg_.vocab_size);
 
-        if (logits_bf16_host_) cudaFreeHost(logits_bf16_host_);
-        CUDA_CHECK(cudaMallocHost(&logits_bf16_host_, cfg_.vocab_size * sizeof(__nv_bfloat16)));
+        if (!logits_bf16_host_) {
+            CUDA_CHECK(cudaMallocHost(&logits_bf16_host_, cfg_.vocab_size * sizeof(__nv_bfloat16)));
+        }
     }
 
     // ── cuBLAS GEMM helper (BF16) ──────────────────────────────────────────
@@ -6073,23 +7776,29 @@ public:
 
 #include "models/model_deepseek_v41.inl"
 
+#include "models/model_qwen4.inl"
+
+#include "models/qwen4/model_qwen4_family.inl"
+
     // ── Model-Specific Protocol & Chat Templating Dispatchers ────────────────
 
     std::string get_model_default_system_prompt() const {
         if (cfg_.is_deepseek_v41()) return get_default_system_prompt_deepseek_v41();
         if (cfg_.is_deepseek()) return get_default_system_prompt_deepseek_v4();
         if (cfg_.is_nemotron()) return get_default_system_prompt_nemotron();
-        if (cfg_.is_qwen()) return get_default_system_prompt_qwen();
+        if (cfg_.is_qwen4()) return moecher::qwen4::get_default_system_prompt_qwen4_family();
+        if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) return get_default_system_prompt_qwen();
         return "";
     }
 
-    nlohmann::json get_model_recommended_sampling() const {
-        if (cfg_.is_deepseek_v41()) return get_recommended_sampling_deepseek_v41();
-        if (cfg_.is_deepseek()) return get_recommended_sampling_deepseek_v4();
-        if (cfg_.is_nemotron()) return get_recommended_sampling_nemotron();
-        if (cfg_.is_qwen()) return get_recommended_sampling_qwen();
+    nlohmann::json get_model_recommended_sampling(bool agentic_mode = false) const {
+        if (cfg_.is_deepseek_v41()) return get_recommended_sampling_deepseek_v41(agentic_mode);
+        if (cfg_.is_deepseek()) return get_recommended_sampling_deepseek_v4(agentic_mode);
+        if (cfg_.is_nemotron()) return get_recommended_sampling_nemotron(agentic_mode);
+        if (cfg_.is_qwen4()) return moecher::qwen4::get_recommended_sampling_qwen4_family(agentic_mode);
+        if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) return get_recommended_sampling_qwen(agentic_mode);
         return {
-            {"temperature", cfg_.default_temperature},
+            {"temperature", agentic_mode ? (std::min)(0.5f, cfg_.default_temperature >= 0.0f ? cfg_.default_temperature : 0.5f) : cfg_.default_temperature},
             {"repetition_penalty", cfg_.default_repetition_penalty},
             {"reasoning_effort", cfg_.default_reasoning_effort},
             {"thinking_budget", cfg_.default_thinking_budget}
@@ -6112,7 +7821,10 @@ public:
         if (cfg_.is_nemotron()) {
             return format_chat_prompt_nemotron(messages, enable_thinking, reasoning_effort, tools, model_has_vision);
         }
-        if (cfg_.is_qwen()) {
+        if (cfg_.is_qwen4()) {
+            return moecher::qwen4::format_chat_prompt_qwen4_family(tokenizer_, messages, enable_thinking, reasoning_effort, tools, model_has_vision);
+        }
+        if (cfg_.is_qwen() || cfg_.is_qwen4_exp()) {
             return format_chat_prompt_qwen(messages, enable_thinking, reasoning_effort, tools, model_has_vision);
         }
         return format_chat_prompt_deepseek_v4(messages, enable_thinking, reasoning_effort, tools, model_has_vision);
@@ -6129,57 +7841,69 @@ public:
 
     // ── Sample from logits ──────────────────────────────────────────────────
 
-    float current_rep_penalty_ = 1.0f;  // Set per-request by generate()
+    float current_rep_penalty_ = 1.0f;       // Set per-request by generate()
+    float current_presence_penalty_ = 0.0f;  // Set per-request by generate() (applied post-</think> per Rule #5)
 
     int sample_token(float temperature, const std::vector<int>& history, int step = 0, bool is_reasoning = true,
-                     int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0) {
-        return sample_from_logits_ptr(buf_logits_.f32(), temperature, history, step, is_reasoning, top_k, top_p, min_p, content_start_idx);
+                     int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0,
+                     bool apply_penalties = true) {
+        return sample_from_logits_ptr(buf_logits_.f32(), temperature, history, step, is_reasoning, top_k, top_p, min_p, content_start_idx, apply_penalties);
     }
 
     void apply_repetition_penalty_to_batch(float* logits_batch, int M, const std::vector<int>& history, bool is_reasoning = true, int content_start_idx = 0) {
-        float eff_penalty = current_rep_penalty_;
-        if (eff_penalty <= 1.0f || history.empty()) return;
+        const float eff_penalty = current_rep_penalty_;
+        const float eff_pres    = is_reasoning ? 0.0f : current_presence_penalty_;
+        if ((eff_penalty <= 1.0f && eff_pres <= 0.0f) || history.empty()) return;
         static int32_t* d_rep_hist = nullptr;
+        static int32_t* h_rep_hist = nullptr;
         static const int MAX_REP_HIST = 2048;
         if (!d_rep_hist) {
             CUDA_CHECK(cudaMalloc(&d_rep_hist, MAX_REP_HIST * sizeof(int32_t)));
+            CUDA_CHECK(cudaMallocHost((void**)&h_rep_hist, MAX_REP_HIST * sizeof(int32_t)));
         }
         int hist_len = (int)history.size();
-        int min_content_lookback = std::max(0, content_start_idx - 256);
-        int start_idx = is_reasoning ? 0 : min_content_lookback;
+        int prompt_base = std::max(0, prompt_token_count_);
+        int start_idx = is_reasoning ? prompt_base : std::max(prompt_base, content_start_idx);
         int available = std::max(0, hist_len - start_idx);
         int n_penalize = std::min(available, MAX_REP_HIST);
         if (n_penalize > 0) {
-            thread_local std::vector<int32_t> unique_tokens;
-            unique_tokens.clear();
             thread_local std::unordered_set<int32_t> seen;
             seen.clear();
             const int* src_ptr = history.data() + (hist_len - n_penalize);
+            int n_unique = 0;
             for (int i = 0; i < n_penalize; i++) {
                 int32_t tok = src_ptr[i];
                 if (tok >= 0 && seen.insert(tok).second) {
-                    unique_tokens.push_back(tok);
+                    h_rep_hist[n_unique++] = tok;
                 }
             }
-            int n_unique = (int)unique_tokens.size();
             if (n_unique > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(d_rep_hist, unique_tokens.data(), n_unique * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_rep_hist, h_rep_hist, n_unique * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                 for (int m = 0; m < M; m++) {
-                    apply_repetition_penalty_cuda(logits_batch + (size_t)m * cfg_.vocab_size, d_rep_hist, n_unique, eff_penalty, main_stream_);
+                    float* l_m = logits_batch + (size_t)m * cfg_.vocab_size;
+                    if (eff_penalty > 1.0f) {
+                        apply_repetition_penalty_cuda(l_m, d_rep_hist, n_unique, eff_penalty, main_stream_);
+                    }
+                    if (eff_pres > 0.0f) {
+                        moecher::qwen4::qf4_apply_presence_penalty_cuda(l_m, d_rep_hist, n_unique, eff_pres, main_stream_);
+                    }
                 }
             }
         }
     }
 
     int sample_from_logits_ptr(float* logits_ptr, float temperature, const std::vector<int>& history, int step = 0, bool is_reasoning = true,
-                               int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0) {
+                               int top_k = 1024, float top_p = 0.95f, float min_p = 0.0f, int content_start_idx = 0,
+                               bool apply_penalties = true) {
         int vocab = cfg_.vocab_size;
         static int32_t* h_sample_pin = nullptr;
         if (!h_sample_pin) {
             CUDA_CHECK(cudaMallocHost(&h_sample_pin, sizeof(int32_t)));
         }
 
-        apply_repetition_penalty_to_batch(logits_ptr, 1, history, is_reasoning, content_start_idx);
+        if (apply_penalties) {
+            apply_repetition_penalty_to_batch(logits_ptr, 1, history, is_reasoning, content_start_idx);
+        }
         float eff_penalty = current_rep_penalty_;
         if (eff_penalty > 1.0f) {
             argmax_cache_valid_ = false;
@@ -6655,6 +8379,72 @@ public:
             }
         }
 
+        if (cfg_.is_qwen4_exp() && qwen4_state_ && qwen4_state_->loaded) {
+            const auto& st = *qwen4_state_;
+            const size_t clamped_tok = std::min<size_t>(active_tok, (size_t)max_seq);
+            const size_t max_blocks  = ((size_t)max_seq + 3) / 4;
+            const size_t act_blocks  = (clamped_tok + 3) / 4;
+            for (const auto& lw : st.layers) {
+                if (lw.is_qsa) {
+                    const size_t kv_layer_alloc = 2 * (size_t)max_seq * 512 * sizeof(uint16_t);
+                    const size_t kv_layer_act   = 2 * clamped_tok * 512 * sizeof(uint16_t);
+                    raw_kv_alloc  += kv_layer_alloc;
+                    raw_kv_active += kv_layer_act;
+
+                    idx_source_layers++;
+                    const size_t idx_layer_alloc = (max_blocks * 128 + 4 * 128 + 128) * sizeof(float);
+                    const size_t idx_layer_act   = (act_blocks * 128 + (active_tok > 0 ? (4 * 128 + 128) : 0)) * sizeof(float);
+                    idx_kv_alloc  += idx_layer_alloc;
+                    idx_kv_active += idx_layer_act;
+                } else {
+                    const size_t s_b = (3 * 10240 + 48 * 128 * 128) * sizeof(float);
+                    ssm_alloc += s_b;
+                    if (active_tok > 0) ssm_active += s_b;
+                }
+            }
+            if (st.has_ple) {
+                const size_t ple_b = 9 * 10240 * sizeof(float);
+                ssm_alloc += ple_b;
+                if (active_tok > 0) ssm_active += ple_b;
+            }
+            active_comp_entries_max_layer = act_blocks;
+            max_comp_entries_max_layer    = max_blocks;
+        }
+
+        if (cfg_.is_qwen4() && qwen4_family_state_ && qwen4_family_state_->loaded) {
+            const auto& st = *qwen4_family_state_;
+            const auto& qc = st.qcfg;
+            const size_t clamped_tok = std::min<size_t>(active_tok, (size_t)max_seq);
+            const size_t cr          = std::max<size_t>(1, (size_t)qc.indexer_compress_ratio);
+            const size_t max_blocks  = ((size_t)max_seq + cr - 1) / cr;
+            const size_t act_blocks  = (clamped_tok + cr - 1) / cr;
+            for (const auto& lw : st.layers) {
+                if (lw.is_qsa) {
+                    const size_t kv_layer_alloc = 2 * (size_t)max_seq * st.dims.qsa_kv_dim() * sizeof(uint16_t);
+                    const size_t kv_layer_act   = 2 * clamped_tok * st.dims.qsa_kv_dim() * sizeof(uint16_t);
+                    raw_kv_alloc  += kv_layer_alloc;
+                    raw_kv_active += kv_layer_act;
+
+                    idx_source_layers++;
+                    const size_t idx_layer_alloc = (max_blocks * qc.indexer_head_dim + cr * (qc.indexer_head_dim + 3)) * sizeof(float);
+                    const size_t idx_layer_act   = (act_blocks * qc.indexer_head_dim + (active_tok > 0 ? cr * (qc.indexer_head_dim + 3) : 0)) * sizeof(float);
+                    idx_kv_alloc  += idx_layer_alloc;
+                    idx_kv_active += idx_layer_act;
+                } else {
+                    const size_t s_b = (3 * (size_t)st.dims.gdn_qkv_dim() + (size_t)qc.gdn_v_heads * qc.gdn_v_head_dim * qc.gdn_v_head_dim) * sizeof(float);
+                    ssm_alloc += s_b;
+                    if (active_tok > 0) ssm_active += s_b;
+                }
+            }
+            if (st.has_ple) {
+                const size_t ple_b = (size_t)qc.ple_hist_len() * st.dims.hc_total() * sizeof(float);
+                ssm_alloc += ple_b;
+                if (active_tok > 0) ssm_active += ple_b;
+            }
+            active_comp_entries_max_layer = act_blocks;
+            max_comp_entries_max_layer    = max_blocks;
+        }
+
         size_t rope_alloc = rope_freqs_.size_bytes + rope_freqs_compressed_.size_bytes;
         size_t total_kv_alloc = raw_kv_alloc + comp_kv_alloc + idx_kv_alloc + ssm_alloc;
         size_t total_kv_active = raw_kv_active + comp_kv_active + idx_kv_active + ssm_active;
@@ -6679,6 +8469,18 @@ public:
         } else if (cfg_.architecture == ModelArch::QWEN) {
             kv_arch = "Hybrid DeltaNet Linear + FP8 GQA KV";
             kv_dtype = "FP8 E4M3 + BF16 SSM";
+        } else if (cfg_.is_qwen4_exp()) {
+            kv_arch = "Hybrid 36x GDN Linear + 12x QSA Top-2048 Indexer";
+            kv_dtype = "BF16 QSA + FP32 GDN";
+            indexer_top_k = 2048;
+            max_attended_per_step = 2051;
+        } else if (cfg_.is_qwen4()) {
+            const int n_qsa = qwen4_family_state_ ? (int)std::count_if(qwen4_family_state_->qcfg.layer_is_qsa.begin(), qwen4_family_state_->qcfg.layer_is_qsa.end(), [](int v){ return v != 0; }) : 10;
+            const int n_gdn = cfg_.num_hidden_layers - n_qsa;
+            kv_arch = "Hybrid " + std::to_string(n_gdn) + "x GDN Linear + " + std::to_string(n_qsa) + "x QSA Sparse Indexer";
+            kv_dtype = "BF16 QSA + FP32 GDN + M-RoPE";
+            indexer_top_k = qwen4_family_state_ ? qwen4_family_state_->qcfg.indexer_budget : 2048;
+            max_attended_per_step = indexer_top_k + 3;
         }
 
         double hit_pct = (prompt_token_count_ > 0)

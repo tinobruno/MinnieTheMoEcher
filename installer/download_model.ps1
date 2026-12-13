@@ -4,7 +4,7 @@
 
 param (
     [Parameter(Mandatory=$true)]
-    [ValidateSet("qwen", "qwen_13g", "deepseek", "deepseek_q4", "nemotron", "nemotron_bolt", "both")]
+    [ValidateSet("qwen4_16g", "qwen4_q4", "qwen", "qwen_13g", "qwen_flash_next", "deepseek", "deepseek_q4", "deepseek_v41", "deepseek_v41_mixed", "nemotron", "nemotron_bolt", "nemotron_bolt_24gb", "both")]
     [string]$Model,
 
     [string]$DestDir = "",
@@ -30,6 +30,55 @@ if (-not $DestDir -or $DestDir.Trim() -eq "") {
 $DestDir = [System.IO.Path]::GetFullPath($DestDir)
 
 $ModelConfigs = @{
+    "qwen4_16g" = @{
+        "Repo"  = "$Username/moecher-qwen4-35b-a3b-16g"
+        "Dir"   = (Join-Path $DestDir "qwen4_35b_a3b_16g")
+        "Files" = @(
+            "moecher_manifest.json",
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
+            "expert_freq.bin",
+            "vision.bin",
+            "resident.bin",
+            "experts.bin",
+            "ple_ngram.bin"
+        )
+    }
+    "qwen4_q4" = @{
+        "Repo"  = "$Username/moecher-qwen4-35b-a3b-q4k"
+        "Dir"   = (Join-Path $DestDir "qwen4_35b_a3b_q4k")
+        "Files" = @(
+            "moecher_manifest.json",
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "chat_template.jinja",
+            "expert_freq.bin",
+            "vision.bin",
+            "resident.bin",
+            "experts.bin",
+            "ple_ngram.bin"
+        )
+    }
+    "nemotron_bolt_24gb" = @{
+        "Repo"  = "$Username/moecher-nemotron-3.5-bolt-24gb"
+        "Dir"   = (Join-Path $DestDir "nemotron_3.5_bolt_24gb")
+        "Files" = @(
+            "moecher_manifest.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "expert_scales.bin",
+            "attention_dense_layers.bin",
+            "expert_weights.bin"
+        )
+    }
     "nemotron_bolt" = @{
         "Repo"  = "$Username/moecher-nemotron-3.5-bolt-nvfp4"
         "Dir"   = (Join-Path $DestDir "nemotron_3.5_bolt")
@@ -69,6 +118,24 @@ $ModelConfigs = @{
             "draft_lm_head_int8_bf16.bin"
         )
     }
+    "qwen_flash_next" = @{
+        "Repo"  = "$Username/moecher-qwen-3.8-flash-next"
+        "Dir"   = (Join-Path $DestDir "qwen3.8_flash_next")
+        "Files" = @(
+            "moecher_manifest.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "config.json",
+            "generation_config.json",
+            "rco-allocation.txt",
+            "imatrix.dat.counts.json",
+            "expert_freq.bin",
+            "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+            "resident.bin",
+            "experts.bin",
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf"
+        )
+    }
     "qwen_13g" = @{
         "Repo"  = "$Username/moecher-qwen-3.8-27b-vision-13g"
         "Dir"   = (Join-Path $DestDir "qwen3_8_27b_vision_13g")
@@ -104,7 +171,24 @@ $ModelConfigs = @{
             "moe_experts_iq2.bin"
         )
     }
+    "deepseek_v41" = @{
+        "Repo"  = "$Username/moecher-deepseek-v4.1-flash-mixed"
+        "Dir"   = (Join-Path $DestDir "deepseek_v41_nvfp4")
+        "Files" = @(
+            "moecher_manifest.json",
+            "moecher_manifest_mixed.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "mixed_expert_map.bin",
+            "deepseek_v41_imatrix.dat.counts.json",
+            "engram_dense.bin",
+            "attention_dense_layers.bin",
+            "moe_experts_hot.bin",
+            "moe_experts_iq2.bin"
+        )
+    }
 }
+$ModelConfigs["deepseek_v41_mixed"] = $ModelConfigs["deepseek_v41"]
 
 function Download-HuggingFaceFile {
     param (

@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 630" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080c14"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="greenBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="amberBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="slateBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="redBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#f87171"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Main Card Background -->
+  <rect width="960" height="630" rx="18" fill="url(#bgGrad)" stroke="#233358" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="20.5" font-weight="800">
+    Official Qwen4-35B-A3B (GDN + QSA + 10.7 GiB PLE + NextN MTP) — MinnieTheMoEcher vs. Competitors
+  </text>
+  <text x="36" y="68" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12.5">
+    Hardware: NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7 (Blackwell sm_120a) + 32 GB DDR5 RAM • Windows 11 • Native First-Party Packs
+  </text>
+
+  <!-- 4 KPI Cards -->
+  <!-- Card 1 -->
+  <rect x="36" y="88" width="210" height="88" rx="12" fill="#131d35" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="52" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">MINNIE 16G_FAST (ALL-VRAM)</text>
+  <text x="52" y="144" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="25" font-weight="800">80.12 tok/s</text>
+  <text x="52" y="164" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">+60.2% vs. PolyStrata (50.0 t/s)</text>
+
+  <!-- Card 2 -->
+  <rect x="262" y="88" width="210" height="88" rx="12" fill="#131d35" stroke="#34d399" stroke-width="1.5"/>
+  <text x="278" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">BLACKWELL PREFILL SPEED</text>
+  <text x="278" y="144" fill="#34d399" font-family="ui-monospace, Consolas, monospace" font-size="25" font-weight="800">1,085.5 t/s</text>
+  <text x="278" y="164" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">+11.1% vs. PolyStrata (976.7 t/s)</text>
+
+  <!-- Card 3 -->
+  <rect x="488" y="88" width="210" height="88" rx="12" fill="#131d35" stroke="#c084fc" stroke-width="1.5"/>
+  <text x="504" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">MINNIE 16G_Q4K (4.5-BIT)</text>
+  <text x="504" y="144" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="25" font-weight="800">58.84 tok/s</text>
+  <text x="504" y="164" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">+17.7% vs. PolyStrata • 92.0% MTP</text>
+
+  <!-- Card 4 -->
+  <rect x="714" y="88" width="210" height="88" rx="12" fill="#131d35" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="730" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">LEAP VS. QWEN 3.8 FLASH-NEXT</text>
+  <text x="730" y="144" fill="#fbbf24" font-family="ui-monospace, Consolas, monospace" font-size="25" font-weight="800">3.86× Speed</text>
+  <text x="730" y="164" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">39.7× Faster Prefill (1,085 vs 27)</text>
+
+  <!-- Bar Chart Section -->
+  <rect x="36" y="196" width="888" height="408" rx="14" fill="#0d1527" stroke="#1e2d4d" stroke-width="1"/>
+  <text x="58" y="228" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="15" font-weight="700">
+    Decode &amp; Prefill Throughput on 16 GB Consumer GPU + 32 GB RAM (Windows 11 — Higher is Better)
+  </text>
+
+  <!-- Row 1: Minnie 16g_fast -->
+  <text x="58" y="262" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13" font-weight="700">
+    🥇 MinnieTheMoEcher v2.09 — Qwen4-35B-A3B 16g_fast (100% All-VRAM imatrix IQ3_XXS/IQ2_XS + NextN MTP)
+  </text>
+  <text x="898" y="262" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    80.12 tok/s • 1,085.5 t/s prefill
+  </text>
+  <rect x="58" y="270" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="270" width="840" height="16" rx="8" fill="url(#cyanBar)"/>
+
+  <!-- Row 2: Minnie 16g_q4k -->
+  <text x="58" y="318" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13" font-weight="700">
+    🥈 MinnieTheMoEcher v2.09 — Qwen4-35B-A3B 16g_q4k (4.5-bit Q4_K 3-Tier Hybrid + NextN MTP • 24GB Ready)
+  </text>
+  <text x="898" y="318" fill="#34d399" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    58.84 tok/s • 746.0 t/s prefill
+  </text>
+  <rect x="58" y="326" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="326" width="617" height="16" rx="8" fill="url(#greenBar)"/>
+
+  <!-- Row 3: PolyStrata -->
+  <text x="58" y="374" fill="#e2e8f0" font-family="system-ui, sans-serif" font-size="13" font-weight="600">
+    🥉 PolyStrata v0.1.33 — Qwen4-35B-A3B (.strata Tiered Pack + Speculative MTP)
+  </text>
+  <text x="898" y="374" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    50.00 tok/s • 976.7 t/s prefill
+  </text>
+  <rect x="58" y="382" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="382" width="524" height="16" rx="8" fill="url(#purpleBar)"/>
+
+  <!-- Row 4: llama.cpp -->
+  <text x="58" y="430" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="13" font-weight="600">
+    4. llama.cpp (b8672+) — Qwen4-35B-A3B GGUF (-ot MoE Offload • PLE Competes for RAM • No NextN MTP)
+  </text>
+  <text x="898" y="430" fill="#fbbf24" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    ~28.0 tok/s • ~380 t/s prefill
+  </text>
+  <rect x="58" y="438" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="438" width="294" height="16" rx="8" fill="url(#amberBar)"/>
+
+  <!-- Row 5: Prior Qwen 3.8 Flash-Next -->
+  <text x="58" y="486" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="13" font-weight="600">
+    5. Prior Gen: MinnieTheMoEcher — Qwen 3.8 Flash-Next (54.4 GiB 3rd-Party GSQ-IQ1_M • 48L, No Native MTP)
+  </text>
+  <text x="898" y="486" fill="#60a5fa" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    20.74 tok/s • 27.3 t/s prefill
+  </text>
+  <rect x="58" y="494" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="494" width="217" height="16" rx="8" fill="url(#slateBar)"/>
+
+  <!-- Row 6: vLLM / SGLang -->
+  <text x="58" y="542" fill="#fca5a5" font-family="system-ui, sans-serif" font-size="13" font-weight="700">
+    6. vLLM / SGLang (Windows 11 WSL2 — 16 GB VRAM + 32 GB RAM • Server Offload / Swap Bottlenecked)
+  </text>
+  <text x="898" y="542" fill="#f87171" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    ~9.0 tok/s • OOM / PCIe Thrash
+  </text>
+  <rect x="58" y="550" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="550" width="94" height="16" rx="8" fill="url(#redBar)"/>
+</svg>
+

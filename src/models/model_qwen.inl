@@ -6,7 +6,7 @@
         if (cfg_.default_min_p < 0.0f) cfg_.default_min_p = 0.00f;
         if (cfg_.default_repetition_penalty < 0.0f) cfg_.default_repetition_penalty = 1.00f;
         if (cfg_.default_reasoning_effort.empty()) cfg_.default_reasoning_effort = "medium";
-        if (cfg_.default_thinking_budget < 0) cfg_.default_thinking_budget = 4096;
+        if (cfg_.default_thinking_budget < 0) cfg_.default_thinking_budget = 0;
     }
 
     // ── Forward one layer (Qwen / Llama GQA + SwiGLU) ───────────────────────
@@ -902,6 +902,9 @@
     cudaGraphExec_t batch_graph_exec_[9] = {nullptr};
 
     void forward_token_batch_qwen_device_body(int position, int M, bool compute_logits = true, bool is_tree = false) {
+        if (num_gpus_ > 1 && active_pp_dev_ != 0) {
+            set_active_pp_device(0);
+        }
         int dim = cfg_.hidden_size;
         // 1. Embedding lookup for M tokens
         if (embed_weight_.dtype == "fp4") {
@@ -937,6 +940,17 @@
             int n_delta_net = 0;
             int n_gqa = 0;
             for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
+                if (num_gpus_ > 1 && layer == pp_split_layer_) {
+                    pp_copy_d2d(pp_peer_.buf_hidden_batch_.data, 1, buf_hidden_batch_.data, 0, (size_t)M * dim * sizeof(__nv_bfloat16));
+                    pp_copy_d2d(pp_peer_.buf_input_pos_batch_.data, 1, buf_input_pos_batch_.data, 0, (size_t)M * sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_input_tokens_batch_.data, 1, buf_input_tokens_batch_.data, 0, (size_t)M * sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_mrope_pos_.data, 1, buf_mrope_pos_.data, 0, 2 * sizeof(int32_t));
+                    if (is_tree) {
+                        pp_copy_d2d(pp_peer_.buf_tree_ancestor_mask_.data, 1, buf_tree_ancestor_mask_.data, 0, (size_t)M * sizeof(uint64_t));
+                        pp_copy_d2d(pp_peer_.buf_tree_parent_indices_.data, 1, buf_tree_parent_indices_.data, 0, (size_t)M * sizeof(int32_t));
+                    }
+                    set_active_pp_device(1);
+                }
                 auto tl0 = std::chrono::high_resolution_clock::now();
                 forward_layer_qwen_batch(layer, position, M, is_tree);
                 cudaStreamSynchronize(main_stream_);
@@ -956,8 +970,24 @@
                      M, total_ms, M / (total_ms / 1000.0f), n_delta_net, t_delta_net / std::max(1, n_delta_net), t_delta_net, n_gqa, t_gqa / std::max(1, n_gqa), t_gqa);
         } else {
             for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
+                if (num_gpus_ > 1 && layer == pp_split_layer_) {
+                    pp_copy_d2d(pp_peer_.buf_hidden_batch_.data, 1, buf_hidden_batch_.data, 0, (size_t)M * dim * sizeof(__nv_bfloat16));
+                    pp_copy_d2d(pp_peer_.buf_input_pos_batch_.data, 1, buf_input_pos_batch_.data, 0, (size_t)M * sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_input_tokens_batch_.data, 1, buf_input_tokens_batch_.data, 0, (size_t)M * sizeof(int32_t));
+                    pp_copy_d2d(pp_peer_.buf_mrope_pos_.data, 1, buf_mrope_pos_.data, 0, 2 * sizeof(int32_t));
+                    if (is_tree) {
+                        pp_copy_d2d(pp_peer_.buf_tree_ancestor_mask_.data, 1, buf_tree_ancestor_mask_.data, 0, (size_t)M * sizeof(uint64_t));
+                        pp_copy_d2d(pp_peer_.buf_tree_parent_indices_.data, 1, buf_tree_parent_indices_.data, 0, (size_t)M * sizeof(int32_t));
+                    }
+                    set_active_pp_device(1);
+                }
                 forward_layer_qwen_batch(layer, position, M, is_tree);
             }
+        }
+
+        if (num_gpus_ > 1 && active_pp_dev_ == 1) {
+            pp_copy_d2d(pp_peer_.buf_hidden_batch_.data, 0, buf_hidden_batch_.data, 1, (size_t)M * dim * sizeof(__nv_bfloat16));
+            set_active_pp_device(0);
         }
 
         if (!compute_logits) return;
@@ -1045,6 +1075,7 @@
         for (int m = 0; m <= 8; ++m) batch_graph_captured_[m] = false;
         return;
 #endif
+        if (num_gpus_ > 1) return;
         if (cfg_.architecture != ModelArch::QWEN && !(cfg_.is_nemotron() && expert_loader_.all_resident())) return;
         std::vector<int> target_batch_sizes;
         if (cfg_.is_nemotron()) {
@@ -1164,26 +1195,38 @@
     }
 
     inline void checkpoint_target_state() {
-        if (target_ssm_pool_.data && target_ssm_slots_[0].data) {
-            CUDA_CHECK(cudaMemcpyAsync(target_ssm_slots_[0].data, target_ssm_pool_.data, target_ssm_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(target_conv_slots_[0].data, target_conv_pool_.data, target_conv_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            if (target_ssm_pool_.data && target_ssm_slots_[0].data) {
+                CUDA_CHECK(cudaMemcpyAsync(target_ssm_slots_[0].data, target_ssm_pool_.data, target_ssm_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(target_conv_slots_[0].data, target_conv_pool_.data, target_conv_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+            }
         }
+        if (num_gpus_ > 1) set_active_pp_device(0);
     }
 
     inline void restore_target_state() {
-        if (target_ssm_pool_.data && target_ssm_slots_[0].data) {
-            CUDA_CHECK(cudaMemcpyAsync(target_ssm_pool_.data, target_ssm_slots_[0].data, target_ssm_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(target_conv_pool_.data, target_conv_slots_[0].data, target_conv_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            if (target_ssm_pool_.data && target_ssm_slots_[0].data) {
+                CUDA_CHECK(cudaMemcpyAsync(target_ssm_pool_.data, target_ssm_slots_[0].data, target_ssm_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(target_conv_pool_.data, target_conv_slots_[0].data, target_conv_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+            }
         }
+        if (num_gpus_ > 1) set_active_pp_device(0);
     }
 
     inline void commit_target_state_slot(int slot_idx) {
         if (slot_idx < 0 || slot_idx >= 8) return;
         if (!enable_tree_mtp_ && slot_idx >= 4) return;
-        if (target_ssm_pool_.data && target_ssm_slots_[slot_idx].data) {
-            CUDA_CHECK(cudaMemcpyAsync(target_ssm_pool_.data, target_ssm_slots_[slot_idx].data, target_ssm_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(target_conv_pool_.data, target_conv_slots_[slot_idx].data, target_conv_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            if (target_ssm_pool_.data && target_ssm_slots_[slot_idx].data) {
+                CUDA_CHECK(cudaMemcpyAsync(target_ssm_pool_.data, target_ssm_slots_[slot_idx].data, target_ssm_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(target_conv_pool_.data, target_conv_slots_[slot_idx].data, target_conv_pool_.size_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+            }
         }
+        if (num_gpus_ > 1) set_active_pp_device(0);
     }
 
     inline void compact_tree_kv_all_gqa_layers(const int* winning_slots, int pos_base, int L) {
@@ -1197,23 +1240,28 @@
         }
         if (!needs_compact) return;
 
-        CUDA_CHECK(cudaMemcpyAsync(buf_tree_winning_slots_.i32(), winning_slots, L * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         int n_kv_heads = cfg_.num_key_value_heads;
         int head_dim = cfg_.head_dim;
-        for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
-            auto& lw = layers_[layer];
-            if (!lw.is_linear_attn) {
-                compact_tree_kv_cache_cuda(
-                    lw.k_cache_gqa.u8(),
-                    lw.v_cache_gqa.u8(),
-                    buf_tree_winning_slots_.i32(),
-                    pos_base,
-                    L,
-                    n_kv_heads,
-                    head_dim,
-                    main_stream_);
+        for (int dev = 0; dev < num_gpus_; dev++) {
+            if (num_gpus_ > 1) set_active_pp_device(dev);
+            CUDA_CHECK(cudaMemcpyAsync(buf_tree_winning_slots_.i32(), winning_slots, L * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            for (int layer = 0; layer < cfg_.num_hidden_layers; layer++) {
+                if (num_gpus_ > 1 && layer_device(layer) != dev) continue;
+                auto& lw = layers_[layer];
+                if (!lw.is_linear_attn) {
+                    compact_tree_kv_cache_cuda(
+                        lw.k_cache_gqa.u8(),
+                        lw.v_cache_gqa.u8(),
+                        buf_tree_winning_slots_.i32(),
+                        pos_base,
+                        L,
+                        n_kv_heads,
+                        head_dim,
+                        main_stream_);
+                }
             }
         }
+        if (num_gpus_ > 1) set_active_pp_device(0);
     }
 
     // ── Qwen Protocol, Parameters & Chat Templating ───────────────────────────
@@ -1222,12 +1270,29 @@
         return "You are a helpful assistant.";
     }
 
-    nlohmann::json get_recommended_sampling_qwen() const {
+    nlohmann::json get_recommended_sampling_qwen(bool agentic_mode = false) const {
+        if (agentic_mode) {
+            return {
+                {"temperature", 0.35f},
+                {"top_p", 0.90f},
+                {"top_k", 20},
+                {"min_p", 0.05f},
+                {"repetition_penalty", 1.02f},
+                {"reasoning_effort", "high"},
+                {"thinking_budget", 0},
+                {"thinking_enabled", true},
+                {"anti_loop", false}
+            };
+        }
         return {
             {"temperature", 0.7f},
+            {"top_p", 0.90f},
+            {"top_k", 20},
+            {"min_p", 0.00f},
             {"repetition_penalty", 1.05f},
-            {"reasoning_effort", "none"},
+            {"reasoning_effort", "high"},
             {"thinking_budget", 0},
+            {"thinking_enabled", true},
             {"anti_loop", false}
         };
     }
@@ -1239,6 +1304,7 @@
         const nlohmann::json& tools = nlohmann::json(),
         bool model_has_vision = false) const
     {
+        (void)reasoning_effort;
         MultimodalPrompt out;
         std::vector<int> result;
 
@@ -1248,15 +1314,20 @@
         int IM_END = tokenizer_.get_token_id("<|im_end|>");
         if (IM_END < 0) IM_END = 151645;
 
-        bool has_system = (!messages.empty() && messages[0].value("role", "") == "system");
-        std::string sys_content = has_system ? get_message_content_string(messages[0]) : "You are a helpful assistant.";
-
-        std::string tools_prompt = "";
-        if (!tools.is_null() && !tools.empty()) {
-            tools_prompt = "\n# Tools\nYou have access to the following tools:\n" + tools.dump() + "\n";
+        nlohmann::json resolved_tools = tools;
+        if (!resolved_tools.is_null() && !resolved_tools.empty()) {
+            resolved_tools = moecher::agentic::resolve_canonical_tools(resolved_tools);
         }
+        bool has_tools = (!resolved_tools.is_null() && resolved_tools.is_array() && !resolved_tools.empty());
+        std::string tools_system_prompt = has_tools ? moecher::agentic::build_dynamic_tools_prompt(resolved_tools, /*is_qwen=*/true) : "";
+        has_tools = !tools_system_prompt.empty();
 
-        std::string full_sys = sys_content + tools_prompt;
+        bool has_system = (!messages.empty() && messages[0].value("role", "") == "system");
+        std::string sys_content = has_system
+            ? get_message_content_string(messages[0])
+            : (moecher::agentic::g_base_system_prompt.empty() ? "You are a helpful assistant." : moecher::agentic::g_base_system_prompt);
+
+        std::string full_sys = moecher::agentic::update_system_prompt_with_tools(sys_content, tools_system_prompt, has_tools);
         if (!full_sys.empty()) {
             result.push_back(IM_START);
             auto sys_role = tokenizer_.encode("system\n" + full_sys);
@@ -1304,11 +1375,25 @@
 
             std::string body = content;
             if (role == "assistant") {
+                if (messages[i].contains("tool_calls") && messages[i]["tool_calls"].is_array() &&
+                    body.find("<tool_call>") == std::string::npos) {
+                    for (const auto& tc : messages[i]["tool_calls"]) {
+                        std::string fn_name = tc.value("function", nlohmann::json::object()).value("name", tc.value("name", ""));
+                        nlohmann::json fn_args = tc.value("function", nlohmann::json::object()).value("arguments", tc.value("arguments", nlohmann::json::object()));
+                        std::string args_str = fn_args.is_string() ? fn_args.get<std::string>() : fn_args.dump();
+                        if (!body.empty() && body.back() != '\n') body += "\n";
+                        body += "<tool_call>\n{\"name\": \"" + fn_name + "\", \"arguments\": " + args_str + "}\n</tool_call>";
+                    }
+                }
                 if (messages[i].contains("reasoning_content") && messages[i]["reasoning_content"].is_string()) {
                     std::string r_content = messages[i]["reasoning_content"].get<std::string>();
                     if (!r_content.empty()) {
                         body = "<think>\n" + r_content + "\n</think>\n" + body;
+                    } else if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
+                        body = "<think>\n\n</think>\n" + body;
                     }
+                } else if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
+                    body = "<think>\n\n</think>\n" + body;
                 }
             }
 

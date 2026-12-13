@@ -22,7 +22,7 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT_DIR = Path(r"f:\dev\MinnieTheMoEcher")
-OUTPUT_DIR = ROOT_DIR / "benchmarks_RTXPRO6000_96GB_9950X3D_64GB_DDR5_6000"
+OUTPUT_DIR = ROOT_DIR / "benchmarks" / "benchmarks_RTXPRO6000_96GB_9950X3D_64GB_DDR5_6000"
 OUTPUTS_SUBDIR = OUTPUT_DIR / "outputs"
 SERVER_URL = "http://127.0.0.1:8001"
 MOECHER_EXE = ROOT_DIR / "moecher.exe"
@@ -120,6 +120,18 @@ MODELS = [
         "tier_mode": "100% VRAM Resident (~12.5 GB Free VRAM Headroom)",
         "manifest": r"F:\Moecher\models\deepseek_v4_flash_q4\moecher_manifest.json",
         "extra_args": []
+    },
+    {
+        "id": "qwen3_8_flash_next",
+        "name": "Qwen 3.8 Flash-Next (GSQ-RCO-IQ1_M) — 512 Experts Hybrid GDN + QSA",
+        "short_name": "Qwen 3.8 Flash-Next",
+        "architecture": "Qwen 3.8 Hybrid MoE (48L: 36 Gated DeltaNet + 12 QSA Sparse Attention, 512 Routed Experts Top-10)",
+        "params": "80B-Class MoE / ~3B Active",
+        "quant": "3.44 GB BF16/Q8/Q6 Dense + 14.37 GB IQ2_XXS Routed Experts (17.81 GB Total)",
+        "disk_gb": 17.81,
+        "tier_mode": "100% VRAM Resident on 96GB / Per-Expert Hot-Cold L1+L2 Split on 16GB",
+        "manifest": r"E:\dev\MinnieTheMoEcher\models\qwen3.8_flash_next\moecher_manifest.json" if Path(r"E:\dev\MinnieTheMoEcher\models\qwen3.8_flash_next\moecher_manifest.json").exists() else r"F:\Moecher\models\qwen3.8_flash_next\moecher_manifest.json",
+        "extra_args": ["--ctx", "16384"]
     },
     {
         "id": "qwen3_8_27b_q4",

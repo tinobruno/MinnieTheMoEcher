@@ -264,6 +264,7 @@ MultimodalPrompt apply_chat_template_multimodal(
                     body = "What is shown in this image?";
                 }
             }
+            const bool is_assistant_prefix = (i + 1 == messages.size() && role == "assistant" && messages[i].value("prefix", false));
             if (role == "assistant") {
                 if (messages[i].contains("reasoning_content") && messages[i]["reasoning_content"].is_string()) {
                     std::string r_content = messages[i]["reasoning_content"].get<std::string>();
@@ -273,6 +274,10 @@ MultimodalPrompt apply_chat_template_multimodal(
                 } else if (is_nemotron) {
                     if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
                         body = "<think></think>" + body;
+                    }
+                } else if (is_assistant_prefix) {
+                    if (body.find("<think>") == std::string::npos && body.find("</think>") == std::string::npos) {
+                        body = "<think>\n\n</think>\n" + body;
                     }
                 }
                 if (messages[i].contains("tool_calls") && messages[i]["tool_calls"].is_array()) {
@@ -288,9 +293,11 @@ MultimodalPrompt apply_chat_template_multimodal(
 
             auto content_enc = tok.encode(body);
             result.insert(result.end(), content_enc.begin(), content_enc.end());
-            result.push_back(IM_END);
-            auto nl_enc = tok.encode("\n");
-            result.insert(result.end(), nl_enc.begin(), nl_enc.end());
+            if (!is_assistant_prefix) {
+                result.push_back(IM_END);
+                auto nl_enc = tok.encode("\n");
+                result.insert(result.end(), nl_enc.begin(), nl_enc.end());
+            }
         }
         if (!messages.empty()) {
             std::string last_role = messages.back().value("role", "user");
@@ -566,7 +573,10 @@ MultimodalPrompt apply_chat_template_multimodal(
             }
             auto enc = tok.encode(body);
             result.insert(result.end(), enc.begin(), enc.end());
-            result.push_back(EOS); // <｜end of sentence｜>
+            const bool is_ds_prefix = (i + 1 == messages.size() && messages[i].value("prefix", false));
+            if (!is_ds_prefix) {
+                result.push_back(EOS); // <｜end of sentence｜>
+            }
         }
     }
 

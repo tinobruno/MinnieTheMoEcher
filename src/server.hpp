@@ -17,7 +17,7 @@ void rebuild_system_prefix(
 void run_server(
     MoecherEngine& engine,
     int port,
-    int default_thinking_budget = 4096,
+    int default_thinking_budget = 0,
     int proxy_port = 8002,
     bool enable_forward_proxy = true,
     bool enable_system_proxy = false
