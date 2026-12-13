@@ -432,16 +432,13 @@ struct GPUTensor {
 
     void alloc(size_t bytes) {
         if (data) free();
-#if !defined(__APPLE__)
         CUDA_CHECK(cudaMalloc(&data, bytes));
-#endif
         size_bytes = bytes;
         is_host = false;
         is_pinned = false;
     }
     bool try_alloc(size_t bytes) {
         if (data) free();
-#if !defined(__APPLE__)
         cudaError_t err = cudaMalloc(&data, bytes);
         if (err != cudaSuccess) {
             cudaGetLastError();
@@ -449,7 +446,6 @@ struct GPUTensor {
             size_bytes = 0;
             return false;
         }
-#endif
         size_bytes = bytes;
         is_host = false;
         is_pinned = false;
@@ -475,17 +471,16 @@ struct GPUTensor {
     }
     void free() {
         if (data) {
-#if !defined(__APPLE__)
             if (is_host) {
+#if !defined(__APPLE__)
                 if (is_pinned) cudaFreeHost(data);
                 else ::free(data);
+#else
+                ::free(data);
+#endif
             } else {
                 cudaFree(data);
             }
-#else
-            if (is_host) ::free(data);
-            else cudaFree(data);
-#endif
             data = nullptr;
             size_bytes = 0;
             is_host = false;
@@ -494,10 +489,8 @@ struct GPUTensor {
     }
     ~GPUTensor() { free(); }
 
-#if !defined(__APPLE__)
     __nv_bfloat16* bf16() { return (__nv_bfloat16*)data; }
     const __nv_bfloat16* bf16() const { return (const __nv_bfloat16*)data; }
-#endif
     float* f32() { return (float*)data; }
     const float* f32() const { return (const float*)data; }
     uint8_t* u8() { return (uint8_t*)data; }

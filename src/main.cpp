@@ -62,9 +62,14 @@ int main(int argc, char** argv) {
     std::string batched_prefill_mode = "auto";
     int prefill_chunk_size = 512;
     int max_seq_len_override = 0;
+#if defined(__APPLE__)
+    int mtp_k = 0;
+#else
     int mtp_k = 4;
+#endif
     bool enable_anti_loop = false;
     bool enable_vision = true;
+    bool g_prewarm = true;
 
     for (int i = 1; i < argc; i++) {
         if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
@@ -175,6 +180,8 @@ int main(int argc, char** argv) {
             g_track_experts = true;
         } else if (std::string(argv[i]) == "--no-tools" || std::string(argv[i]) == "--disable-tools") {
             g_enable_tools = false;
+        } else if (std::string(argv[i]) == "--no-prewarm" || std::string(argv[i]) == "--disable-prewarm") {
+            g_prewarm = false;
         } else if (std::string(argv[i]) == "--tools" || std::string(argv[i]) == "--enable-tools") {
             g_enable_tools = true;
         } else if (std::string(argv[i]) == "--allow-host-exec" || std::string(argv[i]) == "--unsafe-server-tools" || std::string(argv[i]) == "--server-exec") {
@@ -351,15 +358,17 @@ int main(int argc, char** argv) {
     }
 
     // Pre-warm default system prompt and tooling into KV Cache for 0ms initial prefill latency
-    if (g_enable_tools) {
-        json default_tools = resolve_canonical_tools("default");
-        json mcp_tools = mcp_mgr.get_openai_tools_schema();
-        for (const auto& mt : mcp_tools) {
-            default_tools.push_back(mt);
+    if (g_prewarm) {
+        if (g_enable_tools) {
+            json default_tools = resolve_canonical_tools("default");
+            json mcp_tools = mcp_mgr.get_openai_tools_schema();
+            for (const auto& mt : mcp_tools) {
+                default_tools.push_back(mt);
+            }
+            rebuild_system_prefix(engine, g_base_system_prompt, default_tools);
+        } else {
+            rebuild_system_prefix(engine, g_base_system_prompt, json::array());
         }
-        rebuild_system_prefix(engine, g_base_system_prompt, default_tools);
-    } else {
-        rebuild_system_prefix(engine, g_base_system_prompt, json::array());
     }
 
     moecher::server::run_server(engine, port, default_thinking_budget, proxy_port, enable_forward_proxy, enable_system_proxy);

@@ -1454,6 +1454,7 @@ void deltanet_linear_attention_decode_batch_cuda(
             [enc setBuffer:cur_sconv offset:cur_sconv_off atIndex:6];
             [enc setBytes:&has_conv_slot length:sizeof(has_conv_slot) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake((channels + 127) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // SSM step m
             int has_ssm_slot = (m < 4 && b_sssm[m] != nil) ? 1 : 0;
@@ -1477,6 +1478,7 @@ void deltanet_linear_attention_decode_batch_cuda(
             [enc setBuffer:cur_sssm offset:cur_sssm_off atIndex:13];
             [enc setBytes:&has_ssm_slot length:sizeof(has_ssm_slot) atIndex:14];
             [enc dispatchThreadgroups:MTLSizeMake(num_v_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         s->end_encoder_and_maybe_commit();
         return;
@@ -2342,12 +2344,12 @@ void moe_route_hash_device_id_batch_cuda(
 
 void fused_moe_accum_dynamic_cuda(
     __nv_bfloat16* accum, const __nv_bfloat16* down_buf, const float* topk_weights,
-    const __nv_bfloat16* shared_down, int dim, cudaStream_t stream)
+    const __nv_bfloat16* shared_down, int dim, int top_k, cudaStream_t stream)
 {
     (void)stream;
     for (int i = 0; i < dim; i++) {
         float sum = shared_down ? shared_down[i].to_float() : 0.0f;
-        for (int k = 0; k < 6; k++) {
+        for (int k = 0; k < top_k; k++) {
             sum += down_buf[k * dim + i].to_float() * topk_weights[k];
         }
         accum[i] = __nv_bfloat16::from_float(sum);
@@ -2364,7 +2366,7 @@ void fused_moe_accum_dynamic_batch_cuda(
             down_buf + m * 6 * dim,
             topk_weights + m * 6,
             shared_down ? (shared_down + m * dim) : nullptr,
-            dim, stream);
+            dim, 6, stream);
     }
 }
 
@@ -3228,13 +3230,22 @@ void compressor_device_step_cuda(
     const float* rope_freqs_compressed, int ratio, int head_dim, int rope_dim,
     float rms_norm_eps, const float* idx_proj_kv, const float* idx_proj_gate,
     float* idx_kv_state, float* idx_score_state, const float* idx_ape,
-    const __nv_bfloat16* idx_norm, __nv_bfloat16* idx_comp_kv_cache, int max_comp, cudaStream_t stream)
+    const __nv_bfloat16* idx_norm, __nv_bfloat16* idx_comp_kv_cache, int max_comp,
+    cudaStream_t stream, const __nv_bfloat16* idx_wk)
 {
     (void)d_position; (void)d_comp_count; (void)proj_kv; (void)proj_gate; (void)comp_kv_state;
     (void)comp_score_state; (void)comp_ape; (void)comp_norm; (void)comp_kv_cache;
     (void)rope_freqs_compressed; (void)ratio; (void)head_dim; (void)rope_dim; (void)rms_norm_eps;
     (void)idx_proj_kv; (void)idx_proj_gate; (void)idx_kv_state; (void)idx_score_state;
     (void)idx_ape; (void)idx_norm; (void)idx_comp_kv_cache; (void)max_comp; (void)stream;
+    (void)idx_wk;
+    if (d_comp_count && d_position) {
+        int pos = *d_position;
+        int comp_idx = pos / ratio;
+        int next_count = comp_idx + 1;
+        if (max_comp > 0 && next_count > max_comp) next_count = max_comp;
+        *d_comp_count = next_count;
+    }
 }
 
 void rope_device_pos_cuda(
@@ -4169,3 +4180,5 @@ void qwen_gqa_decode_tree_fp8_batch_cuda(
         k_cache, v_cache, n_q_heads, n_kv_heads, head_dim,
         d_pos, pos_base, M, max_seq_len, rope_theta, eps, stream);
 }
+
+#include "metal_kernels_imported.inl"

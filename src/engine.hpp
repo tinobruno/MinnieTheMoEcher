@@ -2688,6 +2688,11 @@ public:
         auto prefill_start_time = std::chrono::steady_clock::now();
 
         if (cfg_.is_qwen()) {
+#if defined(__APPLE__)
+            for (size_t i = 0; i < prefix_tokens.size(); i++) {
+                forward_token_eager(prefix_tokens[i], (int)i, /*compute_logits_flag=*/false);
+            }
+#else
             size_t curr = 0;
             while (curr < prefix_tokens.size()) {
                 size_t remaining = prefix_tokens.size() - curr;
@@ -2702,6 +2707,7 @@ public:
                 forward_token_batch_qwen_device_body((int)curr, chunk_m, /*compute_logits=*/false);
                 curr += chunk_m;
             }
+#endif
         } else if (cfg_.is_nemotron()) {
             prefill_prompt_batched_nemotron(prefix_tokens, 0, /*compute_last_logits=*/false);
         } else if (cfg_.is_deepseek_v41()) {
@@ -2858,6 +2864,17 @@ public:
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
             if (cfg_.is_qwen()) {
+#if defined(__APPLE__)
+                for (size_t curr = prefix_len; curr < prompt.size(); curr++) {
+                    bool need_logits = (curr == prompt.size() - 1);
+                    forward_token_eager(prompt[curr], (int)curr, need_logits);
+                    if (draft_model_active) {
+                        qwen_draft_.forward_token_async_pinned(&h_prefill_tok_[curr],
+                                                               &h_prefill_pos_[curr],
+                                                               (int)curr, main_stream_);
+                    }
+                }
+#else
                 size_t curr = prefix_len;
                 while (curr + 1 < prompt.size()) {
                     size_t remaining = (prompt.size() - 1) - curr;
@@ -2892,6 +2909,7 @@ public:
                                                                (int)curr, main_stream_);
                     }
                 }
+#endif
             } else if (cfg_.is_nemotron()) {
                 prefill_prompt_batched_nemotron(prompt, (int)prefix_len, /*compute_last_logits=*/true);
             } else if (cfg_.is_deepseek_v41()) {
@@ -3174,6 +3192,17 @@ public:
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
             if (cfg_.is_qwen()) {
+#if defined(__APPLE__)
+                for (size_t curr = prefix_len; curr < prompt.size(); curr++) {
+                    bool need_logits = (curr == prompt.size() - 1);
+                    forward_token_eager(prompt[curr], (int)curr, need_logits);
+                    if (draft_model_active) {
+                        qwen_draft_.forward_token_async_pinned(&h_prefill_tok_[curr],
+                                                               &h_prefill_pos_[curr],
+                                                               (int)curr, main_stream_);
+                    }
+                }
+#else
                 size_t curr = prefix_len;
                 // Prefill intermediate prompt tokens in chunks of up to 8 (skipping intermediate LM-head computation)
                 while (curr + 1 < prompt.size()) {
@@ -3210,6 +3239,7 @@ public:
                                                                (int)curr, main_stream_);
                     }
                 }
+#endif
             } else if (cfg_.is_nemotron()) {
                 prefill_prompt_batched_nemotron(prompt, (int)prefix_len, /*compute_last_logits=*/true);
             } else if (cfg_.is_deepseek_v41()) {

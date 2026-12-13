@@ -75,6 +75,22 @@ struct alignas(4) half2 {
     half y;
 };
 
+static inline __nv_bfloat16 __float2bfloat16(float f) {
+    return __nv_bfloat16::from_float(f);
+}
+
+static inline float __bfloat162float(__nv_bfloat16 b) {
+    return b.to_float();
+}
+
+static inline half __float2half(float f) {
+    return half::from_float(f);
+}
+
+static inline float __half2float(half h) {
+    return h.to_float();
+}
+
 // ── CUDA Runtime Compatibility Layer for Metal ───────────────────────────────
 
 typedef void* cudaStream_t;
@@ -141,6 +157,8 @@ enum cudaLimit {
 #define cudaEventDisableTiming 0x02
 #define cudaHostRegisterDefault 0x00
 #define cudaDeviceScheduleSpin 0x01
+#define cudaStreamDefault 0x00
+#define cudaStreamNonBlocking 0x01
 
 struct cudaAccessPolicyWindow {
     void* base_ptr;
@@ -264,6 +282,12 @@ inline cudaError_t cudaStreamCreate(cudaStream_t* pStream) {
     return cudaSuccess;
 }
 
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* pStream, unsigned int flags) {
+    (void)flags;
+    *pStream = metal_stream_create();
+    return cudaSuccess;
+}
+
 inline cudaError_t cudaStreamDestroy(cudaStream_t stream) {
     metal_stream_destroy(stream);
     return cudaSuccess;
@@ -302,6 +326,12 @@ inline cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream = 0) {
 
 inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
     metal_event_synchronize(event);
+    return cudaSuccess;
+}
+
+inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end) {
+    (void)start; (void)end;
+    if (ms) *ms = 0.0f;
     return cudaSuccess;
 }
 
@@ -381,7 +411,8 @@ enum cublasOperation_t {
 enum cudaDataType_t {
     CUDA_R_16F = 2,
     CUDA_R_32F = 0,
-    CUDA_R_16BF = 14
+    CUDA_R_16BF = 14,
+    CUDA_R_8F_E4M3 = 28
 };
 
 enum cublasComputeType_t {
@@ -469,6 +500,104 @@ inline cublasStatus_t cublasGemmEx(
     cublasGemmAlgo_t algo)
 {
     return metal_gemm_ex(handle, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo);
+}
+
+// ── cuBLASLt Shims for Metal ──────────────────────────────────────────────────
+
+typedef void* cublasLtHandle_t;
+typedef void* cublasLtMatmulDesc_t;
+typedef void* cublasLtMatrixLayout_t;
+typedef void* cublasLtMatmulPreference_t;
+
+struct cublasLtMatmulAlgo_t {
+    uint8_t data[64];
+};
+
+struct cublasLtMatmulHeuristicResult_t {
+    cublasLtMatmulAlgo_t algo;
+    int state;
+};
+
+enum cublasLtMatmulDescAttributes_t {
+    CUBLASLT_MATMUL_DESC_TRANSA = 0,
+    CUBLASLT_MATMUL_DESC_TRANSB = 1
+};
+
+enum cublasLtMatmulPreferenceAttributes_t {
+    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1
+};
+
+inline cublasStatus_t cublasLtCreate(cublasLtHandle_t* handle) {
+    if (handle) *handle = (void*)0x1;
+    return CUBLAS_STATUS_SUCCESS;
+}
+inline cublasStatus_t cublasLtDestroy(cublasLtHandle_t handle) { (void)handle; return CUBLAS_STATUS_SUCCESS; }
+
+inline cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t* opDesc, cublasComputeType_t computeType, cudaDataType_t scaleType) {
+    (void)computeType; (void)scaleType;
+    if (opDesc) *opDesc = (void*)0x2;
+    return CUBLAS_STATUS_SUCCESS;
+}
+inline cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t opDesc) { (void)opDesc; return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t opDesc, cublasLtMatmulDescAttributes_t attr, const void* buf, size_t sizeInBytes) {
+    (void)opDesc; (void)attr; (void)buf; (void)sizeInBytes;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+inline cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t* matLayout, cudaDataType_t type, uint64_t rows, uint64_t cols, int64_t ld) {
+    (void)type; (void)rows; (void)cols; (void)ld;
+    if (matLayout) *matLayout = (void*)0x3;
+    return CUBLAS_STATUS_SUCCESS;
+}
+inline cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t matLayout) { (void)matLayout; return CUBLAS_STATUS_SUCCESS; }
+
+inline cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t* pref) {
+    if (pref) *pref = (void*)0x4;
+    return CUBLAS_STATUS_SUCCESS;
+}
+inline cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t pref) { (void)pref; return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t pref, cublasLtMatmulPreferenceAttributes_t attr, const void* buf, size_t sizeInBytes) {
+    (void)pref; (void)attr; (void)buf; (void)sizeInBytes;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+inline cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
+    cublasLtHandle_t lightHandle,
+    cublasLtMatmulDesc_t opDesc,
+    cublasLtMatrixLayout_t Adesc,
+    cublasLtMatrixLayout_t Bdesc,
+    cublasLtMatrixLayout_t Cdesc,
+    cublasLtMatrixLayout_t Ddesc,
+    cublasLtMatmulPreference_t preference,
+    int requestedAlgoCount,
+    cublasLtMatmulHeuristicResult_t* heuristicResultsArray,
+    int* returnAlgoCount)
+{
+    (void)lightHandle; (void)opDesc; (void)Adesc; (void)Bdesc; (void)Cdesc; (void)Ddesc; (void)preference; (void)requestedAlgoCount; (void)heuristicResultsArray;
+    if (returnAlgoCount) *returnAlgoCount = 0;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+inline cublasStatus_t cublasLtMatmul(
+    cublasLtHandle_t lightHandle,
+    cublasLtMatmulDesc_t computeDesc,
+    const void* alpha,
+    const void* A,
+    cublasLtMatrixLayout_t Adesc,
+    const void* B,
+    cublasLtMatrixLayout_t Bdesc,
+    const void* beta,
+    const void* C,
+    cublasLtMatrixLayout_t Cdesc,
+    void* D,
+    cublasLtMatrixLayout_t Ddesc,
+    const void* algo,
+    void* workspace,
+    size_t workspaceSizeInBytes,
+    cudaStream_t stream)
+{
+    (void)lightHandle; (void)computeDesc; (void)alpha; (void)A; (void)Adesc; (void)B; (void)Bdesc; (void)beta; (void)C; (void)Cdesc; (void)D; (void)Ddesc; (void)algo; (void)workspace; (void)workspaceSizeInBytes; (void)stream;
+    return CUBLAS_STATUS_NOT_SUPPORTED;
 }
 
 #endif // __APPLE__
