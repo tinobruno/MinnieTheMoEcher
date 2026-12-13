@@ -26,9 +26,13 @@
 //  Metal Context & Buffer Tracking
 // ════════════════════════════════════════════════════════════════════════════════
 
+struct MetalStreamObj;
+
 struct BufferRecord {
     id<MTLBuffer> buffer;
     size_t size;
+    bool has_pending_gpu_write = false;
+    MetalStreamObj* pending_stream = nullptr;
 };
 
 struct MetalStreamObj {
@@ -70,7 +74,7 @@ struct MetalStreamObj {
         }
     }
 
-    void end_encoder_and_maybe_commit(int batch_limit = 64) {
+    void end_encoder_and_maybe_commit(int batch_limit = 32) {
         end_encoder();
         if (encoder_count >= batch_limit) {
             commit_async();
@@ -90,6 +94,11 @@ struct MetalStreamObj {
         commit_async();
         if (last_submitted_cmd_buf) {
             [last_submitted_cmd_buf waitUntilCompleted];
+            if ([last_submitted_cmd_buf status] == MTLCommandBufferStatusError) {
+                NSError* err = [last_submitted_cmd_buf error];
+                std::cerr << "[Metal] CommandBuffer ERROR: "
+                          << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
+            }
             last_submitted_cmd_buf = nil;
         }
     }
@@ -109,9 +118,12 @@ public:
 
     std::map<uintptr_t, BufferRecord> buffers;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+    std::unordered_set<MetalStreamObj*> active_streams;
     std::mutex buf_mutex;
     std::mutex pipe_mutex;
+    std::mutex stream_mutex;
 
+    id<MTLBuffer> dummy_buf = nil;
     id<MTLBuffer> mps_scratch_w_fp16 = nil;
     id<MTLBuffer> mps_scratch_w_up_fp16 = nil;
     id<MTLBuffer> mps_scratch_a_fp16 = nil;
@@ -141,17 +153,32 @@ public:
             }
             default_queue = [device newCommandQueue];
             default_stream = new MetalStreamObj(default_queue);
+            active_streams.insert(default_stream);
+            dummy_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            if (dummy_buf) std::memset([dummy_buf contents], 0, 64);
 
-            // Load and compile kernels.metal
-            NSString* kernelPath = @"src/metal/kernels.metal";
+            // Load and compile kernels.metal (+ modular extension .metal files)
+            NSString* baseDir = @"src/metal/";
             NSError* err = nil;
-            NSString* source = [NSString stringWithContentsOfFile:kernelPath encoding:NSUTF8StringEncoding error:&err];
+            NSString* source = [NSString stringWithContentsOfFile:@"src/metal/kernels.metal" encoding:NSUTF8StringEncoding error:&err];
             if (!source) {
-                // Try relative to binary or current directory
-                kernelPath = @"kernels.metal";
-                source = [NSString stringWithContentsOfFile:kernelPath encoding:NSUTF8StringEncoding error:&err];
+                baseDir = @"";
+                source = [NSString stringWithContentsOfFile:@"kernels.metal" encoding:NSUTF8StringEncoding error:&err];
             }
-            if (!source) {
+            if (source) {
+                NSMutableString* fullSource = [source mutableCopy];
+                NSArray<NSString*>* extraFiles = @[@"qf4_kernels.metal", @"imported_kernels.metal", @"qwen4_exp_kernels.metal"];
+                for (NSString* extra in extraFiles) {
+                    NSString* p = [baseDir stringByAppendingString:extra];
+                    NSError* e2 = nil;
+                    NSString* extSrc = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:&e2];
+                    if (extSrc) {
+                        [fullSource appendString:@"\n"];
+                        [fullSource appendString:extSrc];
+                    }
+                }
+                source = fullSource;
+            } else {
                 // Fallback to embedded Metal shaders compiled directly into the binary
                 std::string_view emb = moecher::embedded_metal::KERNELS_METAL();
                 if (!emb.empty()) {
@@ -219,9 +246,43 @@ public:
             if (!buf) return nullptr;
             void* ptr = [buf contents];
             std::lock_guard<std::mutex> lock(buf_mutex);
-            buffers[(uintptr_t)ptr] = {buf, bytes};
+            buffers[(uintptr_t)ptr] = {buf, bytes, false};
             return ptr;
         }
+    }
+
+    void mark_pending_gpu_write(const void* ptr, MetalStreamObj* s = nullptr) {
+        if (!ptr) return;
+        uintptr_t addr = (uintptr_t)ptr;
+        std::lock_guard<std::mutex> lock(buf_mutex);
+        if (buffers.empty()) return;
+        auto it = buffers.upper_bound(addr);
+        if (it != buffers.begin()) {
+            --it;
+            if (addr >= it->first && addr < it->first + it->second.size) {
+                it->second.has_pending_gpu_write = true;
+                it->second.pending_stream = s;
+            }
+        }
+    }
+
+    bool consume_pending_gpu_write(const void* ptr, MetalStreamObj** out_stream = nullptr) {
+        if (!ptr) return false;
+        uintptr_t addr = (uintptr_t)ptr;
+        std::lock_guard<std::mutex> lock(buf_mutex);
+        if (buffers.empty()) return false;
+        auto it = buffers.upper_bound(addr);
+        if (it != buffers.begin()) {
+            --it;
+            if (addr >= it->first && addr < it->first + it->second.size) {
+                bool was = it->second.has_pending_gpu_write;
+                if (out_stream) *out_stream = it->second.pending_stream;
+                it->second.has_pending_gpu_write = false;
+                it->second.pending_stream = nullptr;
+                return was;
+            }
+        }
+        return false;
     }
 
     void deallocate(void* ptr) {
@@ -232,11 +293,57 @@ public:
             buffers.erase(it);
         }
     }
+
+    void register_stream(MetalStreamObj* s) {
+        if (!s) return;
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        active_streams.insert(s);
+    }
+
+    void unregister_stream(MetalStreamObj* s) {
+        if (!s) return;
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        active_streams.erase(s);
+    }
+
+    void sync_all_busy_streams() {
+        MetalStreamObj* stack_snap[16];
+        size_t n_stack = 0;
+        std::vector<MetalStreamObj*> heap_snap;
+        {
+            std::lock_guard<std::mutex> lock(stream_mutex);
+            for (MetalStreamObj* s : active_streams) {
+                if (!s) continue;
+                if (s->current_cmd_buf != nil || s->last_submitted_cmd_buf != nil) {
+                    if (n_stack < 16) stack_snap[n_stack++] = s;
+                    else heap_snap.push_back(s);
+                }
+            }
+        }
+        for (size_t i = 0; i < n_stack; ++i) stack_snap[i]->commit_and_wait();
+        for (MetalStreamObj* s : heap_snap) s->commit_and_wait();
+    }
 };
 
 // ════════════════════════════════════════════════════════════════════════════════
 //  C-API Implementation
 // ════════════════════════════════════════════════════════════════════════════════
+
+struct MetalEventObj {
+    id<MTLSharedEvent> shared_event = nil;
+    uint64_t value = 0;
+    id<MTLCommandBuffer> recorded_cmd_buf = nil;
+};
+
+static inline bool metal_stream_is_busy(MetalStreamObj* s) {
+    if (!s) return false;
+    if (s->current_cmd_buf != nil) return true;
+    if (s->last_submitted_cmd_buf != nil) {
+        MTLCommandBufferStatus st = [s->last_submitted_cmd_buf status];
+        if (st < MTLCommandBufferStatusCompleted) return true;
+    }
+    return false;
+}
 
 extern "C" {
 
@@ -254,38 +361,115 @@ void metal_free(void* ptr) {
 
 void metal_memcpy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
     (void)kind;
-    if (dst && src && bytes > 0) {
+    if (dst && src && bytes > 0 && dst != src) {
+        MetalContext::instance().sync_all_busy_streams();
         std::memcpy(dst, src, bytes);
     }
 }
 
 void metal_memcpy_async(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
-    if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) {
-        metal_stream_synchronize(stream);
+    if (!dst || !src || bytes == 0 || dst == src) return;
+    auto& ctx = MetalContext::instance();
+    MetalStreamObj* s = stream ? (MetalStreamObj*)stream : ctx.default_stream;
+
+    if (kind == cudaMemcpyDeviceToHost) {
+        if (s) s->commit_and_wait();
+        std::memcpy(dst, src, bytes);
+        return;
     }
-    metal_memcpy(dst, src, bytes, kind);
+
+    if (!metal_stream_is_busy(s)) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+
+    size_t dst_off = 0, src_off = 0;
+    id<MTLBuffer> b_dst = ctx.get_buffer(dst, dst_off);
+    id<MTLBuffer> b_src = (kind == cudaMemcpyDeviceToDevice) ? ctx.get_buffer(src, src_off) : nil;
+
+    if (b_dst && b_src) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = s->get_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:b_src sourceOffset:src_off toBuffer:b_dst destinationOffset:dst_off size:bytes];
+            [blit endEncoding];
+            ctx.mark_pending_gpu_write(dst, s);
+            s->encoder_count++;
+            if (s->encoder_count >= 64) s->commit_async();
+        }
+        return;
+    }
+
+    if (b_dst && bytes <= 4 * 1024 * 1024) {
+        @autoreleasepool {
+            id<MTLBuffer> tmp = [ctx.device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
+            if (tmp) {
+                id<MTLCommandBuffer> cb = s->get_command_buffer();
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:tmp sourceOffset:0 toBuffer:b_dst destinationOffset:dst_off size:bytes];
+                [blit endEncoding];
+                ctx.mark_pending_gpu_write(dst, s);
+                s->encoder_count++;
+                if (s->encoder_count >= 64) s->commit_async();
+                return;
+            }
+        }
+    }
+
+    if (s) s->commit_and_wait();
+    std::memcpy(dst, src, bytes);
 }
 
 void metal_memset(void* ptr, int value, size_t bytes) {
     if (ptr && bytes > 0) {
+        MetalContext::instance().sync_all_busy_streams();
         std::memset(ptr, value, bytes);
     }
 }
 
 void metal_memset_async(void* ptr, int value, size_t bytes, cudaStream_t stream) {
-    (void)stream;
-    metal_memset(ptr, value, bytes);
+    if (!ptr || bytes == 0) return;
+    auto& ctx = MetalContext::instance();
+    MetalStreamObj* s = stream ? (MetalStreamObj*)stream : ctx.default_stream;
+
+    if (!metal_stream_is_busy(s)) {
+        std::memset(ptr, value, bytes);
+        return;
+    }
+
+    size_t off = 0;
+    id<MTLBuffer> b = ctx.get_buffer(ptr, off);
+    if (b) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = s->get_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit fillBuffer:b range:NSMakeRange(off, bytes) value:(uint8_t)value];
+            [blit endEncoding];
+            s->encoder_count++;
+            if (s->encoder_count >= 64) s->commit_async();
+        }
+        return;
+    }
+
+    s->commit_and_wait();
+    std::memset(ptr, value, bytes);
 }
 
 cudaStream_t metal_stream_create() {
     auto& ctx = MetalContext::instance();
     id<MTLCommandQueue> q = [ctx.device newCommandQueue];
-    return (cudaStream_t)new MetalStreamObj(q);
+    auto* s = new MetalStreamObj(q);
+    ctx.register_stream(s);
+    return (cudaStream_t)s;
 }
 
 void metal_stream_destroy(cudaStream_t stream) {
-    if (stream && stream != MetalContext::instance().default_stream) {
-        delete (MetalStreamObj*)stream;
+    auto& ctx = MetalContext::instance();
+    if (stream && stream != ctx.default_stream) {
+        auto* s = (MetalStreamObj*)stream;
+        s->commit_and_wait();
+        ctx.unregister_stream(s);
+        delete s;
     }
 }
 
@@ -296,11 +480,58 @@ void metal_stream_synchronize(cudaStream_t stream) {
     }
 }
 
-cudaEvent_t metal_event_create() { return (cudaEvent_t)0x1; }
-void metal_event_destroy(cudaEvent_t event) { (void)event; }
-void metal_event_record(cudaEvent_t event, cudaStream_t stream) { (void)event; (void)stream; }
-void metal_event_synchronize(cudaEvent_t event) { (void)event; }
-void metal_stream_wait_event(cudaStream_t stream, cudaEvent_t event, unsigned int flags) { (void)stream; (void)event; (void)flags; }
+void metal_device_synchronize() {
+    MetalContext::instance().sync_all_busy_streams();
+}
+
+cudaEvent_t metal_event_create() {
+    @autoreleasepool {
+        auto* ev = new MetalEventObj();
+        ev->shared_event = [MetalContext::instance().device newSharedEvent];
+        return (cudaEvent_t)ev;
+    }
+}
+
+void metal_event_destroy(cudaEvent_t event) {
+    if (event && (uintptr_t)event > 0x10) {
+        delete (MetalEventObj*)event;
+    }
+}
+
+void metal_event_record(cudaEvent_t event, cudaStream_t stream) {
+    if (!event || (uintptr_t)event <= 0x10) return;
+    auto* ev = (MetalEventObj*)event;
+    MetalStreamObj* s = stream ? (MetalStreamObj*)stream : MetalContext::instance().default_stream;
+    if (!s || !ev->shared_event) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = s->get_command_buffer();
+        uint64_t v = ++ev->value;
+        [cb encodeSignalEvent:ev->shared_event value:v];
+        ev->recorded_cmd_buf = cb;
+        s->commit_async();
+    }
+}
+
+void metal_event_synchronize(cudaEvent_t event) {
+    if (!event || (uintptr_t)event <= 0x10) return;
+    auto* ev = (MetalEventObj*)event;
+    if (ev->recorded_cmd_buf) {
+        [ev->recorded_cmd_buf waitUntilCompleted];
+        ev->recorded_cmd_buf = nil;
+    }
+}
+
+void metal_stream_wait_event(cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
+    (void)flags;
+    if (!event || (uintptr_t)event <= 0x10) return;
+    auto* ev = (MetalEventObj*)event;
+    MetalStreamObj* s = stream ? (MetalStreamObj*)stream : MetalContext::instance().default_stream;
+    if (!s || !ev->shared_event || ev->value == 0) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = s->get_command_buffer();
+        [cb encodeWaitForEvent:ev->shared_event value:ev->value];
+    }
+}
 
 void metal_get_device_properties(cudaDeviceProp* prop, int device) {
     (void)device;
@@ -328,17 +559,56 @@ void metal_get_mem_info(size_t* free_bytes, size_t* total_bytes) {
     sysctlbyname("hw.memsize", &memsize, &len, NULL, 0);
     if (total_bytes) *total_bytes = memsize;
 
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_statistics64_data_t vm_stat;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) == KERN_SUCCESS) {
-        uint64_t free_mem = (uint64_t)(vm_stat.free_count + vm_stat.inactive_count) * (uint64_t)vm_page_size;
-        if (free_bytes) *free_bytes = free_mem;
-    } else {
-        if (free_bytes) *free_bytes = memsize / 2;
+    if (free_bytes) {
+        id<MTLDevice> dev = MetalContext::instance().device;
+        uint64_t rec_max = [dev recommendedMaxWorkingSetSize];
+        uint64_t cur_alloc = [dev currentAllocatedSize];
+        uint64_t ws_rem = (rec_max > cur_alloc) ? (rec_max - cur_alloc) : 0;
+        *free_bytes = (size_t)ws_rem;
     }
 }
 
-// ── GEMM via Metal Performance Shaders / Accelerate BLAS ────────────────────
+// ── GEMM via Metal Compute Shader / Accelerate BLAS Fallback ─────────────────
+
+struct MetalCublasHandle {
+    cudaStream_t stream = nullptr;
+};
+
+struct ImpCublasGemmParamsH {
+    int32_t m;
+    int32_t n;
+    int32_t k;
+    int32_t lda;
+    int32_t ldb;
+    int32_t ldc;
+    int32_t transa;
+    int32_t transb;
+    int32_t a_type;
+    int32_t b_type;
+    int32_t c_type;
+    float alpha;
+    float beta;
+};
+
+cublasStatus_t metal_cublas_create(cublasHandle_t* handle) {
+    if (!handle) return CUBLAS_STATUS_INVALID_VALUE;
+    *handle = (cublasHandle_t)(new MetalCublasHandle());
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t metal_cublas_destroy(cublasHandle_t handle) {
+    if (handle && (uintptr_t)handle > 0x10) {
+        delete (MetalCublasHandle*)handle;
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t metal_cublas_set_stream(cublasHandle_t handle, cudaStream_t stream) {
+    if (handle && (uintptr_t)handle > 0x10) {
+        ((MetalCublasHandle*)handle)->stream = stream;
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
 
 cublasStatus_t metal_gemm_ex(
     cublasHandle_t handle,
@@ -352,9 +622,50 @@ cublasStatus_t metal_gemm_ex(
     cublasComputeType_t computeType,
     cublasGemmAlgo_t algo)
 {
-    (void)handle; (void)computeType; (void)algo;
+    (void)computeType; (void)algo;
+    if (m <= 0 || n <= 0 || k <= 0) return CUBLAS_STATUS_SUCCESS;
     float alpha_f = alpha ? *(const float*)alpha : 1.0f;
     float beta_f = beta ? *(const float*)beta : 0.0f;
+
+    auto& ctx = MetalContext::instance();
+    cudaStream_t h_stream = (handle && (uintptr_t)handle > 0x10) ? ((MetalCublasHandle*)handle)->stream : nullptr;
+    MetalStreamObj* s = h_stream ? (MetalStreamObj*)h_stream : ctx.default_stream;
+
+    bool types_ok = ((Atype == CUDA_R_16BF || Atype == CUDA_R_32F) &&
+                     (Btype == CUDA_R_16BF || Btype == CUDA_R_32F) &&
+                     (Ctype == CUDA_R_16BF || Ctype == CUDA_R_32F));
+    if (types_ok) {
+        size_t a_off = 0, b_off = 0, c_off = 0;
+        id<MTLBuffer> b_a = ctx.get_buffer(A, a_off);
+        id<MTLBuffer> b_b = ctx.get_buffer(B, b_off);
+        id<MTLBuffer> b_c = ctx.get_buffer(C, c_off);
+        id<MTLComputePipelineState> pso = (b_a && b_b && b_c) ? ctx.get_pipeline("imp_cublas_gemm_kernel") : nil;
+        if (pso) {
+            ImpCublasGemmParamsH p{};
+            p.m = m; p.n = n; p.k = k;
+            p.lda = lda; p.ldb = ldb; p.ldc = ldc;
+            p.transa = (transa == CUBLAS_OP_N) ? 0 : 1;
+            p.transb = (transb == CUBLAS_OP_N) ? 0 : 1;
+            p.a_type = (int32_t)Atype;
+            p.b_type = (int32_t)Btype;
+            p.c_type = (int32_t)Ctype;
+            p.alpha = alpha_f;
+            p.beta = beta_f;
+
+            id<MTLComputeCommandEncoder> enc = s->get_encoder();
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:b_a offset:a_off atIndex:0];
+            [enc setBuffer:b_b offset:b_off atIndex:1];
+            [enc setBuffer:b_c offset:c_off atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 7) / 8), (NSUInteger)n, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            s->end_encoder_and_maybe_commit();
+            return CUBLAS_STATUS_SUCCESS;
+        }
+    }
+
+    if (s) s->commit_and_wait();
 
     CBLAS_TRANSPOSE opA = (transa == CUBLAS_OP_T ? CblasTrans : CblasNoTrans);
     CBLAS_TRANSPOSE opB = (transb == CUBLAS_OP_T ? CblasTrans : CblasNoTrans);
@@ -572,7 +883,7 @@ void rms_norm_one_centered_cuda_batched(
 }
 
 void rms_norm_f32_cuda(float* x, int dim, float eps, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     float sum_sq = 0.0f;
     for (int i = 0; i < dim; i++) sum_sq += x[i] * x[i];
     float scale = 1.0f / sqrtf(sum_sq / float(dim) + eps);
@@ -580,7 +891,7 @@ void rms_norm_f32_cuda(float* x, int dim, float eps, cudaStream_t stream) {
 }
 
 void rms_norm_weighted_f32_cuda(float* out, const float* x, const __nv_bfloat16* weight, int dim, float eps, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     float sum_sq = 0.0f;
     for (int i = 0; i < dim; i++) sum_sq += x[i] * x[i];
     float scale = 1.0f / sqrtf(sum_sq / float(dim) + eps);
@@ -687,14 +998,14 @@ void weighted_add_cuda(__nv_bfloat16* out, const __nv_bfloat16* x, float weight,
 }
 
 void add_cuda(__nv_bfloat16* out, const __nv_bfloat16* a, const __nv_bfloat16* b, int n, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int i = 0; i < n; i++) {
         out[i] = __nv_bfloat16::from_float(a[i].to_float() + b[i].to_float());
     }
 }
 
 void add_f32_sigmoid_cuda(float* out, const float* a, const float* bias, int n, bool apply_sigmoid, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int i = 0; i < n; i++) {
         float val = a[i] + (bias ? bias[i] : 0.0f);
         if (apply_sigmoid) val = 1.0f / (1.0f + expf(-val));
@@ -1373,7 +1684,7 @@ void gemv_bf16_out_bf16_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* W, c
 }
 
 void gemv_f32_cuda(float* out, const float* vec, const float* matrix, int M, int K, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int r = 0; r < M; r++) {
         float sum = 0.0f;
         const float* row = matrix + r * K;
@@ -1383,12 +1694,12 @@ void gemv_f32_cuda(float* out, const float* vec, const float* matrix, int M, int
 }
 
 void bf16_to_f32_cuda(float* out, const __nv_bfloat16* in, int n, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int i = 0; i < n; i++) out[i] = in[i].to_float();
 }
 
 void f32_to_bf16_cuda(__nv_bfloat16* out, const float* in, int n, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int i = 0; i < n; i++) out[i] = __nv_bfloat16::from_float(in[i]);
 }
 
@@ -1749,7 +2060,7 @@ void deltanet_linear_attention_decode_cuda(
 }
 
 void softmax_cuda(float* out, const float* x, int rows, int cols, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int r = 0; r < rows; r++) {
         const float* in_row = x + r * cols;
         float* out_row = out + r * cols;
@@ -1909,7 +2220,7 @@ void sample_multinomial_f32_cuda(
 }
 
 void topk_cuda(float* out_vals, int32_t* out_idx, const float* scores, int n, int k, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     std::vector<std::pair<float, int32_t>> items(n);
     for (int i = 0; i < n; i++) items[i] = {scores[i], (int32_t)i};
     std::partial_sort(items.begin(), items.begin() + k, items.end(), [](const auto& a, const auto& b) {
@@ -1922,7 +2233,7 @@ void topk_cuda(float* out_vals, int32_t* out_idx, const float* scores, int n, in
 }
 
 void sqrtsoftplus_cuda(float* out, const float* x, int n, cudaStream_t stream) {
-    (void)stream;
+    metal_stream_synchronize(stream);
     for (int i = 0; i < n; i++) {
         float val = x[i];
         float sp = (val > 20.0f) ? val : ((val < -20.0f) ? expf(val) : log1pf(expf(val)));
@@ -1934,13 +2245,30 @@ void precompute_freqs_cuda(
     float* freqs, int max_seq_len, int rope_dim, float base, float factor,
     int original_seq_len, int beta_fast, int beta_slow, cudaStream_t stream)
 {
-    (void)factor; (void)original_seq_len; (void)beta_fast; (void)beta_slow; (void)stream;
+    metal_stream_synchronize(stream);
+    int half_dim = rope_dim / 2;
+    float freq_scale = (factor > 0.0f) ? (1.0f / factor) : 1.0f;
+    float corr0 = 0.0f, corr1 = 0.0f;
+    if (original_seq_len > 0) {
+        float denom = 2.0f * logf(base);
+        corr0 = floorf((float)rope_dim * logf((float)original_seq_len / ((float)beta_fast * 2.0f * 3.141592653589793f)) / denom);
+        corr1 = ceilf((float)rope_dim * logf((float)original_seq_len / ((float)beta_slow * 2.0f * 3.141592653589793f)) / denom);
+        corr0 = fmaxf(0.0f, corr0);
+        corr1 = fminf((float)(rope_dim - 1), corr1);
+    }
     for (int pos = 0; pos < max_seq_len; pos++) {
-        for (int d = 0; d < rope_dim / 2; d++) {
-            float freq = 1.0f / powf(base, float(d * 2) / float(rope_dim));
-            float angle = float(pos) * freq;
-            freqs[pos * rope_dim + d * 2] = cosf(angle);
-            freqs[pos * rope_dim + d * 2 + 1] = sinf(angle);
+        for (int pair = 0; pair < half_dim; pair++) {
+            int i = pair * 2;
+            float theta_extrap = (float)pos * powf(base, -((float)i) / (float)rope_dim);
+            float theta = freq_scale * theta_extrap;
+            if (original_seq_len > 0) {
+                float y = ((float)pair - corr0) / fmaxf(0.001f, corr1 - corr0);
+                float ramp_mix = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+                theta = (freq_scale * theta_extrap) * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            }
+            int out_idx = pos * half_dim * 2 + pair * 2;
+            freqs[out_idx]     = cosf(theta);
+            freqs[out_idx + 1] = sinf(theta);
         }
     }
 }
@@ -2257,299 +2585,8 @@ void unpermute_merged_tokens_bf16_cuda(
     }
 }
 
-// ── MoE Top-6 Routing ───────────────────────────────────────────────────────
+// ── MoE Top-6 Routing, IQ2_XXS & Q2_K Kernels -> moved to metal_kernels_imported.inl ──
 
-void moe_route_top6_from_bf16_cuda(
-    int32_t* topk_ids, float* topk_weights, const __nv_bfloat16* scores_bf16,
-    const float* gate_bias, int n_experts, int top_k, float routed_scaling_factor, cudaStream_t stream)
-{
-    (void)stream;
-    std::vector<std::pair<float, int>> exp_scores(n_experts);
-    std::vector<float> exp_probs(n_experts);
-
-    for (int i = 0; i < n_experts; i++) {
-        float raw = scores_bf16[i].to_float();
-        float sp = (raw > 20.0f) ? raw : ((raw < -20.0f) ? expf(raw) : log1pf(expf(raw)));
-        float prob = sqrtf(sp);
-        exp_probs[i] = prob;
-        exp_scores[i] = {prob + (gate_bias ? gate_bias[i] : 0.0f), i};
-    }
-
-    std::partial_sort(exp_scores.begin(), exp_scores.begin() + top_k, exp_scores.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    float sum_p = 0.0f;
-    for (int k = 0; k < top_k; k++) {
-        int idx = exp_scores[k].second;
-        sum_p += exp_probs[idx];
-    }
-    if (sum_p < 1e-6f) sum_p = 1e-6f;
-
-    for (int k = 0; k < top_k; k++) {
-        int idx = exp_scores[k].second;
-        topk_ids[k] = idx;
-        topk_weights[k] = (exp_probs[idx] / sum_p) * routed_scaling_factor;
-    }
-}
-
-void moe_route_top6_from_bf16_batch_cuda(
-    int32_t* topk_ids, float* topk_weights, const __nv_bfloat16* scores_bf16,
-    const float* gate_bias, int M, int n_experts, int top_k, float routed_scaling_factor, cudaStream_t stream)
-{
-    for (int m = 0; m < M; m++) {
-        moe_route_top6_from_bf16_cuda(
-            topk_ids + m * top_k,
-            topk_weights + m * top_k,
-            scores_bf16 + m * n_experts,
-            gate_bias, n_experts, top_k, routed_scaling_factor, stream);
-    }
-}
-
-void moe_route_top6_cuda(
-    int32_t* topk_ids, float* topk_weights, const float* scores_f32,
-    int n_experts, int top_k, float routed_scaling_factor, cudaStream_t stream)
-{
-    (void)stream;
-    std::vector<std::pair<float, int>> items(n_experts);
-    for (int i = 0; i < n_experts; i++) items[i] = {scores_f32[i], i};
-    std::partial_sort(items.begin(), items.begin() + top_k, items.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-    float sum = 0.0f;
-    for (int k = 0; k < top_k; k++) sum += items[k].first;
-    if (sum < 1e-6f) sum = 1e-6f;
-    for (int k = 0; k < top_k; k++) {
-        topk_ids[k] = items[k].second;
-        topk_weights[k] = (items[k].first / sum) * routed_scaling_factor;
-    }
-}
-
-void moe_route_hash_cuda(
-    int32_t* topk_ids, float* topk_weights, const int64_t* tid2eid_table,
-    int token_id, int top_k, float routed_scaling_factor, cudaStream_t stream)
-{
-    (void)stream;
-    int64_t val = tid2eid_table[token_id];
-    for (int k = 0; k < top_k; k++) {
-        topk_ids[k] = (int32_t)((val >> (k * 10)) & 0x3FF);
-        topk_weights[k] = (1.0f / float(top_k)) * routed_scaling_factor;
-    }
-}
-
-void moe_route_hash_device_id_cuda(
-    int32_t* topk_ids, float* topk_weights, const int64_t* tid2eid_table,
-    const int32_t* d_token_id, int top_k, float routed_scaling_factor, cudaStream_t stream)
-{
-    moe_route_hash_cuda(topk_ids, topk_weights, tid2eid_table, *d_token_id, top_k, routed_scaling_factor, stream);
-}
-
-void moe_route_hash_device_id_batch_cuda(
-    int32_t* topk_ids, float* topk_weights, const int64_t* tid2eid_table,
-    const int32_t* d_token_ids, int M, int top_k, float routed_scaling_factor, cudaStream_t stream)
-{
-    for (int m = 0; m < M; m++) {
-        moe_route_hash_cuda(topk_ids + m * top_k, topk_weights + m * top_k, tid2eid_table, d_token_ids ? d_token_ids[m] : 0, top_k, routed_scaling_factor, stream);
-    }
-}
-
-void fused_moe_accum_dynamic_cuda(
-    __nv_bfloat16* accum, const __nv_bfloat16* down_buf, const float* topk_weights,
-    const __nv_bfloat16* shared_down, int dim, int top_k, cudaStream_t stream)
-{
-    (void)stream;
-    for (int i = 0; i < dim; i++) {
-        float sum = shared_down ? shared_down[i].to_float() : 0.0f;
-        for (int k = 0; k < top_k; k++) {
-            sum += down_buf[k * dim + i].to_float() * topk_weights[k];
-        }
-        accum[i] = __nv_bfloat16::from_float(sum);
-    }
-}
-
-void fused_moe_accum_dynamic_batch_cuda(
-    __nv_bfloat16* accum, const __nv_bfloat16* down_buf, const float* topk_weights,
-    const __nv_bfloat16* shared_down, int dim, int M, cudaStream_t stream)
-{
-    for (int m = 0; m < M; m++) {
-        fused_moe_accum_dynamic_cuda(
-            accum + m * dim,
-            down_buf + m * 6 * dim,
-            topk_weights + m * 6,
-            shared_down ? (shared_down + m * dim) : nullptr,
-            dim, 6, stream);
-    }
-}
-
-void fused_moe_accum_6_cuda(
-    __nv_bfloat16* accum, const __nv_bfloat16* down_ptrs,
-    float w0, float w1, float w2, float w3, float w4, float w5,
-    int dim, cudaStream_t stream)
-{
-    float weights[6] = {w0, w1, w2, w3, w4, w5};
-    fused_moe_accum_dynamic_cuda(accum, down_ptrs, weights, nullptr, dim, stream);
-}
-
-// ── IQ2_XXS & Q2_K Quantization Kernels ──────────────────────────────────────
-
-void iq2_xxs_dequant_cuda(__nv_bfloat16* out, const block_iq2_xxs* weight, int rows, int cols, cudaStream_t stream) {
-    (void)stream;
-    int blocks_per_row = cols / 256;
-    for (int r = 0; r < rows; r++) {
-        for (int b = 0; b < blocks_per_row; b++) {
-            const block_iq2_xxs& blk = weight[r * blocks_per_row + b];
-            float d = blk.d.to_float();
-            int out_idx = r * cols + b * 256;
-            for (int i = 0; i < 256; i++) {
-                int q_idx = i / 8;
-                int shift = (i % 8) * 2;
-                int q = (blk.qs[q_idx] >> shift) & 3;
-                float val = (float(q) - 1.5f) * d;
-                out[out_idx + i] = __nv_bfloat16::from_float(val);
-            }
-        }
-    }
-}
-
-void gemv_iq2_xxs_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const block_iq2_xxs* weight, int rows, int cols, cudaStream_t stream) {
-    (void)stream;
-    int blocks_per_row = cols / 256;
-    for (int r = 0; r < rows; r++) {
-        float sum = 0.0f;
-        for (int b = 0; b < blocks_per_row; b++) {
-            const block_iq2_xxs& blk = weight[r * blocks_per_row + b];
-            float d = blk.d.to_float();
-            int in_idx = b * 256;
-            for (int i = 0; i < 256; i++) {
-                int q_idx = i / 8;
-                int shift = (i % 8) * 2;
-                int q = (blk.qs[q_idx] >> shift) & 3;
-                float w = (float(q) - 1.5f) * d;
-                sum += w * vec[in_idx + i].to_float();
-            }
-        }
-        out[r] = __nv_bfloat16::from_float(sum);
-    }
-}
-
-void gemv_iq2_xxs_swiglu_fused_cuda(
-    __nv_bfloat16* out, const __nv_bfloat16* vec,
-    const block_iq2_xxs* w1, const block_iq2_xxs* w3,
-    int N, int K, float swiglu_limit, cudaStream_t stream)
-{
-    (void)stream;
-    std::vector<__nv_bfloat16> g(N);
-    std::vector<__nv_bfloat16> u(N);
-    gemv_iq2_xxs_cuda(g.data(), vec, w1, N, K, stream);
-    gemv_iq2_xxs_cuda(u.data(), vec, w3, N, K, stream);
-    silu_mul_cuda(out, g.data(), u.data(), N, swiglu_limit, stream);
-}
-
-void gemv_iq2_xxs_moe_swiglu_fused_cuda(
-    __nv_bfloat16* gate_buf, const __nv_bfloat16* vec,
-    const void* const* active_expert_ptrs, int w1_offset, int w3_offset,
-    int N, int K, float swiglu_limit, const int32_t* topk_ids,
-    const void* const* flat_expert_ptrs, int layer_id, int n_experts, cudaStream_t stream)
-{
-    (void)topk_ids; (void)flat_expert_ptrs; (void)layer_id; (void)n_experts;
-    for (int k = 0; k < 6; k++) {
-        const char* exp_base = (const char*)active_expert_ptrs[k];
-        const block_iq2_xxs* w1 = (const block_iq2_xxs*)(exp_base + w1_offset);
-        const block_iq2_xxs* w3 = (const block_iq2_xxs*)(exp_base + w3_offset);
-        gemv_iq2_xxs_swiglu_fused_cuda(gate_buf + k * N, vec, w1, w3, N, K, swiglu_limit, stream);
-    }
-}
-
-void gemv_iq2_xxs_moe_swiglu_fused_batch_cuda(
-    __nv_bfloat16* gate_buf, const __nv_bfloat16* vec,
-    int w1_offset, int w3_offset,
-    int N, int K, float swiglu_limit, const int32_t* topk_ids,
-    const void* const* flat_expert_ptrs, int layer_id, int n_experts, int M, cudaStream_t stream)
-{
-    const void* active[6];
-    for (int m = 0; m < M; m++) {
-        for (int k = 0; k < 6; k++) {
-            int eid = topk_ids ? topk_ids[m * 6 + k] : k;
-            active[k] = (flat_expert_ptrs && eid < n_experts) ? flat_expert_ptrs[layer_id * n_experts + eid] : nullptr;
-        }
-        gemv_iq2_xxs_moe_swiglu_fused_cuda(
-            gate_buf + m * 6 * N, vec + m * K,
-            active, w1_offset, w3_offset,
-            N, K, swiglu_limit, topk_ids ? (topk_ids + m * 6) : nullptr,
-            flat_expert_ptrs, layer_id, n_experts, stream);
-    }
-}
-
-void q2_k_dequant_cuda(__nv_bfloat16* out, const block_q2_K* weight, int rows, int cols, cudaStream_t stream) {
-    (void)stream;
-    int blocks_per_row = cols / 256;
-    for (int r = 0; r < rows; r++) {
-        for (int b = 0; b < blocks_per_row; b++) {
-            const block_q2_K& blk = weight[r * blocks_per_row + b];
-            float d = blk.d.to_float();
-            float dmin = blk.dmin.to_float();
-            int out_idx = r * cols + b * 256;
-            for (int i = 0; i < 256; i++) {
-                int q_byte = blk.qs[i / 4];
-                int q = (q_byte >> ((i % 4) * 2)) & 3;
-                float val = d * float(q) - dmin;
-                out[out_idx + i] = __nv_bfloat16::from_float(val);
-            }
-        }
-    }
-}
-
-void gemv_q2_k_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const block_q2_K* weight, int rows, int cols, cudaStream_t stream) {
-    (void)stream;
-    int blocks_per_row = cols / 256;
-    for (int r = 0; r < rows; r++) {
-        float sum = 0.0f;
-        for (int b = 0; b < blocks_per_row; b++) {
-            const block_q2_K& blk = weight[r * blocks_per_row + b];
-            float d = blk.d.to_float();
-            float dmin = blk.dmin.to_float();
-            int in_idx = b * 256;
-            for (int i = 0; i < 256; i++) {
-                int q_byte = blk.qs[i / 4];
-                int q = (q_byte >> ((i % 4) * 2)) & 3;
-                float w = d * float(q) - dmin;
-                sum += w * vec[in_idx + i].to_float();
-            }
-        }
-        out[r] = __nv_bfloat16::from_float(sum);
-    }
-}
-
-void gemv_q2_k_moe_cuda(
-    __nv_bfloat16* down_buf, const __nv_bfloat16* gate_buf,
-    const void* const* active_expert_ptrs, int w2_offset, int N, int K,
-    const int32_t* topk_ids, const void* const* flat_expert_ptrs, int layer_id, int n_experts, cudaStream_t stream)
-{
-    (void)topk_ids; (void)flat_expert_ptrs; (void)layer_id; (void)n_experts;
-    for (int k = 0; k < 6; k++) {
-        const char* exp_base = (const char*)active_expert_ptrs[k];
-        const block_q2_K* w2 = (const block_q2_K*)(exp_base + w2_offset);
-        gemv_q2_k_cuda(down_buf + k * N, gate_buf + k * K, w2, N, K, stream);
-    }
-}
-
-void gemv_q2_k_moe_batch_cuda(
-    __nv_bfloat16* down_buf, const __nv_bfloat16* gate_buf,
-    const int32_t* topk_ids, const void* const* flat_expert_ptrs,
-    int layer_id, int n_experts,
-    int w2_offset, int N, int K, int M, cudaStream_t stream)
-{
-    const void* active[6];
-    for (int m = 0; m < M; m++) {
-        for (int k = 0; k < 6; k++) {
-            int eid = topk_ids ? topk_ids[m * 6 + k] : k;
-            active[k] = (flat_expert_ptrs && eid < n_experts) ? flat_expert_ptrs[layer_id * n_experts + eid] : nullptr;
-        }
-        gemv_q2_k_moe_cuda(
-            down_buf + m * 6 * N, gate_buf + m * 6 * K,
-            active, w2_offset, N, K,
-            topk_ids ? (topk_ids + m * 6) : nullptr,
-            flat_expert_ptrs, layer_id, n_experts, stream);
-    }
-}
 
 // ── Attention Decoding Kernels ──────────────────────────────────────────────
 
@@ -2968,228 +3005,7 @@ void qwen_gqa_decode_gated_cuda(
 
 
 
-void qwen2_gqa_decode_fp8_batch_cuda(
-    __nv_bfloat16* out, const __nv_bfloat16* q, __nv_bfloat16* k, const __nv_bfloat16* v,
-    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
-    uint8_t* k_cache, uint8_t* v_cache,
-    int n_q_heads, int n_kv_heads, int head_dim, const int32_t* d_pos,
-    int pos_scalar, int M, int max_seq_len, float rope_theta, float eps, const int32_t* d_mrope_pos,
-    cudaStream_t stream)
-{
-    metal_stream_synchronize(stream);
-    int group_size = n_q_heads / n_kv_heads;
-    float scale = 1.0f / sqrtf((float)head_dim);
-
-    int v_start = -1;
-    int v_num = 0;
-    if (d_mrope_pos) {
-        v_start = d_mrope_pos[0];
-        v_num = d_mrope_pos[1];
-    }
-    int rotary_dim = head_dim;
-    int half_rotary = rotary_dim / 2;
-
-    // 1. Process K and V for all M tokens and store into FP8 cache
-    for (int m = 0; m < M; m++) {
-        int pos = d_pos ? d_pos[m] : (pos_scalar + m);
-        if (pos >= max_seq_len) pos = max_seq_len - 1;
-
-        if (k && v && k_cache && v_cache) {
-            for (int kv_h = 0; kv_h < n_kv_heads; kv_h++) {
-                const __nv_bfloat16* k_in = k + (size_t)m * n_kv_heads * head_dim + kv_h * head_dim;
-                const __nv_bfloat16* v_in = v + (size_t)m * n_kv_heads * head_dim + kv_h * head_dim;
-                std::vector<float> k_vec(head_dim);
-
-                if (k_norm_w) {
-                    float sum_sq = 0.0f;
-                    for (int d = 0; d < head_dim; d++) {
-                        float val = k_in[d].to_float();
-                        k_vec[d] = val;
-                        sum_sq += val * val;
-                    }
-                    float rrms = 1.0f / sqrtf(sum_sq / (float)head_dim + eps);
-                    float k_sum = 0.0f;
-                    int check_n = std::min(head_dim, 64);
-                    for (int d = 0; d < check_n; d++) k_sum += k_norm_w[d].to_float();
-                    bool k_one_centered = (k_sum / (float)check_n < 0.5f);
-                    for (int d = 0; d < head_dim; d++) {
-                        float nw = k_norm_w[d].to_float();
-                        k_vec[d] = k_vec[d] * rrms * (k_one_centered ? (1.0f + nw) : nw);
-                    }
-                } else {
-                    for (int d = 0; d < head_dim; d++) {
-                        k_vec[d] = k_in[d].to_float();
-                    }
-                }
-
-                for (int i = 0; i < half_rotary; i++) {
-                    int eff_pos = pos;
-                    if (v_num > 0 && v_start >= 0) {
-                        if (pos >= v_start && pos < v_start + v_num) {
-                            int v_idx = pos - v_start;
-                            int grid_size = (v_num == 576) ? 24 : (int)roundf(sqrtf((float)v_num));
-                            int r = v_idx / grid_size;
-                            int c = v_idx % grid_size;
-                            if (i < 16) eff_pos = v_start;
-                            else if (i < 40) eff_pos = v_start + r;
-                            else eff_pos = v_start + c;
-                        } else if (pos >= v_start + v_num) {
-                            int grid_size = (v_num == 576) ? 24 : (int)roundf(sqrtf((float)v_num));
-                            int delta = v_num - grid_size;
-                            eff_pos = pos - delta;
-                        }
-                    }
-                    float freq = 1.0f / powf(rope_theta, (float)(2 * i) / (float)rotary_dim);
-                    float angle = (float)eff_pos * freq;
-                    float cos_a = cosf(angle);
-                    float sin_a = sinf(angle);
-                    float k0 = k_vec[i];
-                    float k1 = k_vec[i + half_rotary];
-                    k_vec[i] = k0 * cos_a - k1 * sin_a;
-                    k_vec[i + half_rotary] = k0 * sin_a + k1 * cos_a;
-                }
-
-                size_t cache_off = ((size_t)pos * n_kv_heads + kv_h) * head_dim;
-                for (int d = 0; d < head_dim; d++) {
-                    k_cache[cache_off + d] = float_to_fp8_e4m3_host(k_vec[d]);
-                    v_cache[cache_off + d] = float_to_fp8_e4m3_host(v_in[d].to_float());
-                }
-            }
-        }
-    }
-
-    // 2. Process Q and compute Attention for all M tokens
-    for (int m = 0; m < M; m++) {
-        int pos = d_pos ? d_pos[m] : (pos_scalar + m);
-        if (pos >= max_seq_len) pos = max_seq_len - 1;
-
-        dispatch_apply(n_q_heads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t qh) {
-            int kv_h = (int)qh / group_size;
-            const __nv_bfloat16* q_in = q + (size_t)m * n_q_heads * head_dim + qh * head_dim;
-            std::vector<float> q_vec(head_dim);
-
-            if (q_norm_w) {
-                float sum_sq = 0.0f;
-                for (int d = 0; d < head_dim; d++) {
-                    float val = q_in[d].to_float();
-                    q_vec[d] = val;
-                    sum_sq += val * val;
-                }
-                float rrms = 1.0f / sqrtf(sum_sq / (float)head_dim + eps);
-                float q_sum = 0.0f;
-                int check_n = std::min(head_dim, 64);
-                for (int d = 0; d < check_n; d++) q_sum += q_norm_w[d].to_float();
-                bool q_one_centered = (q_sum / (float)check_n < 0.5f);
-                for (int d = 0; d < head_dim; d++) {
-                    float nw = q_norm_w[d].to_float();
-                    q_vec[d] = q_vec[d] * rrms * (q_one_centered ? (1.0f + nw) : nw);
-                }
-            } else {
-                for (int d = 0; d < head_dim; d++) {
-                    q_vec[d] = q_in[d].to_float();
-                }
-            }
-
-            for (int i = 0; i < half_rotary; i++) {
-                int eff_pos = pos;
-                if (v_num > 0 && v_start >= 0) {
-                    if (pos >= v_start && pos < v_start + v_num) {
-                        int v_idx = pos - v_start;
-                        int grid_size = (v_num == 576) ? 24 : (int)roundf(sqrtf((float)v_num));
-                        int r = v_idx / grid_size;
-                        int c = v_idx % grid_size;
-                        if (i < 16) eff_pos = v_start;
-                        else if (i < 40) eff_pos = v_start + r;
-                        else eff_pos = v_start + c;
-                    } else if (pos >= v_start + v_num) {
-                        int grid_size = (v_num == 576) ? 24 : (int)roundf(sqrtf((float)v_num));
-                        int delta = v_num - grid_size;
-                        eff_pos = pos - delta;
-                    }
-                }
-                float freq = 1.0f / powf(rope_theta, (float)(2 * i) / (float)rotary_dim);
-                float angle = (float)eff_pos * freq;
-                float cos_a = cosf(angle);
-                float sin_a = sinf(angle);
-                float q0 = q_vec[i];
-                float q1 = q_vec[i + half_rotary];
-                q_vec[i] = q0 * cos_a - q1 * sin_a;
-                q_vec[i + half_rotary] = q0 * sin_a + q1 * cos_a;
-            }
-
-            std::vector<float> scores(pos + 1);
-            float max_s = -1e30f;
-            for (int t = 0; t <= pos; t++) {
-                const uint8_t* k_head = k_cache + ((size_t)t * n_kv_heads + kv_h) * head_dim;
-                float dot = 0.0f;
-                for (int d = 0; d < head_dim; d++) {
-                    dot += q_vec[d] * fp8_e4m3_to_float_host(k_head[d]);
-                }
-                dot *= scale;
-                scores[t] = dot;
-                if (dot > max_s) max_s = dot;
-            }
-
-            float sum_exp = 0.0f;
-            for (int t = 0; t <= pos; t++) {
-                float e = expf(scores[t] - max_s);
-                scores[t] = e;
-                sum_exp += e;
-            }
-            float inv_sum = 1.0f / (sum_exp + 1e-9f);
-
-            std::vector<float> out_f(head_dim, 0.0f);
-            for (int t = 0; t <= pos; t++) {
-                float w = scores[t] * inv_sum;
-                const uint8_t* v_head = v_cache + ((size_t)t * n_kv_heads + kv_h) * head_dim;
-                for (int d = 0; d < head_dim; d++) {
-                    out_f[d] += w * fp8_e4m3_to_float_host(v_head[d]);
-                }
-            }
-
-            __nv_bfloat16* out_head = out + (size_t)m * n_q_heads * head_dim + qh * head_dim;
-            for (int d = 0; d < head_dim; d++) {
-                out_head[d] = __nv_bfloat16::from_float(out_f[d]);
-            }
-        });
-    }
-}
-
-void qwen2_gqa_decode_fp8_cuda(
-    __nv_bfloat16* out, const __nv_bfloat16* q, __nv_bfloat16* k, const __nv_bfloat16* v,
-    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
-    uint8_t* k_cache, uint8_t* v_cache,
-    int n_q_heads, int n_kv_heads, int head_dim, const int32_t* d_pos,
-    int pos_scalar, int max_seq_len, float rope_theta, float eps, const int32_t* d_mrope_pos,
-    cudaStream_t stream)
-{
-    qwen2_gqa_decode_fp8_batch_cuda(
-        out, q, k, v, q_norm_w, k_norm_w,
-        k_cache, v_cache, n_q_heads, n_kv_heads, head_dim,
-        d_pos, pos_scalar, 1, max_seq_len, rope_theta, eps, d_mrope_pos, stream);
-}
-
-// ── Additional Helpers ──────────────────────────────────────────────────────
-
-void increment_i32_cuda(int32_t* ptr, int inc, cudaStream_t stream) {
-    (void)stream;
-    if (ptr) *ptr += inc;
-}
-
-void accumulate_expert_freq_cuda(
-    uint32_t* expert_counts, int32_t* step_topk, const int32_t* topk_idx,
-    const int32_t* track_flag, int layer_id, int stride, int n_experts, int top_k, cudaStream_t stream)
-{
-    (void)stream;
-    if (track_flag && *track_flag == 0) return;
-    for (int k = 0; k < top_k; k++) {
-        int idx = topk_idx[k];
-        if (idx >= 0 && idx < n_experts) {
-            expert_counts[(size_t)layer_id * stride + idx]++;
-            if (step_topk) step_topk[layer_id * top_k + k] = idx;
-        }
-    }
-}
+// ── qwen2_gqa_decode_fp8* & Additional Helpers -> moved to metal_kernels_imported.inl ──
 
 void accumulate_expert_imatrix_cuda(
     float* gate_accum, float* down_accum, uint32_t* expert_counts,
@@ -3210,77 +3026,6 @@ void init_batch_cuda(cudaStream_t stream) {
     metal_init();
 }
 
-void store_kv_device_pos_cuda(
-    __nv_bfloat16* kv_cache, const __nv_bfloat16* kv_val,
-    const int32_t* d_position, int window, int head_dim, cudaStream_t stream)
-{
-    (void)stream;
-    int pos = d_position ? *d_position : 0;
-    int slot = pos % window;
-    std::memcpy(kv_cache + slot * head_dim, kv_val, head_dim * sizeof(__nv_bfloat16));
-}
-
-void mla_attention_fused_cuda(
-    const __nv_bfloat16* raw_q, const __nv_bfloat16* raw_kv, const __nv_bfloat16* comp_kv,
-    const float* attn_sink, __nv_bfloat16* out, const int32_t* d_position,
-    const int32_t* d_comp_count, const float* freq_table, int max_cache_len,
-    int head_dim, int rope_dim, float scale, float q_norm_eps,
-    const uint8_t* comp_mask, int window, cudaStream_t stream)
-{
-    (void)raw_q; (void)raw_kv; (void)comp_kv; (void)attn_sink; (void)out; (void)d_position;
-    (void)d_comp_count; (void)freq_table; (void)max_cache_len; (void)head_dim; (void)rope_dim;
-    (void)scale; (void)q_norm_eps; (void)comp_mask; (void)window; (void)stream;
-}
-
-void compressor_device_step_cuda(
-    const int32_t* d_position, int32_t* d_comp_count, const float* proj_kv,
-    const float* proj_gate, float* comp_kv_state, float* comp_score_state,
-    const float* comp_ape, const __nv_bfloat16* comp_norm, __nv_bfloat16* comp_kv_cache,
-    const float* rope_freqs_compressed, int ratio, int head_dim, int rope_dim,
-    float rms_norm_eps, const float* idx_proj_kv, const float* idx_proj_gate,
-    float* idx_kv_state, float* idx_score_state, const float* idx_ape,
-    const __nv_bfloat16* idx_norm, __nv_bfloat16* idx_comp_kv_cache, int max_comp,
-    cudaStream_t stream, const __nv_bfloat16* idx_wk)
-{
-    (void)d_position; (void)d_comp_count; (void)proj_kv; (void)proj_gate; (void)comp_kv_state;
-    (void)comp_score_state; (void)comp_ape; (void)comp_norm; (void)comp_kv_cache;
-    (void)rope_freqs_compressed; (void)ratio; (void)head_dim; (void)rope_dim; (void)rms_norm_eps;
-    (void)idx_proj_kv; (void)idx_proj_gate; (void)idx_kv_state; (void)idx_score_state;
-    (void)idx_ape; (void)idx_norm; (void)idx_comp_kv_cache; (void)max_comp; (void)stream;
-    (void)idx_wk;
-    if (d_comp_count && d_position) {
-        int pos = *d_position;
-        int comp_idx = pos / ratio;
-        int next_count = comp_idx + 1;
-        if (max_comp > 0 && next_count > max_comp) next_count = max_comp;
-        *d_comp_count = next_count;
-    }
-}
-
-void rope_device_pos_cuda(
-    __nv_bfloat16* x, int n_vectors, int head_dim, int rope_dim,
-    const int32_t* d_position, const float* freq_table, bool inverse, cudaStream_t stream)
-{
-    int pos = d_position ? *d_position : 0;
-    rope_cuda(x, n_vectors, head_dim, rope_dim, pos, freq_table, inverse, stream);
-}
-
-void embedding_broadcast_device_id_cuda(
-    __nv_bfloat16* hidden, __nv_bfloat16* hc_state,
-    const __nv_bfloat16* table, const int32_t* d_token_id, int dim, int hc, cudaStream_t stream)
-{
-    int tok = d_token_id ? *d_token_id : 0;
-    embedding_broadcast_cuda(hidden, hc_state, table, tok, dim, hc, stream);
-}
-
-void embedding_broadcast_batch_cuda(
-    __nv_bfloat16* hidden, __nv_bfloat16* hc_state, const __nv_bfloat16* table,
-    const int32_t* d_token_ids, int dim, int hc, int M, cudaStream_t stream)
-{
-    for (int m = 0; m < M; m++) {
-        embedding_broadcast_cuda(hidden + m * dim, hc_state + m * hc * dim, table, d_token_ids[m], dim, hc, stream);
-    }
-}
 
 void embedding_int4_cuda(
     __nv_bfloat16* out, const uint8_t* weight, const __nv_bfloat16* scale,
@@ -3356,47 +3101,8 @@ void embedding_int4_cuda(
     s->end_encoder_and_maybe_commit();
 }
 
-void embedding_int4_broadcast_device_id_cuda(
-    __nv_bfloat16* hidden, __nv_bfloat16* hc_state, const uint8_t* weight,
-    const __nv_bfloat16* scale, const int32_t* d_token_id, int dim, int hc, cudaStream_t stream)
-{
-    int tok = d_token_id ? *d_token_id : 0;
-    embedding_int4_cuda(hidden, weight, scale, &tok, 1, dim, stream);
-    for (int h = 0; h < hc; h++) {
-        std::memcpy(hc_state + h * dim, hidden, dim * sizeof(__nv_bfloat16));
-    }
-}
+// ── Stub Fallbacks for Unused Sparse / INT2 Routines ────────────────────────
 
-void embedding_fp4_cuda(
-    __nv_bfloat16* out, const uint8_t* weight, const uint8_t* scale,
-    const int32_t* ids, int seq_len, int dim, cudaStream_t stream)
-{
-    (void)out; (void)weight; (void)scale; (void)ids; (void)seq_len; (void)dim; (void)stream;
-}
-
-// ── Stub Fallbacks for Quantization / Advanced Blackwell Routines ───────────
-
-void fp8_dequant_cuda(__nv_bfloat16* out, const uint8_t* weight, const uint8_t* scale, int rows, int cols, int block_size, cudaStream_t stream) {
-    (void)out; (void)weight; (void)scale; (void)rows; (void)cols; (void)block_size; (void)stream;
-}
-void gemv_fp8_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* weight, const uint8_t* scale, int rows, int cols, int block_size, cudaStream_t stream) {
-    (void)out; (void)vec; (void)weight; (void)scale; (void)rows; (void)cols; (void)block_size; (void)stream;
-}
-void gemv_fp8_grouped_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* weight, const uint8_t* scale, int rows, int cols, int groups, int block_size, cudaStream_t stream) {
-    (void)out; (void)vec; (void)weight; (void)scale; (void)rows; (void)cols; (void)groups; (void)block_size; (void)stream;
-}
-void gemv_fp8_grouped_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* weight, const uint8_t* scale, int rows, int cols, int groups, int block_size, int M, cudaStream_t stream) {
-    (void)out; (void)vec; (void)weight; (void)scale; (void)rows; (void)cols; (void)groups; (void)block_size; (void)M; (void)stream;
-}
-void gemv_hc_pre_norm_cuda(float* mixes, const __nv_bfloat16* hc_state, const float* hc_fn, int mix_size, int hc_dim, float eps, cudaStream_t stream) {
-    (void)mixes; (void)hc_state; (void)hc_fn; (void)mix_size; (void)hc_dim; (void)eps; (void)stream;
-}
-void gemv_hc_pre_norm_batch_cuda(float* mixes, const __nv_bfloat16* hc_state, const float* hc_fn, int M, int mix_size, int hc_dim, float eps, cudaStream_t stream) {
-    (void)mixes; (void)hc_state; (void)hc_fn; (void)M; (void)mix_size; (void)hc_dim; (void)eps; (void)stream;
-}
-void fp4_dequant_cuda(__nv_bfloat16* out, const uint8_t* weight, const uint8_t* scale, int rows, int cols_packed, int scale_cols, cudaStream_t stream) {
-    (void)out; (void)weight; (void)scale; (void)rows; (void)cols_packed; (void)scale_cols; (void)stream;
-}
 void int2_dequant_cuda(__nv_bfloat16* out, const uint8_t* weight, const __nv_bfloat16* scale_min, int rows, int cols_packed, int block_size, cudaStream_t stream) {
     (void)out; (void)weight; (void)scale_min; (void)rows; (void)cols_packed; (void)block_size; (void)stream;
 }
@@ -3405,9 +3111,6 @@ void gemv_int2_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t*
 }
 void gemm_int2_cuda(__nv_bfloat16* out, const __nv_bfloat16* A, const uint8_t* weight, const __nv_bfloat16* scale_min, int M, int N, int K_packed, int block_size, cudaStream_t stream) {
     (void)out; (void)A; (void)weight; (void)scale_min; (void)M; (void)N; (void)K_packed; (void)block_size; (void)stream;
-}
-void gemv_int4_grouped_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* A, const uint8_t* weight, const __nv_bfloat16* scale, int N, int K, int num_heads, int M, cudaStream_t stream) {
-    gemm_int4_batch_cuda(out, A, weight, scale, N, K, M, stream);
 }
 void gemv_sparse_nvfp4_cuda(
     __nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* weight,
@@ -3420,64 +3123,6 @@ void gemv_sparse_nvfp4_swiglu_fused_cuda(
     const uint8_t* up_meta, const uint8_t* up_scale, int N, int K, float swiglu_limit, cudaStream_t stream) {
     (void)out; (void)vec; (void)gate_weight; (void)gate_meta; (void)gate_scale;
     (void)up_weight; (void)up_meta; (void)up_scale; (void)N; (void)K; (void)swiglu_limit; (void)stream;
-}
-void gemv_mixed_moe_swiglu_fused_batch_cuda(
-    __nv_bfloat16* gate_buf, const __nv_bfloat16* vec,
-    int w1_cold_offset, int w3_cold_offset, int N, int K, float swiglu_limit,
-    const int32_t* topk_ids, const void* const* flat_expert_ptrs,
-    const uint8_t* expert_type_map, int layer_id, int n_experts, int M, cudaStream_t stream) {
-    (void)gate_buf; (void)vec; (void)w1_cold_offset; (void)w3_cold_offset;
-    (void)N; (void)K; (void)swiglu_limit; (void)topk_ids; (void)flat_expert_ptrs;
-    (void)expert_type_map; (void)layer_id; (void)n_experts; (void)M; (void)stream;
-}
-void gemv_mixed_moe_down_batch_cuda(
-    __nv_bfloat16* down_buf, const __nv_bfloat16* gate_buf,
-    const int32_t* topk_ids, const void* const* flat_expert_ptrs,
-    const uint8_t* expert_type_map, int layer_id, int n_experts,
-    int w2_cold_offset, int N, int K, int M, cudaStream_t stream) {
-    (void)down_buf; (void)gate_buf; (void)topk_ids; (void)flat_expert_ptrs;
-    (void)expert_type_map; (void)layer_id; (void)n_experts; (void)w2_cold_offset;
-    (void)N; (void)K; (void)M; (void)stream;
-}
-void dequant_int3_block_cuda(
-    __nv_bfloat16* out, const uint8_t* weight, const __nv_bfloat16* scale,
-    int N, int K, int block_size, cudaStream_t stream)
-{
-    (void)block_size; (void)stream;
-    int blocks_per_row = K / 32;
-    dispatch_apply(N, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t r) {
-        const uint8_t* row_w = weight + (size_t)r * ((size_t)K * 3 / 8);
-        const __nv_bfloat16* row_s = scale + r * blocks_per_row;
-        __nv_bfloat16* row_out = out + r * K;
-        for (int b = 0; b < blocks_per_row; b++) {
-            float s = row_s[b].to_float();
-            const uint8_t* blk_w = row_w + b * 12;
-            int out_idx = b * 32;
-            for (int i = 0; i < 4; i++) {
-                uint8_t b0 = blk_w[i * 3 + 0];
-                uint8_t b1 = blk_w[i * 3 + 1];
-                uint8_t b2 = blk_w[i * 3 + 2];
-
-                float w0 = ((float)(b0 & 0x07) - 4.0f) * s;
-                float w1 = ((float)((b0 >> 3) & 0x07) - 4.0f) * s;
-                float w2 = ((float)((b0 >> 6) | ((b1 & 0x01) << 2)) - 4.0f) * s;
-                float w3 = ((float)((b1 >> 1) & 0x07) - 4.0f) * s;
-                float w4 = ((float)((b1 >> 4) & 0x07) - 4.0f) * s;
-                float w5 = ((float)((b1 >> 7) | ((b2 & 0x03) << 1)) - 4.0f) * s;
-                float w6 = ((float)((b2 >> 2) & 0x07) - 4.0f) * s;
-                float w7 = ((float)((b2 >> 5) & 0x07) - 4.0f) * s;
-
-                row_out[out_idx + i * 8 + 0] = __nv_bfloat16::from_float(w0);
-                row_out[out_idx + i * 8 + 1] = __nv_bfloat16::from_float(w1);
-                row_out[out_idx + i * 8 + 2] = __nv_bfloat16::from_float(w2);
-                row_out[out_idx + i * 8 + 3] = __nv_bfloat16::from_float(w3);
-                row_out[out_idx + i * 8 + 4] = __nv_bfloat16::from_float(w4);
-                row_out[out_idx + i * 8 + 5] = __nv_bfloat16::from_float(w5);
-                row_out[out_idx + i * 8 + 6] = __nv_bfloat16::from_float(w6);
-                row_out[out_idx + i * 8 + 7] = __nv_bfloat16::from_float(w7);
-            }
-        }
-    });
 }
 
 void gemv_int3_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* weight, const __nv_bfloat16* scale, int N, int K, cudaStream_t stream) {
@@ -3874,77 +3519,6 @@ void gemm_int3_swiglu_fused_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* 
     [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     s->end_encoder_and_maybe_commit();
 }
-void gemv_fp4_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* weight, const uint8_t* scale, int N, int K, cudaStream_t stream) {
-    (void)out; (void)vec; (void)weight; (void)scale; (void)N; (void)K; (void)stream;
-}
-void gemv_fp4_residual_cuda(__nv_bfloat16* inout, const __nv_bfloat16* vec, const uint8_t* weight, const uint8_t* scale, int N, int K, cudaStream_t stream) {
-    (void)inout; (void)vec; (void)weight; (void)scale; (void)N; (void)K; (void)stream;
-}
-void gemv_fp4_f32_cuda(float* out, const __nv_bfloat16* vec, const uint8_t* weight, const uint8_t* scale, int N, int K, cudaStream_t stream) {
-    (void)out; (void)vec; (void)weight; (void)scale; (void)N; (void)K; (void)stream;
-}
-void gemv_fp4_swiglu_fused_cuda(__nv_bfloat16* out, const __nv_bfloat16* vec, const uint8_t* gate_weight, const uint8_t* gate_scale, const uint8_t* up_weight, const uint8_t* up_scale, int N, int K, float swiglu_limit, cudaStream_t stream) {
-    (void)out; (void)vec; (void)gate_weight; (void)gate_scale; (void)up_weight; (void)up_scale; (void)N; (void)K; (void)swiglu_limit; (void)stream;
-}
-void gemm_fp4_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* A, const uint8_t* weight, const uint8_t* scale, int N, int K, int M, cudaStream_t stream) {
-    (void)out; (void)A; (void)weight; (void)scale; (void)N; (void)K; (void)M; (void)stream;
-}
-void gemm_fp4_f32_batch_cuda(float* out, const __nv_bfloat16* A, const uint8_t* weight, const uint8_t* scale, int N, int K, int M, cudaStream_t stream) {
-    (void)out; (void)A; (void)weight; (void)scale; (void)N; (void)K; (void)M; (void)stream;
-}
-void gemm_fp4_residual_batch_cuda(__nv_bfloat16* inout, const __nv_bfloat16* A, const uint8_t* weight, const uint8_t* scale, int N, int K, int M, cudaStream_t stream) {
-    (void)inout; (void)A; (void)weight; (void)scale; (void)N; (void)K; (void)M; (void)stream;
-}
-void gemm_fp4_swiglu_fused_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* A, const uint8_t* gate_weight, const uint8_t* gate_scale, const uint8_t* up_weight, const uint8_t* up_scale, int N, int K, int M, float swiglu_limit, cudaStream_t stream) {
-    (void)out; (void)A; (void)gate_weight; (void)gate_scale; (void)up_weight; (void)up_scale; (void)N; (void)K; (void)M; (void)swiglu_limit; (void)stream;
-}
-void gemm_fp4_blackwell_tensorcore_cuda(
-    __nv_bfloat16* out, const uint8_t* A_fp4, const uint8_t* A_scale,
-    const uint8_t* weight, const uint8_t* scale, int N, int K, int M, cudaStream_t stream) {
-    (void)out; (void)A_fp4; (void)A_scale; (void)weight; (void)scale; (void)N; (void)K; (void)M; (void)stream;
-}
-void gemm_fp4_residual_blackwell_tensorcore_cuda(
-    __nv_bfloat16* inout, const uint8_t* A_fp4, const uint8_t* A_scale,
-    const uint8_t* weight, const uint8_t* scale, int N, int K, int M, cudaStream_t stream) {
-    (void)inout; (void)A_fp4; (void)A_scale; (void)weight; (void)scale; (void)N; (void)K; (void)M; (void)stream;
-}
-void gemm_fp4_f32_blackwell_tensorcore_cuda(
-    float* out, const uint8_t* A_fp4, const uint8_t* A_scale,
-    const uint8_t* weight, const uint8_t* scale, int N, int K, int M, cudaStream_t stream) {
-    (void)out; (void)A_fp4; (void)A_scale; (void)weight; (void)scale; (void)N; (void)K; (void)M; (void)stream;
-}
-void gemm_fp4_swiglu_blackwell_tensorcore_cuda(
-    __nv_bfloat16* out, const uint8_t* A_fp4, const uint8_t* A_scale,
-    const uint8_t* gate_weight, const uint8_t* gate_scale, const uint8_t* up_weight, const uint8_t* up_scale,
-    int N, int K, int M, float swiglu_limit, cudaStream_t stream) {
-    (void)out; (void)A_fp4; (void)A_scale; (void)gate_weight; (void)gate_scale; (void)up_weight; (void)up_scale;
-    (void)N; (void)K; (void)M; (void)swiglu_limit; (void)stream;
-}
-void quantize_bf16_to_fp4_e2m1_cuda(uint8_t* out_packed, uint8_t* out_scale, const __nv_bfloat16* in_bf16, int N, int K, cudaStream_t stream) {
-    (void)out_packed; (void)out_scale; (void)in_bf16; (void)N; (void)K; (void)stream;
-}
-void dequant_int4_block_cuda(__nv_bfloat16* out, const uint8_t* weight, const __nv_bfloat16* scale, int N, int K, int block_size, cudaStream_t stream) {
-    (void)stream;
-    int num_blocks = K / block_size;
-    for (int r = 0; r < N; r++) {
-        const uint8_t* row_w = weight + r * (K / 2);
-        const __nv_bfloat16* row_s = scale + r * num_blocks;
-        __nv_bfloat16* row_out = out + r * K;
-        for (int b = 0; b < num_blocks; b++) {
-            float s = row_s[b].to_float();
-            int w_off = b * 16;
-            int a_off = b * 32;
-            for (int i = 0; i < 16; i++) {
-                uint8_t byte_val = row_w[w_off + i];
-                float q0 = (float(byte_val & 0x0F) - 8.0f) * s;
-                float q1 = (float(byte_val >> 4) - 8.0f) * s;
-                row_out[a_off + i * 2] = __nv_bfloat16::from_float(q0);
-                row_out[a_off + i * 2 + 1] = __nv_bfloat16::from_float(q1);
-            }
-        }
-    }
-}
-
 void apply_repetition_penalty_cuda(float* logits, const int32_t* history_tokens, int num_history, float penalty, cudaStream_t stream) {
     if (penalty == 1.0f || !logits || !history_tokens || num_history <= 0) return;
     metal_stream_synchronize(stream);
@@ -3957,34 +3531,7 @@ void apply_repetition_penalty_cuda(float* logits, const int32_t* history_tokens,
         }
     }
 }
-void hc_split_sinkhorn_cuda(float* pre, float* post, float* comb, const float* mixes, const float* scale, const float* base, int hc_mult, int sinkhorn_iters, float eps, cudaStream_t stream) {
-    (void)pre; (void)post; (void)comb; (void)mixes; (void)scale; (void)base; (void)hc_mult; (void)sinkhorn_iters; (void)eps; (void)stream;
-}
-void hc_split_sinkhorn_batch_cuda(float* pre, float* post, float* comb, const float* mixes, const float* scale, const float* base, int M, int hc_mult, int sinkhorn_iters, float eps, cudaStream_t stream) {
-    (void)pre; (void)post; (void)comb; (void)mixes; (void)scale; (void)base; (void)M; (void)hc_mult; (void)sinkhorn_iters; (void)eps; (void)stream;
-}
-void hc_pre_weighted_add_cuda(__nv_bfloat16* hidden, const __nv_bfloat16* hc_state, const float* pre_weights, int dim, int hc, cudaStream_t stream) {
-    (void)hidden; (void)hc_state; (void)pre_weights; (void)dim; (void)hc; (void)stream;
-}
-void hc_pre_weighted_add_norm_cuda(__nv_bfloat16* out, const __nv_bfloat16* hc_state, const float* pre_weights, const __nv_bfloat16* norm_weight, int dim, int hc, float eps, cudaStream_t stream) {
-    (void)out; (void)hc_state; (void)pre_weights; (void)norm_weight; (void)dim; (void)hc; (void)eps; (void)stream;
-}
-void hc_pre_weighted_add_norm_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* hc_state, const float* pre_weights, const __nv_bfloat16* norm_weight, int M, int dim, int hc, float eps, cudaStream_t stream) {
-    (void)out; (void)hc_state; (void)pre_weights; (void)norm_weight; (void)M; (void)dim; (void)hc; (void)eps; (void)stream;
-}
-void hc_post_update_cuda(__nv_bfloat16* hc_state, const __nv_bfloat16* hidden, const __nv_bfloat16* hc_residual, const float* post_weights, const float* comb_weights, int dim, int hc, cudaStream_t stream) {
-    (void)hc_state; (void)hidden; (void)hc_residual; (void)post_weights; (void)comb_weights; (void)dim; (void)hc; (void)stream;
-}
-void hc_post_update_batch_cuda(__nv_bfloat16* hc_state, const __nv_bfloat16* hidden, const __nv_bfloat16* hc_residual, const float* post_weights, const float* comb_weights, int dim, int hc, int M, cudaStream_t stream) {
-    (void)hc_state; (void)hidden; (void)hc_residual; (void)post_weights; (void)comb_weights; (void)dim; (void)hc; (void)M; (void)stream;
-}
-void hc_head_reduce_cuda(__nv_bfloat16* hidden, const __nv_bfloat16* hc_state, const float* mixes, const float* scale, const float* base, int dim, int hc, cudaStream_t stream) {
-    (void)hidden; (void)hc_state; (void)mixes; (void)scale; (void)base; (void)dim; (void)hc; (void)stream;
-}
-void indexer_score_and_mask_cuda(uint8_t* out_mask, float* out_scores, const __nv_bfloat16* index_comp, const __nv_bfloat16* q, const float* weights, const int32_t* d_comp_count, int max_comp_entries, int top_k, cudaStream_t stream) {
-    (void)out_mask; (void)out_scores; (void)index_comp; (void)q; (void)weights; (void)d_comp_count; (void)max_comp_entries; (void)top_k; (void)stream;
-}
-
+// hc_head_reduce_cuda -> moved to metal_kernels_imported.inl
 
 // ── Additional Activations Support ──────────────────────────────────────────
 
@@ -3997,11 +3544,11 @@ void populate_active_expert_ptrs_cuda(
     int layer_id, int n_experts, int top_k,
     cudaStream_t stream)
 {
-    (void)stream;
     if (!active_ptrs || !topk_ids || !flat_expert_ptrs) return;
+    metal_stream_synchronize(stream);
     for (int k = 0; k < top_k; k++) {
         int eid = topk_ids[k];
-        active_ptrs[k] = flat_expert_ptrs[layer_id * n_experts + eid];
+        active_ptrs[k] = (eid >= 0 && eid < n_experts) ? flat_expert_ptrs[layer_id * n_experts + eid] : nullptr;
     }
 }
 
@@ -4014,7 +3561,7 @@ void combine_kv_cuda(
     int head_dim,
     cudaStream_t stream)
 {
-    (void)stream;
+    metal_stream_synchronize(stream);
     if (out && raw_kv && raw_len > 0) {
         std::memcpy(out, raw_kv, (size_t)raw_len * head_dim * sizeof(__nv_bfloat16));
     }
@@ -4046,16 +3593,6 @@ void mla_attention_cuda(
     cudaStream_t stream)
 {
     (void)q; (void)kv; (void)attn_sink; (void)out; (void)n_heads; (void)cache_len; (void)head_dim; (void)scale; (void)stream;
-}
-
-void quantize_bf16_to_int4_symmetric_cuda(
-    uint8_t* out_packed,
-    __nv_bfloat16* out_scale,
-    const __nv_bfloat16* in_bf16,
-    int N, int K,
-    cudaStream_t stream)
-{
-    (void)out_packed; (void)out_scale; (void)in_bf16; (void)N; (void)K; (void)stream;
 }
 
 // ── Metal Speculative Tree Attention Support (Apple Silicon) ───────────────────
@@ -4191,63 +3728,6 @@ void qwen_gqa_decode_tree_fp8_batch_cuda(
 }
 
 #include "metal_kernels_imported.inl"
-// ════════════════════════════════════════════════════════════════════════════════
-//  Link-Time Compilation Stubs for Unported CUDA-Only Model Families on Metal
-//  (Keeps macOS target 100% buildable while Qwen4-35B Metal kernels are ported)
-// ════════════════════════════════════════════════════════════════════════════════
+#include "metal_qf4.inl"
+#include "metal_qwen4_exp.inl"
 
-static void metal_unported_warn_once(const char* family) {
-    static std::mutex m;
-    static std::unordered_set<std::string> seen;
-    std::lock_guard<std::mutex> lk(m);
-    if (seen.insert(family).second) {
-        std::cerr << "[Metal] Error: Model family '" << family << "' GPU kernels are not yet ported to Apple Metal in this build.\n";
-    }
-}
-
-// ── qwen4_kernels.cuh (Qwen3.8-Flash-Next / qwen4exp) ────────────────────────
-size_t qwen4_ggml_row_bytes(int32_t, int64_t) { return 0; }
-const char* qwen4_ggml_type_name(int32_t) { return "unported_metal"; }
-size_t qwen4_q8_1_bytes(int64_t) { return 0; }
-void qwen4_quantize_q8_1_cuda(const float*, void*, int, cudaStream_t) { metal_unported_warn_once("qwen4exp"); }
-void qwen4_mmvq_cuda(int32_t, const void*, const void*, float*, int, int, cudaStream_t) {}
-void qwen4_bf16_gemv_cuda(const uint16_t*, const float*, float*, int, int, cudaStream_t) {}
-void qwen4_project_cuda(int32_t, const void*, const float*, const void*, float*, int, int, cudaStream_t) {}
-void qwen4_embed_to_hc_cuda(int32_t, const void*, int, float*, int, int, cudaStream_t) {}
-void qwen4_vec_to_hc_cuda(const float*, float*, int, int, cudaStream_t) {}
-void qwen4_bind_device_workspace_cuda(int, void*, void*, size_t) {}
-void qwen4_gr_read_cuda(float*, const float*, const uint16_t*, const uint16_t*, float*, float*, float, cudaStream_t, const uint16_t*, void*, const float*, bool, void*, bool) {}
-void qwen4_gr_write_cuda(float*, const float*, const uint16_t*, const float*, float*, float, cudaStream_t, bool) {}
-void qwen4_ple_iq4nl_dequant_cuda(const void*, float*, cudaStream_t, void*) {}
-void qwen4_ple_forward_cuda(float*, const float*, const float*, const float*, const void*, int32_t, const void*, int32_t, const uint16_t*, const float*, float*, float*, void*, float, cudaStream_t) {}
-void qwen4_gdn_decode_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*, const float*, const void*, int32_t, float*, float*, float*, float*, void*, float, cudaStream_t) {}
-void qwen4_qsa_decode_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const float*, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, uint16_t*, uint16_t*, float*, float*, float*, int, int, float*, float*, int32_t*, void*, float, cudaStream_t, const int32_t*, int) {}
-void qwen4_router_top10_cuda(const uint16_t*, const float*, float*, int32_t*, float*, cudaStream_t, const uint16_t*, int32_t*, float*) {}
-void qwen4_shared_expert_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint16_t*, float*, float*, void*, cudaStream_t) {}
-void qwen4_moe_decode_shexp_and_l1_cuda(const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint8_t*, const uint8_t* const*, size_t, size_t, size_t, int32_t, int32_t, int32_t, const int32_t*, float*, void*, cudaStream_t, const uint8_t* const*, uint8_t*, size_t) {}
-void qwen4_moe_decode_misses_cuda(const void*, const Qwen4ActiveExpertPtrs*, int, int32_t, int32_t, int32_t, float*, void*, cudaStream_t, uint8_t**) {}
-void qwen4_moe_accum_gr_write_cuda(float*, const float*, const float*, const float*, const float*, cudaStream_t, const float*, float*, float) {}
-void qwen4_routed_experts_range_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const Qwen4ActiveExpertPtrs*, const int32_t*, const float*, int, int, bool, float*, float*, void*, cudaStream_t, const float*) {}
-void qwen4_routed_experts_batch10_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const Qwen4ActiveExpertPtrs*, const int32_t*, const float*, float*, float*, void*, cudaStream_t) {}
-void qwen4_quantize_q8_1_batchM_cuda(const float*, void*, int, int, cudaStream_t) {}
-void qwen4_project_batchM_cuda(int32_t, const void*, const float*, const void*, float*, int, int, int, cudaStream_t, bool) {}
-void qwen4_embed_to_hc_batchM_cuda(int32_t, const void*, const int32_t*, int, float*, int, int, cudaStream_t) {}
-void qwen4_ple_forward_batchM_cuda(float*, const float*, const float*, const float*, const void*, int32_t, const void*, int32_t, const uint16_t*, const void*, float*, float*, int, float*, void*, float, cudaStream_t, float*, float*) {}
-void qwen4_gr_read_batchM_cuda(float*, const float*, const uint16_t*, const uint16_t*, float*, int, float*, float, cudaStream_t, const uint16_t*, void*, const float*, bool) {}
-void qwen4_gr_write_batchM_cuda(float*, const float*, int, cudaStream_t) {}
-void qwen4_gdn_prefill_batchM_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*, const float*, const void*, int32_t, float*, float*, int, float*, float*, void*, float, cudaStream_t, float*, float*, float*, float*, float*, float*) {}
-void qwen4_qsa_prefill_batchM_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const float*, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, uint16_t*, uint16_t*, float*, float*, float*, int, int, int, float*, float*, int32_t*, void*, float, cudaStream_t, float*, float*) {}
-void qwen4_router_top10_batchM_cuda(const uint16_t*, const float*, int, float*, int32_t*, float*, cudaStream_t, int32_t*, float*, const void*, void*) {}
-void qwen4_shared_expert_batchM_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint16_t*, int, float*, float*, void*, cudaStream_t) {}
-void qwen4_routed_experts_resident_batchM_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const int32_t*, const float*, int, float*, float*, void*, cudaStream_t) {}
-void qwen4_routed_experts_l1_hits_batchM_cuda(const void*, const uint8_t* const*, size_t, size_t, int32_t, int32_t, int32_t, const int32_t*, const float*, int, float*, float*, cudaStream_t, const uint8_t* const*, int, int, uint8_t*, size_t, size_t) {}
-void qwen4_routed_experts_tasks_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const void* const*, const void* const*, const void* const*, const Qwen4MoETileTask*, const int32_t*, int, float*, void*, cudaStream_t, int) {}
-void qwen4_argmax_f32_cuda(const float*, int, int, int, int32_t*, cudaStream_t, int) {}
-void qwen4_capture_dflash_tap_cuda(const float*, uint16_t*, int, int, cudaStream_t) {}
-void qwen4_rollback_spec_state_cuda(bool, float*, const float*, const float*, float* const*, const float*, const float*, float* const*, const float*, const float*, const float*, const float*, float* const*, const float*, const float*, int, int, cudaStream_t) {}
-void qwen4_spec_topk64_lse_batchM_cuda(const float*, int, int, int, int, int, int, float*, float*, int32_t*, float*, float*, float, cudaStream_t) {}
-void qwen4_dflash2_append_kv_cuda(const uint16_t*, int, int, const void*, const float*, const Qwen4DFlash2LayerDevice*, float*, void*, float, cudaStream_t) {}
-void qwen4_add_mapped_batchM_cuda(float*, const float*, int, cudaStream_t) {}
-void qwen4_dflash2_propose_block_cuda(int32_t, const void*, const void*, int, int, const Qwen4DFlash2LayerDevice*, const float*, int32_t, const void*, int, const void*, const void*, const void*, float, float, float, float, int, bool, const float*, float*, float*, void*, int32_t*, int32_t*, int32_t*, float*, float, cudaStream_t) {}
-
-// ── activations.cuh (Nemotron NVFP4/Mamba2 & DeepSeek-V4.1 CUDA-only ops) ─────

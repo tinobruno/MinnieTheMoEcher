@@ -80,40 +80,6 @@ struct Qf4MoETileTask {
     float   tok_w[QF4_MOE_TILE_M];
 };
 
-#if defined(__APPLE__)
-
-// Clean compilation stubs for macOS Metal targets (RULES.md Rule #7)
-inline size_t qf4_ggml_row_bytes(int32_t, int64_t) { return 0; }
-inline const char* qf4_ggml_type_name(int32_t) { return "stub"; }
-inline size_t qf4_q8_1_bytes(int64_t) { return 0; }
-inline void qf4_bind_workspace_cuda(int, void*, void*, size_t) {}
-inline void qf4_dequant_to_bf16_cuda(int32_t, const void*, uint16_t*, int, int, cudaStream_t = 0) {}
-inline void qf4_quantize_q8_1_cuda(const float*, void*, int, cudaStream_t = 0) {}
-inline void qf4_project_cuda(int32_t, const void*, const float*, const void*, float*, int, int, cudaStream_t = 0) {}
-inline void qf4_project_batchM_cuda(int32_t, const void*, const float*, const void*, float*, int, int, int, cudaStream_t = 0) {}
-inline void qf4_embed_to_hc_batchM_cuda(int32_t, const void*, size_t, const int32_t*, const uint16_t*, int, int, float*, int, int, int, cudaStream_t = 0) {}
-inline void qf4_hc_read_batchM_cuda(const Qf4Dims&, const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*, float*, void*, float*, float*, int, float, cudaStream_t = 0) {}
-inline void qf4_hc_write_batchM_cuda(const Qf4Dims&, float*, const float*, const float*, int, cudaStream_t = 0, const float* = nullptr) {}
-inline void qf4_ple_dequant_batchM_cuda(int32_t, const void*, size_t, int, int, float*, void*, int, cudaStream_t = 0) {}
-inline void qf4_ple_forward_batchM_cuda(const Qf4Dims&, float*, const float*, const float*, const float*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const void*, float*, float*, int, float, cudaStream_t = 0, float* = nullptr) {}
-inline void qf4_gdn_forward_batchM_cuda(const Qf4Dims&, const float*, const void*, const void*, int32_t, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*, const float*, const void*, int32_t, float*, float*, float*, float*, void*, int, float, cudaStream_t = 0, float* = nullptr, float* = nullptr) {}
-inline void qf4_qsa_forward_batchM_cuda(const Qf4Dims&, const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const float*, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, uint16_t*, uint16_t*, float*, float*, int, const int32_t*, int, int, float*, float*, int32_t*, void*, float, cudaStream_t = 0, float* = nullptr) {}
-inline void qf4_router_topk_batchM_cuda(const Qf4Dims&, const void*, int32_t, const void*, int32_t, const float*, float*, int32_t*, float*, float*, int, cudaStream_t = 0, uint32_t* = nullptr) {}
-inline void qf4_moe_shexp_and_l1_decode_cuda(const Qf4Dims&, const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint8_t*, const uint8_t* const*, size_t, size_t, size_t, int32_t, int32_t, int32_t, const int32_t*, float*, void*, cudaStream_t = 0, bool = false) {}
-inline void qf4_moe_misses_decode_cuda(const Qf4Dims&, const float*, const void*, const Qf4ActiveExpertPtrs*, int, int32_t, int32_t, int32_t, float*, void*, cudaStream_t = 0, bool = false) {}
-inline void qf4_moe_accum_hc_write_decode_cuda(const Qf4Dims&, float*, const float*, const float*, const float*, const float*, const float*, cudaStream_t = 0) {}
-inline void qf4_moe_prefill_batchM_cuda(const Qf4Dims&, const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const uint8_t* const*, const Qf4PrefillTask*, int, size_t, size_t, int32_t, int32_t, int32_t, int, float*, float*, void*, cudaStream_t = 0) {}
-inline void qf4_moe_shexp_prefill_batchM_cuda(const Qf4Dims&, const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, int, float*, float*, void*, cudaStream_t = 0) {}
-inline void qf4_moe_grouped_tiles_cuda(const Qf4Dims&, const float*, const void*, const uint8_t*, size_t, const uint8_t* const*, const Qf4MoETileTask*, int, size_t, size_t, int32_t, int32_t, int32_t, float*, void*, cudaStream_t = 0, const int32_t* = nullptr, bool = false) {}
-inline void qf4_moe_all_vram_smallM_cuda(const Qf4Dims&, float*, const float*, const void*, const float*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const uint8_t*, const uint8_t* const*, size_t, size_t, size_t, int32_t, int32_t, int32_t, const int32_t*, const float*, int, Qf4MoETileTask*, int32_t*, float*, float*, void*, cudaStream_t = 0) {}
-inline void qf4_mtp_eh_proj_cuda(const Qf4Dims&, const float*, const float*, int32_t, const void*, int, const float*, const void*, int32_t, const void*, int32_t, float*, float*, void*, float, cudaStream_t = 0) {}
-inline void qf4_apply_presence_penalty_cuda(float*, const int32_t*, int, float, cudaStream_t = 0) {}
-inline void qf4_mask_logits_cuda(float*, int, int, int, int, int, int, cudaStream_t = 0) {}
-inline void qf4_masked_argmax_batchM_cuda(const float*, int, int, int, int, int, int, int, float*, int32_t*, cudaStream_t = 0) {}
-inline void qf4_accumulate_imatrix_cuda(const Qf4Dims&, const float*, const float*, const int32_t*, float*, float*, uint32_t*, cudaStream_t = 0) {}
-
-#else
-
 size_t qf4_ggml_row_bytes(int32_t ggml_type, int64_t n_cols);
 const char* qf4_ggml_type_name(int32_t ggml_type);
 size_t qf4_q8_1_bytes(int64_t n_cols);
@@ -496,8 +462,6 @@ void qf4_accumulate_imatrix_cuda(
     float* d_down_accum,
     uint32_t* d_expert_counts,
     cudaStream_t stream = 0);
-
-#endif // __APPLE__
 
 } // namespace qwen4
 } // namespace moecher

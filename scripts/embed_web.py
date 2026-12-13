@@ -178,10 +178,22 @@ inline std::string_view FAVICON_SVG() {{
         f"{len(vendor_entries)} vendor files = {vendor_total} B)"
     )
 
-    metal_src_path = os.path.join(base_dir, 'src', 'metal', 'kernels.metal')
-    if os.path.exists(metal_src_path):
+    metal_dir = os.path.join(base_dir, 'src', 'metal')
+    metal_files = ['kernels.metal', 'qf4_kernels.metal', 'imported_kernels.metal', 'qwen4_exp_kernels.metal']
+    combined_metal = b''
+    for mfn in metal_files:
+        mp = os.path.join(metal_dir, mfn)
+        if os.path.exists(mp):
+            with open(mp, 'rb') as mf_in:
+                combined_metal += mf_in.read() + b'\n'
+    if combined_metal:
         metal_out_path = os.path.join(base_dir, 'src', 'embedded_metal.hpp')
-        metal_bytes, metal_len = file_to_c_array(metal_src_path)
+        lines = []
+        for i in range(0, len(combined_metal), 64):
+            chunk = combined_metal[i:i + 64]
+            lines.append(','.join(str(b) for b in chunk))
+        metal_bytes = f'// {len(combined_metal)} bytes\n' + ',\n'.join(lines)
+        metal_len = len(combined_metal)
         metal_hdr = f'''#pragma once
 #include <string_view>
 #include <cstddef>

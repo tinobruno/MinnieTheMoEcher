@@ -1083,8 +1083,14 @@ bool load_qwen4_exp(
     }
 #endif
     const size_t max_unpinned_cap = 10240ULL * 1024 * 1024; // 10.00 GiB Unpinned RAM
+#if defined(__APPLE__)
+    // Unified Memory: L1 VRAM and host RAM share the same physical memory pool.
+    size_t pinned_budget   = 0;
+    size_t unpinned_budget = 0;
+#else
     size_t pinned_budget   = (dram_cache_gb < 0.0f) ? 0 : max_pinned_cap;
     size_t unpinned_budget = (dram_cache_gb < 0.0f) ? 0 : max_unpinned_cap;
+#endif
     if (dram_cache_gb > 0.0f) {
         size_t total_ram_budget = (size_t)(dram_cache_gb * 1024.0 * 1024.0 * 1024.0);
         pinned_budget   = std::min(total_ram_budget, max_pinned_cap);

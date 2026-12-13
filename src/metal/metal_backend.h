@@ -221,6 +221,7 @@ void metal_memset_async(void* ptr, int value, size_t bytes, cudaStream_t stream)
 cudaStream_t metal_stream_create();
 void metal_stream_destroy(cudaStream_t stream);
 void metal_stream_synchronize(cudaStream_t stream);
+void metal_device_synchronize();
 
 cudaEvent_t metal_event_create();
 void metal_event_destroy(cudaEvent_t event);
@@ -332,7 +333,7 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
 }
 
 inline cudaError_t cudaDeviceSynchronize() {
-    metal_stream_synchronize(0);
+    metal_device_synchronize();
     return cudaSuccess;
 }
 
@@ -484,17 +485,13 @@ enum cublasMath_t {
     CUBLAS_DEFAULT_MATH = 0
 };
 
-inline cublasStatus_t cublasCreate(cublasHandle_t* handle) {
-    *handle = (void*)0x1;
-    return CUBLAS_STATUS_SUCCESS;
-}
-inline cublasStatus_t cublasDestroy(cublasHandle_t handle) { (void)handle; return CUBLAS_STATUS_SUCCESS; }
-inline cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t stream) { (void)handle; (void)stream; return CUBLAS_STATUS_SUCCESS; }
-inline cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode) { (void)handle; (void)mode; return CUBLAS_STATUS_SUCCESS; }
-
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+cublasStatus_t metal_cublas_create(cublasHandle_t* handle);
+cublasStatus_t metal_cublas_destroy(cublasHandle_t handle);
+cublasStatus_t metal_cublas_set_stream(cublasHandle_t handle, cudaStream_t stream);
 
 cublasStatus_t metal_gemm_ex(
     cublasHandle_t handle,
@@ -526,6 +523,11 @@ cublasStatus_t metal_gemm_strided_batched_ex(
 #ifdef __cplusplus
 }
 #endif
+
+inline cublasStatus_t cublasCreate(cublasHandle_t* handle) { return metal_cublas_create(handle); }
+inline cublasStatus_t cublasDestroy(cublasHandle_t handle) { return metal_cublas_destroy(handle); }
+inline cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t stream) { return metal_cublas_set_stream(handle, stream); }
+inline cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode) { (void)handle; (void)mode; return CUBLAS_STATUS_SUCCESS; }
 
 inline cublasStatus_t cublasGemmStridedBatchedEx(
     cublasHandle_t handle,

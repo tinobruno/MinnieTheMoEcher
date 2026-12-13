@@ -790,12 +790,20 @@ bool load_qwen4_family(
     size_t l3_ssd_cnt            = 0;
 
     // Host RAM budgets for Tier 2 Pinned + Tier 2.5 Unpinned
+    // (On Apple Silicon Unified Memory, VRAM and System RAM share one physical pool already budgeted in l1_budget_dev)
+#if defined(__APPLE__)
+    const size_t default_pinned_budget   = 0;
+    const size_t default_unpinned_budget = 0;
+#else
+    const size_t default_pinned_budget   = (size_t)(8ULL * 1024 * 1024 * 1024);
+    const size_t default_unpinned_budget = (size_t)(16ULL * 1024 * 1024 * 1024);
+#endif
     size_t pinned_budget_bytes   = (dram_cache_gb > 0.0f)
         ? (size_t)((double)dram_cache_gb * 0.5 * 1024.0 * 1024.0 * 1024.0)
-        : (size_t)(8ULL * 1024 * 1024 * 1024);
+        : default_pinned_budget;
     size_t unpinned_budget_bytes = (dram_cache_gb > 0.0f)
         ? (size_t)((double)dram_cache_gb * 0.5 * 1024.0 * 1024.0 * 1024.0)
-        : (size_t)(16ULL * 1024 * 1024 * 1024);
+        : default_unpinned_budget;
     size_t pinned_used   = 0;
     size_t unpinned_used = 0;
 

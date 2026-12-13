@@ -2069,7 +2069,13 @@ public:
         size_t vram_free_after_dense;
         CUDA_CHECK(cudaMemGetInfo(&vram_free_after_dense, &vram_total));
         size_t total_experts_bytes = (size_t)expert_n_layers * expert_n_experts * expert_block_size;
+#if defined(__APPLE__)
+        size_t vram_reserve = cfg_.is_nemotron()
+            ? (1200ULL * 1024 * 1024)
+            : ((total_experts_bytes > vram_free_after_dense) ? (2560ULL * 1024 * 1024) : (2ULL * 1024 * 1024 * 1024));
+#else
         size_t vram_reserve = cfg_.is_nemotron() ? (600ULL * 1024 * 1024) : (4ULL * 1024 * 1024 * 1024); // reserve 600MB for Nemotron
+#endif
         size_t cache_budget = vram_free_after_dense > vram_reserve ? (vram_free_after_dense - vram_reserve) : vram_free_after_dense;
         
         if (max_vram_gb > 0.0f) {
@@ -2103,6 +2109,11 @@ public:
         if (dram_cache_gb < 0.0f) {
             dram_cache_budget = 0;
             LOG_INFO("[Memory] DRAM L2 cache disabled (--no-dram-cache): 0.0 GB DRAM offloading (Direct NVMe SSD Streaming mode)");
+#if defined(__APPLE__)
+        } else if (dram_cache_budget == 0) {
+            dram_cache_budget = 0;
+            LOG_INFO("[Memory] Apple Silicon Unified Memory: DRAM L2 duplicate cache set to 0.0 GB (VRAM L1 shares physical RAM)");
+#else
         } else if (dram_cache_budget == 0) {
             size_t avail = 0;
             size_t total_phys = 0;
@@ -2149,6 +2160,7 @@ public:
                              (double)os_reserve / (1024.0 * 1024.0 * 1024.0));
                 }
             }
+#endif
         }
         LOG_INFO("Expert L1 (VRAM) cache budget: %.1f GB", cache_budget / (1024.0 * 1024.0 * 1024.0));
         LOG_INFO("Expert L2 (DRAM) cache budget: %.1f GB", dram_cache_budget / (1024.0 * 1024.0 * 1024.0));

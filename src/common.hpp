@@ -405,6 +405,15 @@ static inline GpuCapabilities detect_gpu_capabilities(int device_id = 0) {
         caps.supports_fp4 = caps.is_blackwell_or_newer;
         caps.is_vram_constrained = (prop.totalGlobalMem <= 18ULL * 1024 * 1024 * 1024);
     }
+#else
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
+        caps.major = prop.major;
+        caps.minor = prop.minor;
+        caps.total_vram_bytes = prop.totalGlobalMem;
+        caps.device_name = prop.name;
+        caps.is_vram_constrained = (prop.totalGlobalMem <= 18ULL * 1024 * 1024 * 1024);
+    }
 #endif
     return caps;
 }
