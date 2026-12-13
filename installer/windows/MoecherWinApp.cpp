@@ -306,6 +306,7 @@ public:
 
     HardwareInfo hw_;
     fs::path exe_dir_;
+    fs::path runtime_cwd_dir_;
     fs::path app_support_dir_;
     fs::path models_dir_;
     fs::path default_workspace_dir_;
@@ -383,21 +384,33 @@ public:
 
         app_support_dir_       = local_app / "MinnieTheMoEcher";
         webview_data_dir_      = app_support_dir_ / "WebView2Data";
-        default_workspace_dir_ = app_support_dir_ / "workspace";
-        workspace_dir_         = default_workspace_dir_;
         logs_dir_              = app_support_dir_ / "logs";
         log_file_path_         = logs_dir_ / "moecher.log";
         state_file_path_       = app_support_dir_ / "launcher_state.json";
 
-        // Prefer <exe_dir>/models when running from an existing install/portable/repo dir with models/
+        // Use the install/portable/project directory as moecher.exe's working directory whenever writable
+        // (and not inside Program Files) so existing sessions/, workspace/, mcp_servers.json, and configs
+        // are 100% shared between MinnieTheMoEcher.exe and CLI moecher.exe!
         std::error_code ec;
-        fs::path local_models = exe_dir_ / "models";
-        fs::path parent_models = exe_dir_.parent_path() / "models";
+        const bool in_prog_files = to_lower_ascii(exe_dir_.string()).find("program files") != std::string::npos;
+        const bool from_build_subdir = fs::exists(exe_dir_.parent_path() / "CMakeLists.txt", ec) &&
+                                       fs::is_directory(exe_dir_.parent_path() / "sessions", ec);
+        if (from_build_subdir && is_directory_writable(exe_dir_.parent_path())) {
+            runtime_cwd_dir_ = exe_dir_.parent_path();
+        } else if (!in_prog_files && is_directory_writable(exe_dir_)) {
+            runtime_cwd_dir_ = exe_dir_;
+        } else {
+            runtime_cwd_dir_ = app_support_dir_;
+        }
+
+        default_workspace_dir_ = runtime_cwd_dir_ / "workspace";
+        workspace_dir_         = default_workspace_dir_;
+
+        // Prefer <runtime_cwd_dir>/models or <exe_dir>/models when writable
+        fs::path local_models = runtime_cwd_dir_ / "models";
         if (fs::is_directory(local_models, ec) && is_directory_writable(local_models)) {
             models_dir_ = local_models;
-        } else if (fs::is_directory(parent_models, ec) && fs::exists(exe_dir_.parent_path() / "CMakeLists.txt", ec) && is_directory_writable(parent_models)) {
-            models_dir_ = parent_models;
-        } else if (is_directory_writable(exe_dir_) && to_lower_ascii(exe_dir_.string()).find("program files") == std::string::npos) {
+        } else if (runtime_cwd_dir_ != app_support_dir_) {
             models_dir_ = local_models;
         } else {
             models_dir_ = app_support_dir_ / "models";
@@ -407,6 +420,19 @@ public:
         fs::create_directories(models_dir_, ec);
         fs::create_directories(default_workspace_dir_, ec);
         fs::create_directories(logs_dir_, ec);
+
+        // Migrate any sessions created in %LOCALAPPDATA%\MinnieTheMoEcher\sessions back into runtime_cwd_dir_\sessions
+        if (runtime_cwd_dir_ != app_support_dir_ && fs::is_directory(app_support_dir_ / "sessions", ec)) {
+            fs::create_directories(runtime_cwd_dir_ / "sessions", ec);
+            for (const auto& entry : fs::directory_iterator(app_support_dir_ / "sessions", ec)) {
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".json") {
+                    fs::path dst = runtime_cwd_dir_ / "sessions" / entry.path().filename();
+                    if (!fs::exists(dst, ec)) {
+                        fs::copy_file(entry.path(), dst, fs::copy_options::skip_existing, ec);
+                    }
+                }
+            }
+        }
 
         // Security invariant: host OS execution ALWAYS resets OFF on cold launch
         allow_host_exec_ = false;
@@ -422,8 +448,15 @@ public:
                     int p                 = st.value("port", 8001);
                     if (p >= 1024 && p < 65535) active_port_ = p;
                     std::string ws        = st.value("workspaceDir", "");
+                    fs::path legacy_ws    = app_support_dir_ / "workspace";
                     if (!ws.empty() && fs::is_directory(fs::u8path(ws), ec)) {
-                        workspace_dir_ = fs::u8path(ws);
+                        fs::path wsp = fs::u8path(ws);
+                        if (runtime_cwd_dir_ != app_support_dir_ &&
+                            to_lower_ascii(wsp.lexically_normal().u8string()) == to_lower_ascii(legacy_ws.lexically_normal().u8string())) {
+                            workspace_dir_ = default_workspace_dir_;
+                        } else {
+                            workspace_dir_ = wsp;
+                        }
                     }
                     agentic_mode_         = st.value("agenticMode", false);
                     enable_tools_         = st.value("enableTools", false);
@@ -1326,7 +1359,7 @@ public:
             nullptr, nullptr, TRUE,
             CREATE_NO_WINDOW,
             nullptr,
-            app_support_dir_.wstring().c_str(),
+            runtime_cwd_dir_.wstring().c_str(),
             &si, &pi);
         CloseHandle(wr_pipe);
 
