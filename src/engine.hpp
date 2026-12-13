@@ -1817,8 +1817,8 @@ public:
                  (int)gpu_caps_.supports_fp4, (int)gpu_caps_.is_vram_constrained);
         if (mtp_k_ <= 0) {
 #if defined(__APPLE__)
-            // On Apple Silicon Unified Memory, Qwen4's 1-layer NextN drafter + m=0 Trunk snapshot
-            // achieves peak throughput at mtp_k=1 (~2x faster than mtp_k=4, zero partial-accept Trunk re-advance).
+            // Qwen4's 1-layer NextN drafter (blk.40) is trained for single-step k=0 (+1 token) prediction;
+            // mtp_k=1 paired with the fast Q4_0 draft head maximizes tok/s (while m=1 snapshots accelerate explicit --mtp-k 2+).
             mtp_k_ = (gpu_caps_.is_vram_constrained || cfg_.is_qwen4()) ? 1 : 4;
 #else
             mtp_k_ = gpu_caps_.is_vram_constrained ? 1 : 4;
@@ -1965,7 +1965,7 @@ public:
             default_enable_mtp_ = want_mtp;
             enable_spec_ = want_spec;
             default_enable_spec_ = want_spec;
-            if (qwen4_family_all_vram()) {
+            if (qwen4_family_state_ && qwen4_family_all_vram()) {
                 enable_cpu_experts_ = false;
                 default_enable_cpu_experts_ = false;
             }

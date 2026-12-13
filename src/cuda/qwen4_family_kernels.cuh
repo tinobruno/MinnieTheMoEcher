@@ -98,6 +98,21 @@ void qf4_dequant_to_bf16_cuda(
     int n_cols,
     cudaStream_t stream = 0);
 
+// Fast GPU Q8_0 -> Q2_K / Q4_0 weight transcodes for compact lossless NextN MTP speculative draft head
+void qf4_quantize_q8_0_to_q2_k_cuda(
+    const void* W_q8_0,
+    void* W_q2_k_out,
+    int n_rows,
+    int n_cols,
+    cudaStream_t stream = 0);
+
+void qf4_quantize_q8_0_to_q4_0_cuda(
+    const void* W_q8_0,
+    void* W_q4_0_out,
+    int n_rows,
+    int n_cols,
+    cudaStream_t stream = 0);
+
 void qf4_quantize_q8_1_cuda(
     const float* x,
     void* vx_q8_1,
@@ -200,7 +215,8 @@ void qf4_ple_forward_batchM_cuda(
     int M,
     float eps,
     cudaStream_t stream = 0,
-    float* conv_after_m0_out = nullptr);
+    float* conv_after_m0_out = nullptr,
+    float* conv_after_m1_out = nullptr);
 
 // Gated DeltaNet Linear Attention (supports M=1 decode and M>1 prefill; uses official consecutive V-head grouping qk_h = h / (n_v / n_k)!)
 void qf4_gdn_forward_batchM_cuda(
@@ -225,7 +241,9 @@ void qf4_gdn_forward_batchM_cuda(
     float eps,
     cudaStream_t stream = 0,
     float* conv_after_m0_out = nullptr,
-    float* ssm_after_m0_out = nullptr);
+    float* ssm_after_m0_out = nullptr,
+    float* conv_after_m1_out = nullptr,
+    float* ssm_after_m1_out = nullptr);
 
 // Query-Sparse Full Attention + 3D Interleaved M-RoPE + 4x Compressed Sparse Indexer (supports M=1 decode and M>1 prefill)
 //   d_mrope_pos: optional [M * 3] int32_t (pos_t, pos_h, pos_w) per token; if nullptr, uses 1D (pos_start + m).
@@ -257,7 +275,8 @@ void qf4_qsa_forward_batchM_cuda(
     void* q8_scratch,
     float eps,
     cudaStream_t stream = 0,
-    float* idx_tail_after_m0_out = nullptr);
+    float* idx_tail_after_m0_out = nullptr,
+    float* idx_tail_after_m1_out = nullptr);
 
 // MoE Top-K Router + Shared Expert Sigmoid Gate (supports M=1 and M>1; optional expert_counts tracking)
 void qf4_router_topk_batchM_cuda(

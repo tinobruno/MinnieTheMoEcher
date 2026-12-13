@@ -2937,6 +2937,26 @@ void qf4_dequant_to_bf16_cuda(
         ggml_type, (const uint8_t*)W_raw, rb, W_bf16_out, n_rows, n_cols);
 }
 
+void qf4_quantize_q8_0_to_q2_k_cuda(
+    const void* W_q8_0,
+    void* W_q2_k_out,
+    int n_rows,
+    int n_cols,
+    cudaStream_t stream)
+{
+    (void)W_q8_0; (void)W_q2_k_out; (void)n_rows; (void)n_cols; (void)stream;
+}
+
+void qf4_quantize_q8_0_to_q4_0_cuda(
+    const void* W_q8_0,
+    void* W_q4_0_out,
+    int n_rows,
+    int n_cols,
+    cudaStream_t stream)
+{
+    (void)W_q8_0; (void)W_q4_0_out; (void)n_rows; (void)n_cols; (void)stream;
+}
+
 void qf4_quantize_q8_1_cuda(const float* x, void* vx_q8_1, int total_elems, cudaStream_t stream) {
     const int n_blocks = total_elems / 32;
     if (n_blocks <= 0) return;
@@ -3249,8 +3269,10 @@ void qf4_ple_forward_batchM_cuda(
     int M,
     float eps,
     cudaStream_t stream,
-    float* conv_after_m0_out)
+    float* conv_after_m0_out,
+    float* conv_after_m1_out)
 {
+    (void)conv_after_m1_out;
     if (M <= 0) return;
     const int hc_tot = d.hc_total();
     float* key_buf   = scratch;                            // [M, hc_tot]
@@ -3292,8 +3314,12 @@ void qf4_gdn_forward_batchM_cuda(
     float eps,
     cudaStream_t stream,
     float* conv_after_m0_out,
-    float* ssm_after_m0_out)
+    float* ssm_after_m0_out,
+    float* conv_after_m1_out,
+    float* ssm_after_m1_out)
 {
+    (void)conv_after_m1_out;
+    (void)ssm_after_m1_out;
     if (M <= 0) return;
     const int qk_dim  = d.gdn_qk_dim();
     const int v_dim   = d.gdn_v_dim();
@@ -3368,8 +3394,10 @@ void qf4_qsa_forward_batchM_cuda(
     void* q8_scratch,
     float eps,
     cudaStream_t stream,
-    float* idx_tail_after_m0_out)
+    float* idx_tail_after_m0_out,
+    float* idx_tail_after_m1_out)
 {
+    (void)idx_tail_after_m1_out;
     if (M <= 0) return;
     const int q_dim     = d.qsa_q_dim();
     const int kv_dim    = d.qsa_kv_dim();

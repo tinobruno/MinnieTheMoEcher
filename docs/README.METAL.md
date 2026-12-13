@@ -1,6 +1,6 @@
 # MinnieTheMoEcher on Apple Silicon (Metal Backend)
 
-MinnieTheMoEcher features a native Apple Metal compute backend engineered specifically for **Apple Silicon (M-series / Apple M6, macOS 15+)**. It provides bare-metal, zero-copy inference for 27B-parameter models with industry-leading prefill and decode speeds.
+MinnieTheMoEcher features a native Apple Metal 4 compute backend engineered specifically for **Apple Silicon (M-series / Apple M6, macOS 15+)**. It provides bare-metal, zero-copy Unified Memory inference across dense, sparse-MoE, and hybrid linear-attention architectures — including **Qwen4 (`Qwen4-35B-A3B` + ViT + PLE + NextN MTP)**, **Qwen4-Exp (`Qwen3.8-Flash-Next` + `DFlash2`)**, **NVIDIA Nemotron-3.5 / Bolt (`Mamba-2` + `NVFP4`/`IQ2_XXS` ReLU² MoE)**, **DeepSeek-V4.1-Flash (Sinkhorn HC + Engram + Dual-Cache MLA + Mixed `MXFP4`/`IQ2_XXS` MoE)**, and **Qwen 3.8 27B Vision**.
 
 ---
 
@@ -82,6 +82,10 @@ Expected output:
 [TEST] 10. INT4 GEMV Metal GPU kernel (gemv_int4_cuda)... PASS
 [TEST] 11. INT3 GEMV Metal GPU kernel (gemv_int3_cuda)... PASS
 [TEST] 12. GQA Attention Metal compute kernel... PASS
+[TEST] 13. Qwen4 Family (qf4_*) Native Metal Kernels... PASS
+[TEST] 14. Nemotron-3.5 / Bolt Native Metal Kernels... PASS
+[TEST] 15. DeepSeek-V4.1-Flash Native Metal Kernels... PASS
+[TEST] 16. Qwen4-Exp (Qwen3.8-Flash-Next) & DFlash2 Native Metal Kernels... PASS
 ==========================================================
   ALL TESTS PASSED ON APPLE SILICON METAL GPU!            
 ==========================================================
@@ -131,5 +135,6 @@ curl -s http://localhost:8001/v1/chat/completions \
 | **Apple MLX (mlx_lm.server)** | 53.6 - 87.8 tok/s | 1,431.9 ms | 9.81 tok/s | 94.7% (145.4 GB/s) |
 
 For full benchmarking methodology, microbenchmarks, and architectural details:
-- See [BENCHMARKS.md](file:///Users/tinobruno/Developer/MinnieTheMoEcher/BENCHMARKS.md)
-- See [WHITEPAPER.md](whitepaper/WHITEPAPER.md)
+- See [BENCHMARK_APPLE_SILICON_M6_QWEN4_VS_STRATA.md](../benchmarks/BENCHMARK_APPLE_SILICON_M6_QWEN4_VS_STRATA.md) (`Qwen4-35B-A3B 16G_FAST`: `514–563 tok/s` `1K–4K` prefill, `40.15–44.79 tok/s` lossless NextN MTP decode on Apple M6 24 GB)
+- See [BENCHMARKS.md](../benchmarks/BENCHMARKS.md)
+- See [ROADMAP.md](../ROADMAP.md)

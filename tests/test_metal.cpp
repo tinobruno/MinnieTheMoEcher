@@ -954,6 +954,452 @@ bool test_qf4_kernels() {
         cudaFree(dxp); cudaFree(dxp_q8); cudaFree(dw_bf); cudaFree(dyp_mpp); cudaFree(dyp_m1); cudaFree(dws);
     }
 
+    // 13e. Verify Trick 1 & Trick 2 Kernels:
+    //   - Q8_0 -> Q2_K GPU transcode + qf4_q2_k_4row_m1_l32_kernel vs BF16 dequant & Q8_0 cosine
+    //   - M=100 bfloat x bfloat workspace-amortized matmul2d
+    //   - M=64 Grouped bfloat x bfloat matmul2d MoE (IQ3_XXS + Q8_0) vs M=1 decode
+    //   - M=20 Column-parallel barrier-free GDN recurrence + m=0 / m=1 snapshots vs sequential M=1
+    {
+        void* dws_big = nullptr;
+        const size_t ws_big_bytes = 8 * 1024 * 1024;
+        cudaMalloc(&dws_big, ws_big_bytes);
+        qf4_bind_workspace_cuda(0, nullptr, dws_big, ws_big_bytes);
+
+        // (i) Q8_0 -> Q2_K GPU transcode + fast M=1 Q2_K GEMV
+        {
+            const int Nq = 128, Kq = 512;
+            const size_t rb_q8 = qf4_ggml_row_bytes(8, Kq);
+            const size_t rb_q2 = qf4_ggml_row_bytes(10, Kq);
+            uint8_t *dw_q8 = nullptr, *dw_q2 = nullptr;
+            uint16_t *dw_q2_bf = nullptr;
+            float *dx1 = nullptr, *dy_q8 = nullptr, *dy_q2 = nullptr, *dy_q2_ref = nullptr;
+            void *dx1_q8 = nullptr;
+            cudaMalloc((void**)&dw_q8, Nq * rb_q8);
+            cudaMalloc((void**)&dw_q2, Nq * rb_q2);
+            cudaMalloc((void**)&dw_q2_bf, Nq * Kq * sizeof(uint16_t));
+            cudaMalloc((void**)&dx1, Kq * sizeof(float));
+            cudaMalloc(&dx1_q8, qf4_q8_1_bytes(Kq));
+            cudaMalloc((void**)&dy_q8, Nq * sizeof(float));
+            cudaMalloc((void**)&dy_q2, Nq * sizeof(float));
+            cudaMalloc((void**)&dy_q2_ref, Nq * sizeof(float));
+
+            for (int i = 0; i < Kq; ++i) dx1[i] = 0.35f * std::sin(0.09f * float(i + 1));
+            qf4_quantize_q8_1_cuda(dx1, dx1_q8, Kq, 0);
+
+            for (int r = 0; r < Nq; ++r) {
+                uint8_t* row = dw_q8 + r * rb_q8;
+                for (int b = 0; b < Kq / 32; ++b) {
+                    uint8_t* blk = row + b * 34;
+                    *(uint16_t*)blk = 0x2C00; // fp16 scale
+                    int8_t* qs = (int8_t*)(blk + 2);
+                    for (int j = 0; j < 32; ++j) {
+                        qs[j] = int8_t(std::round(90.0f * std::cos(0.17f * float(r * 13 + b * 7 + j))));
+                    }
+                }
+            }
+            qf4_quantize_q8_0_to_q2_k_cuda(dw_q8, dw_q2, Nq, Kq, 0);
+            qf4_dequant_to_bf16_cuda(10, dw_q2, dw_q2_bf, Nq, Kq, 0);
+            qf4_project_cuda(8,  dw_q8,    dx1, dx1_q8,  dy_q8,     Nq, Kq, 0);
+            qf4_project_cuda(10, dw_q2,    dx1, dx1_q8,  dy_q2,     Nq, Kq, 0);
+            qf4_project_cuda(30, dw_q2_bf, dx1, nullptr, dy_q2_ref, Nq, Kq, 0);
+            cudaDeviceSynchronize();
+
+            float max_q2_kern_err = 0.0f, max_q2_mag = 0.0f;
+            double dot_82 = 0.0, n8 = 0.0, n2 = 0.0;
+            for (int i = 0; i < Nq; ++i) {
+                max_q2_mag = std::max(max_q2_mag, std::fabs(dy_q2_ref[i]));
+                max_q2_kern_err = std::max(max_q2_kern_err, std::fabs(dy_q2[i] - dy_q2_ref[i]));
+                dot_82 += double(dy_q8[i]) * double(dy_q2[i]);
+                n8 += double(dy_q8[i]) * double(dy_q8[i]);
+                n2 += double(dy_q2[i]) * double(dy_q2[i]);
+            }
+            const float q2_rel = max_q2_kern_err / std::max(1.0f, max_q2_mag);
+            const double cos_sim = dot_82 / std::max(1e-12, std::sqrt(n8 * n2));
+            std::cout << "       Q8_0->Q2_K Draft Head: q2_gemv_rel_err=" << q2_rel << " cosine_vs_q8_0=" << cos_sim << std::endl;
+            TEST_CHECK(q2_rel < 0.015f, "qf4_q2_k_4row_m1_l32_kernel mismatch against dequantized Q2_K");
+            TEST_CHECK(cos_sim > 0.94,  "qf4_quantize_q8_0_to_q2_k_cuda cosine similarity unexpectedly low");
+
+            // Also test Q8_0 -> Q4_0 transcode + qf4_q4_0_4row_m1_l16_kernel!
+            const size_t rb_q4 = qf4_ggml_row_bytes(2, Kq);
+            uint8_t* dw_q4 = nullptr; cudaMalloc((void**)&dw_q4, Nq * rb_q4);
+            uint16_t* dw_q4_bf = nullptr; cudaMalloc((void**)&dw_q4_bf, Nq * Kq * sizeof(uint16_t));
+            float *dy_q4 = nullptr, *dy_q4_ref = nullptr;
+            cudaMalloc((void**)&dy_q4, Nq * sizeof(float));
+            cudaMalloc((void**)&dy_q4_ref, Nq * sizeof(float));
+
+            qf4_quantize_q8_0_to_q4_0_cuda(dw_q8, dw_q4, Nq, Kq, 0);
+            qf4_dequant_to_bf16_cuda(2, dw_q4, dw_q4_bf, Nq, Kq, 0);
+            qf4_project_cuda(2,  dw_q4,    dx1, dx1_q8,  dy_q4,     Nq, Kq, 0);
+            qf4_project_cuda(30, dw_q4_bf, dx1, nullptr, dy_q4_ref, Nq, Kq, 0);
+            cudaDeviceSynchronize();
+
+            float max_q4_err = 0.0f, max_q4_mag = 0.0f;
+            double dot_84 = 0.0, n4 = 0.0;
+            for (int i = 0; i < Nq; ++i) {
+                max_q4_mag = std::max(max_q4_mag, std::fabs(dy_q4_ref[i]));
+                max_q4_err = std::max(max_q4_err, std::fabs(dy_q4[i] - dy_q4_ref[i]));
+                dot_84 += double(dy_q8[i]) * double(dy_q4[i]);
+                n4     += double(dy_q4[i]) * double(dy_q4[i]);
+            }
+            const float q4_rel = max_q4_err / std::max(1.0f, max_q4_mag);
+            const double cos_84 = dot_84 / std::max(1e-12, std::sqrt(n8 * n4));
+            std::cout << "       Q8_0->Q4_0 Draft Head: q4_gemv_rel_err=" << q4_rel << " cosine_vs_q8_0=" << cos_84 << std::endl;
+            TEST_CHECK(q4_rel < 0.015f, "qf4_q4_0_4row_m1_l16_kernel mismatch against dequantized Q4_0");
+            TEST_CHECK(cos_84 > 0.995,  "qf4_quantize_q8_0_to_q4_0_cuda cosine similarity unexpectedly low");
+
+            cudaFree(dw_q4); cudaFree(dw_q4_bf); cudaFree(dy_q4); cudaFree(dy_q4_ref);
+            cudaFree(dw_q8); cudaFree(dw_q2); cudaFree(dw_q2_bf);
+            cudaFree(dx1); cudaFree(dx1_q8); cudaFree(dy_q8); cudaFree(dy_q2); cudaFree(dy_q2_ref);
+        }
+
+        // (ii) M = 100 bfloat x bfloat workspace-amortized matmul2d
+        {
+            const int Mb = 100, Nb = 128, Kb = 256;
+            const size_t rb8 = qf4_ggml_row_bytes(8, Kb);
+            uint8_t* dw8 = nullptr; cudaMalloc((void**)&dw8, Nb * rb8);
+            float *dxb = nullptr, *dy_bat = nullptr, *dy_seq = nullptr;
+            void *dxb_q8 = nullptr;
+            cudaMalloc((void**)&dxb, Mb * Kb * sizeof(float));
+            cudaMalloc(&dxb_q8, Mb * qf4_q8_1_bytes(Kb));
+            cudaMalloc((void**)&dy_bat, Mb * Nb * sizeof(float));
+            cudaMalloc((void**)&dy_seq, Mb * Nb * sizeof(float));
+
+            for (int i = 0; i < Mb * Kb; ++i) dxb[i] = 0.25f * std::cos(0.05f * float(i + 2));
+            qf4_quantize_q8_1_cuda(dxb, dxb_q8, Mb * Kb, 0);
+            for (int r = 0; r < Nb; ++r) {
+                uint8_t* row = dw8 + r * rb8;
+                for (size_t b = 0; b < rb8; ++b) row[b] = uint8_t((r * 73 + b * 19 + 3) & 0x7F);
+                for (size_t off = 0; off < rb8; off += 34) *(uint16_t*)(row + off) = 0x2D00;
+            }
+            qf4_project_batchM_cuda(8, dw8, dxb, dxb_q8, dy_bat, Mb, Nb, Kb, 0);
+            const size_t q8s = qf4_q8_1_bytes(Kb);
+            for (int m = 0; m < Mb; ++m) {
+                qf4_project_batchM_cuda(8, dw8, dxb + m * Kb, (const uint8_t*)dxb_q8 + m * q8s, dy_seq + m * Nb, 1, Nb, Kb, 0);
+            }
+            cudaDeviceSynchronize();
+            float max_d = 0.0f, max_m = 0.0f;
+            for (int i = 0; i < Mb * Nb; ++i) {
+                max_m = std::max(max_m, std::fabs(dy_seq[i]));
+                max_d = std::max(max_d, std::fabs(dy_bat[i] - dy_seq[i]));
+            }
+            const float rel = max_d / std::max(1.0f, max_m);
+            std::cout << "       BF16xBF16 Workspace MPP M=100 Q8_0 rel_err=" << rel << std::endl;
+            TEST_CHECK(rel < 0.02f, "BF16xBF16 Workspace MPP M=100 mismatch");
+            cudaFree(dw8); cudaFree(dxb); cudaFree(dxb_q8); cudaFree(dy_bat); cudaFree(dy_seq);
+        }
+
+        // (iii) M = 64 Grouped bfloat x bfloat matmul2d MoE (IQ3_XXS gate/up + Q8_0 down) vs M = 1 Decode
+        {
+            Qf4Dims dg{};
+            dg.hidden_size = 256; dg.hc_count = 4; dg.hc_lowrank = 32;
+            dg.n_experts = 8; dg.top_k = 2; dg.moe_inter = 256; dg.shared_inter = 256;
+            const int Mg = 64;
+            const size_t ge_g = dg.moe_inter * qf4_ggml_row_bytes(18, dg.hidden_size);
+            const size_t de_g = dg.hidden_size * qf4_ggml_row_bytes(8, dg.moe_inter);
+            const size_t blob_g = ge_g * 2 + de_g;
+
+            uint8_t* dexp_g = nullptr; cudaMalloc((void**)&dexp_g, dg.n_experts * blob_g);
+            for (int e = 0; e < dg.n_experts; ++e) {
+                uint8_t* p = dexp_g + e * blob_g;
+                for (size_t b = 0; b < blob_g; ++b) p[b] = uint8_t((e * 37 + b * 17) & 0x3F);
+                for (size_t off = 0; off < ge_g * 2; off += 98) *(uint16_t*)(p + off) = 0x2B00;
+                for (size_t off = ge_g * 2; off < blob_g; off += 34) *(uint16_t*)(p + off) = 0x2B00;
+            }
+            const size_t sh_gu_g = dg.shared_inter * qf4_ggml_row_bytes(8, dg.hidden_size);
+            const size_t sh_dn_g = dg.hidden_size * qf4_ggml_row_bytes(8, dg.shared_inter);
+            uint8_t *dsh_g = nullptr, *dsh_u = nullptr, *dsh_d = nullptr;
+            cudaMalloc((void**)&dsh_g, sh_gu_g); cudaMalloc((void**)&dsh_u, sh_gu_g); cudaMalloc((void**)&dsh_d, sh_dn_g);
+            for (size_t b = 0; b < sh_gu_g; ++b) { dsh_g[b] = uint8_t((b * 5) & 0x1F); dsh_u[b] = uint8_t((b * 9) & 0x1F); }
+            for (size_t b = 0; b < sh_dn_g; ++b) { dsh_d[b] = uint8_t((b * 13) & 0x1F); }
+            for (size_t off = 0; off < sh_gu_g; off += 34) { *(uint16_t*)(dsh_g + off) = 0x2900; *(uint16_t*)(dsh_u + off) = 0x2900; }
+            for (size_t off = 0; off < sh_dn_g; off += 34) { *(uint16_t*)(dsh_d + off) = 0x2900; }
+
+            float *dxg = nullptr, *dRg_ref = nullptr, *dRg_mpp = nullptr, *dgates_g = nullptr, *dshgate_g = nullptr, *dsub_g = nullptr, *dscr_g = nullptr, *ddn_g = nullptr, *dtw_g = nullptr;
+            void *dxg_q8 = nullptr, *dq8i_g = nullptr;
+            int32_t *dti_g = nullptr, *dnt_g = nullptr;
+            Qf4MoETileTask* dtt_g = nullptr;
+
+            cudaMalloc((void**)&dxg, Mg * dg.hidden_size * sizeof(float));
+            cudaMalloc(&dxg_q8, Mg * qf4_q8_1_bytes(dg.hidden_size));
+            cudaMalloc((void**)&dRg_ref, Mg * dg.hc_total() * sizeof(float));
+            cudaMalloc((void**)&dRg_mpp, Mg * dg.hc_total() * sizeof(float));
+            cudaMalloc((void**)&dgates_g, Mg * dg.hc_count * sizeof(float));
+            cudaMalloc((void**)&dshgate_g, Mg * sizeof(float));
+            cudaMalloc((void**)&dsub_g, Mg * dg.hidden_size * sizeof(float));
+            cudaMalloc((void**)&dscr_g, 256 * 1024 * sizeof(float));
+            cudaMalloc((void**)&ddn_g, (dg.top_k + 1) * dg.hidden_size * sizeof(float));
+            cudaMalloc(&dq8i_g, 1024 * 1024);
+            cudaMalloc((void**)&dti_g, Mg * dg.top_k * sizeof(int32_t));
+            cudaMalloc((void**)&dtw_g, Mg * dg.top_k * sizeof(float));
+            cudaMalloc((void**)&dtt_g, Mg * dg.top_k * sizeof(Qf4MoETileTask));
+            cudaMalloc((void**)&dnt_g, sizeof(int32_t));
+
+            for (int i = 0; i < Mg * dg.hidden_size; ++i) dxg[i] = 0.22f * std::sin(0.03f * float(i + 5));
+            qf4_quantize_q8_1_cuda(dxg, dxg_q8, Mg * dg.hidden_size, 0);
+            cudaMemset(dRg_ref, 0, Mg * dg.hc_total() * sizeof(float));
+            cudaMemset(dRg_mpp, 0, Mg * dg.hc_total() * sizeof(float));
+            for (int i = 0; i < Mg * dg.hc_count; ++i) dgates_g[i] = 0.4f + 0.1f * float(i % 3);
+            for (int m = 0; m < Mg; ++m) {
+                dshgate_g[m] = 0.65f;
+                dti_g[m * 2 + 0] = (m * 3) % dg.n_experts;
+                dti_g[m * 2 + 1] = (m * 3 + 5) % dg.n_experts;
+                dtw_g[m * 2 + 0] = 0.62f;
+                dtw_g[m * 2 + 1] = 0.38f;
+            }
+
+            const size_t q8_st = qf4_q8_1_bytes(dg.hidden_size);
+            for (int m = 0; m < Mg; ++m) {
+                qf4_moe_shexp_and_l1_decode_cuda(
+                    dg, dxg + m * dg.hidden_size, (const uint8_t*)dxg_q8 + m * q8_st,
+                    dsh_g, 8, dsh_u, 8, dsh_d, 8, dexp_g, nullptr, ge_g, ge_g, blob_g,
+                    18, 18, 8, dti_g + m * 2, ddn_g, dq8i_g, 0);
+                qf4_moe_accum_hc_write_decode_cuda(
+                    dg, dRg_ref + m * dg.hc_total(), ddn_g, dtw_g + m * 2, dshgate_g + m, dgates_g + m * dg.hc_count, nullptr, 0);
+            }
+            qf4_moe_all_vram_smallM_cuda(
+                dg, dRg_mpp, dxg, dxg_q8, dgates_g,
+                dsh_g, 8, dsh_u, 8, dsh_d, 8, dshgate_g,
+                dexp_g, nullptr, ge_g, ge_g, blob_g, 18, 18, 8,
+                dti_g, dtw_g, Mg, dtt_g, dnt_g, dsub_g, dscr_g, dq8i_g, 0);
+            cudaDeviceSynchronize();
+
+            float max_gd = 0.0f, max_gm = 0.0f;
+            for (int i = 0; i < Mg * dg.hc_total(); ++i) {
+                max_gm = std::max(max_gm, std::fabs(dRg_ref[i]));
+                max_gd = std::max(max_gd, std::fabs(dRg_ref[i] - dRg_mpp[i]));
+            }
+            const float g_rel = max_gd / std::max(1.0f, max_gm);
+            std::cout << "       Grouped MPP MoE M=64 (IQ3_XXS+Q8_0) vs M=1 rel_err=" << g_rel << " max_mag=" << max_gm << std::endl;
+            TEST_CHECK(max_gm > 1e-4f && g_rel < 0.03f, "Grouped MPP MoE M=64 mismatch against M=1 decode");
+
+            cudaFree(dexp_g); cudaFree(dsh_g); cudaFree(dsh_u); cudaFree(dsh_d);
+            cudaFree(dxg); cudaFree(dxg_q8); cudaFree(dRg_ref); cudaFree(dRg_mpp);
+            cudaFree(dgates_g); cudaFree(dshgate_g); cudaFree(dsub_g); cudaFree(dscr_g);
+            cudaFree(ddn_g); cudaFree(dq8i_g); cudaFree(dti_g); cudaFree(dtw_g); cudaFree(dtt_g); cudaFree(dnt_g);
+        }
+
+        // (iv) M = 20 Column-Parallel Barrier-Free GDN Recurrence + m=0 / m=1 Snapshots vs Sequential M = 1
+        {
+            Qf4Dims dr{};
+            dr.hidden_size = 256; dr.hc_count = 4; dr.hc_lowrank = 32;
+            dr.gdn_k_heads = 2; dr.gdn_v_heads = 4; dr.gdn_head_dim = 128; dr.gdn_sigmoid_gate = false;
+            const int Mr = 20;
+            const int qkv_d = dr.gdn_qkv_dim();
+            const int v_d   = dr.gdn_v_dim();
+            const size_t ssm_elems = (size_t)dr.gdn_v_heads * dr.gdn_head_dim * dr.gdn_head_dim;
+            const size_t conv_elems = 3 * (size_t)qkv_d;
+
+            uint16_t *dw_qkv = nullptr, *dw_z = nullptr, *dw_a = nullptr, *dw_b = nullptr, *dw_out = nullptr;
+            float *dw_conv = nullptr, *dssm_a = nullptr, *ddt_b = nullptr, *dssm_n = nullptr;
+            cudaMalloc((void**)&dw_qkv, qkv_d * dr.hidden_size * 2);
+            cudaMalloc((void**)&dw_z,   v_d   * dr.hidden_size * 2);
+            cudaMalloc((void**)&dw_a,   dr.gdn_v_heads * dr.hidden_size * 2);
+            cudaMalloc((void**)&dw_b,   dr.gdn_v_heads * dr.hidden_size * 2);
+            cudaMalloc((void**)&dw_out, dr.hidden_size * v_d * 2);
+            cudaMalloc((void**)&dw_conv, qkv_d * 4 * sizeof(float));
+            cudaMalloc((void**)&dssm_a, dr.gdn_v_heads * sizeof(float));
+            cudaMalloc((void**)&ddt_b,  dr.gdn_v_heads * sizeof(float));
+            cudaMalloc((void**)&dssm_n, dr.gdn_head_dim * sizeof(float));
+
+            for (int i = 0; i < qkv_d * dr.hidden_size; ++i) dw_qkv[i] = __nv_bfloat16::from_float(0.03f * std::sin(0.07f * float(i))).__x;
+            for (int i = 0; i < v_d * dr.hidden_size; ++i)   dw_z[i]   = __nv_bfloat16::from_float(0.03f * std::cos(0.05f * float(i))).__x;
+            for (int i = 0; i < dr.gdn_v_heads * dr.hidden_size; ++i) {
+                dw_a[i] = __nv_bfloat16::from_float(0.02f * std::sin(0.11f * float(i))).__x;
+                dw_b[i] = __nv_bfloat16::from_float(0.02f * std::cos(0.13f * float(i))).__x;
+            }
+            for (int i = 0; i < dr.hidden_size * v_d; ++i) dw_out[i] = __nv_bfloat16::from_float(0.03f * std::sin(0.03f * float(i))).__x;
+            for (int i = 0; i < qkv_d * 4; ++i) dw_conv[i] = 0.15f * std::cos(0.19f * float(i));
+            for (int i = 0; i < dr.gdn_v_heads; ++i) { dssm_a[i] = -0.25f - 0.05f * float(i); ddt_b[i] = 0.1f; }
+            for (int i = 0; i < dr.gdn_head_dim; ++i) dssm_n[i] = 1.0f;
+
+            float *dxr = nullptr, *dy_bat = nullptr, *dy_seq = nullptr, *dscr_r = nullptr;
+            float *dconv_b = nullptr, *dssm_b = nullptr, *dconv_s = nullptr, *dssm_s = nullptr;
+            float *dconv_m0 = nullptr, *dssm_m0 = nullptr, *dconv_m1 = nullptr, *dssm_m1 = nullptr;
+            float *dconv_ref1 = nullptr, *dssm_ref1 = nullptr;
+            void *dxr_q8 = nullptr, *dq8s_r = nullptr;
+
+            cudaMalloc((void**)&dxr, Mr * dr.hidden_size * sizeof(float));
+            cudaMalloc(&dxr_q8, Mr * qf4_q8_1_bytes(dr.hidden_size));
+            cudaMalloc((void**)&dy_bat, Mr * dr.hidden_size * sizeof(float));
+            cudaMalloc((void**)&dy_seq, Mr * dr.hidden_size * sizeof(float));
+            cudaMalloc((void**)&dscr_r, 512 * 1024 * sizeof(float));
+            cudaMalloc(&dq8s_r, 256 * 1024);
+            cudaMalloc((void**)&dconv_b, conv_elems * sizeof(float));
+            cudaMalloc((void**)&dssm_b,  ssm_elems  * sizeof(float));
+            cudaMalloc((void**)&dconv_s, conv_elems * sizeof(float));
+            cudaMalloc((void**)&dssm_s,  ssm_elems  * sizeof(float));
+            cudaMalloc((void**)&dconv_m0, conv_elems * sizeof(float));
+            cudaMalloc((void**)&dssm_m0,  ssm_elems  * sizeof(float));
+            cudaMalloc((void**)&dconv_m1, conv_elems * sizeof(float));
+            cudaMalloc((void**)&dssm_m1,  ssm_elems  * sizeof(float));
+            cudaMalloc((void**)&dconv_ref1, conv_elems * sizeof(float));
+            cudaMalloc((void**)&dssm_ref1,  ssm_elems  * sizeof(float));
+
+            for (int i = 0; i < Mr * dr.hidden_size; ++i) dxr[i] = 0.3f * std::sin(0.04f * float(i + 1));
+            qf4_quantize_q8_1_cuda(dxr, dxr_q8, Mr * dr.hidden_size, 0);
+            cudaMemset(dconv_b, 0, conv_elems * sizeof(float));
+            cudaMemset(dssm_b,  0, ssm_elems  * sizeof(float));
+            cudaMemset(dconv_s, 0, conv_elems * sizeof(float));
+            cudaMemset(dssm_s,  0, ssm_elems  * sizeof(float));
+
+            qf4_gdn_forward_batchM_cuda(
+                dr, dxr, dxr_q8,
+                dw_qkv, 30, dw_z, 30, dw_a, dw_b, dw_conv, dssm_a, ddt_b, dssm_n, dw_out, 30,
+                dconv_b, dssm_b, dy_bat, dscr_r, dq8s_r, Mr, 1e-6f, 0,
+                dconv_m0, dssm_m0, dconv_m1, dssm_m1);
+
+            const size_t q8_sr = qf4_q8_1_bytes(dr.hidden_size);
+            for (int m = 0; m < Mr; ++m) {
+                qf4_gdn_forward_batchM_cuda(
+                    dr, dxr + m * dr.hidden_size, (const uint8_t*)dxr_q8 + m * q8_sr,
+                    dw_qkv, 30, dw_z, 30, dw_a, dw_b, dw_conv, dssm_a, ddt_b, dssm_n, dw_out, 30,
+                    dconv_s, dssm_s, dy_seq + m * dr.hidden_size, dscr_r, dq8s_r, 1, 1e-6f, 0);
+                if (m == 1) {
+                    cudaMemcpy(dconv_ref1, dconv_s, conv_elems * sizeof(float), cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(dssm_ref1,  dssm_s,  ssm_elems  * sizeof(float), cudaMemcpyDeviceToDevice);
+                }
+            }
+            cudaDeviceSynchronize();
+
+            float max_yd = 0.0f, max_ym = 0.0f, max_m1_ssm_d = 0.0f, max_m1_conv_d = 0.0f;
+            for (int i = 0; i < Mr * dr.hidden_size; ++i) {
+                max_ym = std::max(max_ym, std::fabs(dy_seq[i]));
+                max_yd = std::max(max_yd, std::fabs(dy_bat[i] - dy_seq[i]));
+            }
+            for (size_t i = 0; i < conv_elems; ++i) max_m1_conv_d = std::max(max_m1_conv_d, std::fabs(dconv_m1[i] - dconv_ref1[i]));
+            for (size_t i = 0; i < ssm_elems; ++i)  max_m1_ssm_d  = std::max(max_m1_ssm_d,  std::fabs(dssm_m1[i]  - dssm_ref1[i]));
+            const float y_rel = max_yd / std::max(1.0f, max_ym);
+            std::cout << "       GDN ColPar M=20 vs M=1 rel_err=" << y_rel
+                      << " m1_conv_diff=" << max_m1_conv_d << " m1_ssm_diff=" << max_m1_ssm_d << std::endl;
+            TEST_CHECK(max_ym > 1e-4f && y_rel < 0.015f, "GDN ColPar M=20 output mismatch");
+            TEST_CHECK(max_m1_conv_d < 5e-4f && max_m1_ssm_d < 1e-3f, "GDN m=1 recurrent snapshot mismatch");
+
+            cudaFree(dw_qkv); cudaFree(dw_z); cudaFree(dw_a); cudaFree(dw_b); cudaFree(dw_out);
+            cudaFree(dw_conv); cudaFree(dssm_a); cudaFree(ddt_b); cudaFree(dssm_n);
+            cudaFree(dxr); cudaFree(dxr_q8); cudaFree(dy_bat); cudaFree(dy_seq); cudaFree(dscr_r); cudaFree(dq8s_r);
+            cudaFree(dconv_b); cudaFree(dssm_b); cudaFree(dconv_s); cudaFree(dssm_s);
+            cudaFree(dconv_m0); cudaFree(dssm_m0); cudaFree(dconv_m1); cudaFree(dssm_m1);
+            cudaFree(dconv_ref1); cudaFree(dssm_ref1);
+        }
+
+        // (v) M = 12 GQA-8 Cooperative 8KB-SRAM QSA FlashAttention + Batched Sparse Indexer vs M = 1
+        {
+            Qf4Dims dq{};
+            dq.hidden_size = 256; dq.hc_count = 4; dq.hc_lowrank = 32;
+            dq.qsa_q_heads = 16; dq.qsa_kv_heads = 2; dq.qsa_head_dim = 256;
+            dq.rope_dim = 64; dq.rope_theta = 10000.0f; dq.mrope_sec_t = 16; dq.mrope_sec_h = 8; dq.mrope_sec_w = 8;
+            dq.idx_q_heads = 4; dq.idx_head_dim = 64; dq.idx_block_size = 2; dq.idx_topk = 4;
+            const int Mq = 12, max_seq_q = 64;
+            const int q_dim = dq.qsa_q_dim();
+            const int kv_dim = dq.qsa_kv_dim();
+            const size_t tail_elems = (size_t)dq.idx_block_size * (dq.idx_head_dim + 3);
+            const size_t pool_elems = (size_t)(max_seq_q / dq.idx_block_size) * dq.idx_head_dim;
+
+            uint16_t *dw_q = nullptr, *dw_k = nullptr, *dw_v = nullptr, *dw_o = nullptr, *dw_iq = nullptr, *dw_ik = nullptr;
+            float *dq_n = nullptr, *dk_n = nullptr, *diq_n = nullptr, *dik_n = nullptr;
+            cudaMalloc((void**)&dw_q,  2 * q_dim * dq.hidden_size * 2);
+            cudaMalloc((void**)&dw_k,  kv_dim * dq.hidden_size * 2);
+            cudaMalloc((void**)&dw_v,  kv_dim * dq.hidden_size * 2);
+            cudaMalloc((void**)&dw_o,  dq.hidden_size * q_dim * 2);
+            cudaMalloc((void**)&dw_iq, dq.idx_q_heads * dq.idx_head_dim * dq.hidden_size * 2);
+            cudaMalloc((void**)&dw_ik, dq.idx_head_dim * dq.hidden_size * 2);
+            cudaMalloc((void**)&dq_n,  dq.qsa_head_dim * sizeof(float));
+            cudaMalloc((void**)&dk_n,  dq.qsa_head_dim * sizeof(float));
+            cudaMalloc((void**)&diq_n, dq.idx_head_dim * sizeof(float));
+            cudaMalloc((void**)&dik_n, dq.idx_head_dim * sizeof(float));
+
+            for (int i = 0; i < 2 * q_dim * dq.hidden_size; ++i) dw_q[i] = __nv_bfloat16::from_float(0.03f * std::sin(0.05f * float(i))).__x;
+            for (int i = 0; i < kv_dim * dq.hidden_size; ++i) {
+                dw_k[i] = __nv_bfloat16::from_float(0.03f * std::cos(0.07f * float(i))).__x;
+                dw_v[i] = __nv_bfloat16::from_float(0.03f * std::sin(0.09f * float(i))).__x;
+            }
+            for (int i = 0; i < dq.hidden_size * q_dim; ++i) dw_o[i] = __nv_bfloat16::from_float(0.02f * std::cos(0.03f * float(i))).__x;
+            for (int i = 0; i < dq.idx_q_heads * dq.idx_head_dim * dq.hidden_size; ++i) dw_iq[i] = __nv_bfloat16::from_float(0.04f * std::sin(0.11f * float(i))).__x;
+            for (int i = 0; i < dq.idx_head_dim * dq.hidden_size; ++i) dw_ik[i] = __nv_bfloat16::from_float(0.04f * std::cos(0.13f * float(i))).__x;
+            for (int i = 0; i < dq.qsa_head_dim; ++i) { dq_n[i] = 1.0f; dk_n[i] = 1.0f; }
+            for (int i = 0; i < dq.idx_head_dim; ++i) { diq_n[i] = 1.0f; dik_n[i] = 1.0f; }
+
+            uint16_t *dkc_b = nullptr, *dvc_b = nullptr, *dkc_s = nullptr, *dvc_s = nullptr;
+            float *dpool_b = nullptr, *dtail_b = nullptr, *dpool_s = nullptr, *dtail_s = nullptr;
+            float *dtail_m0 = nullptr, *dtail_m1 = nullptr, *dtail_ref1 = nullptr;
+            float *dxq = nullptr, *dyq_b = nullptr, *dyq_s = nullptr, *dscr_q = nullptr;
+            int32_t *dsel_q = nullptr;
+            void *dxq_q8 = nullptr, *dq8s_q = nullptr;
+
+            cudaMalloc((void**)&dkc_b, max_seq_q * kv_dim * 2);
+            cudaMalloc((void**)&dvc_b, max_seq_q * kv_dim * 2);
+            cudaMalloc((void**)&dkc_s, max_seq_q * kv_dim * 2);
+            cudaMalloc((void**)&dvc_s, max_seq_q * kv_dim * 2);
+            cudaMalloc((void**)&dpool_b, pool_elems * sizeof(float));
+            cudaMalloc((void**)&dtail_b, tail_elems * sizeof(float));
+            cudaMalloc((void**)&dpool_s, pool_elems * sizeof(float));
+            cudaMalloc((void**)&dtail_s, tail_elems * sizeof(float));
+            cudaMalloc((void**)&dtail_m0, tail_elems * sizeof(float));
+            cudaMalloc((void**)&dtail_m1, tail_elems * sizeof(float));
+            cudaMalloc((void**)&dtail_ref1, tail_elems * sizeof(float));
+            cudaMalloc((void**)&dxq, Mq * dq.hidden_size * sizeof(float));
+            cudaMalloc(&dxq_q8, Mq * qf4_q8_1_bytes(dq.hidden_size));
+            cudaMalloc((void**)&dyq_b, Mq * dq.hidden_size * sizeof(float));
+            cudaMalloc((void**)&dyq_s, Mq * dq.hidden_size * sizeof(float));
+            cudaMalloc((void**)&dscr_q, 1024 * 1024 * sizeof(float));
+            cudaMalloc((void**)&dsel_q, Mq * 32 * sizeof(int32_t));
+            cudaMalloc(&dq8s_q, 256 * 1024);
+
+            for (int i = 0; i < Mq * dq.hidden_size; ++i) dxq[i] = 0.28f * std::cos(0.06f * float(i + 3));
+            qf4_quantize_q8_1_cuda(dxq, dxq_q8, Mq * dq.hidden_size, 0);
+            cudaMemset(dpool_b, 0, pool_elems * sizeof(float));
+            cudaMemset(dtail_b, 0, tail_elems * sizeof(float));
+            cudaMemset(dpool_s, 0, pool_elems * sizeof(float));
+            cudaMemset(dtail_s, 0, tail_elems * sizeof(float));
+
+            qf4_qsa_forward_batchM_cuda(
+                dq, dxq, dxq_q8,
+                dw_q, 30, dw_k, 30, dw_v, 30, dq_n, dk_n, dw_o, 30,
+                dw_iq, dw_ik, diq_n, dik_n,
+                dkc_b, dvc_b, dpool_b, dtail_b,
+                0, nullptr, Mq, max_seq_q,
+                dyq_b, dscr_q, dsel_q, dq8s_q, 1e-6f, 0,
+                dtail_m0, dtail_m1);
+
+            const size_t q8_sq = qf4_q8_1_bytes(dq.hidden_size);
+            for (int m = 0; m < Mq; ++m) {
+                qf4_qsa_forward_batchM_cuda(
+                    dq, dxq + m * dq.hidden_size, (const uint8_t*)dxq_q8 + m * q8_sq,
+                    dw_q, 30, dw_k, 30, dw_v, 30, dq_n, dk_n, dw_o, 30,
+                    dw_iq, dw_ik, diq_n, dik_n,
+                    dkc_s, dvc_s, dpool_s, dtail_s,
+                    m, nullptr, 1, max_seq_q,
+                    dyq_s + m * dq.hidden_size, dscr_q, dsel_q, dq8s_q, 1e-6f, 0);
+                if (m == 1) {
+                    cudaMemcpy(dtail_ref1, dtail_s, tail_elems * sizeof(float), cudaMemcpyDeviceToDevice);
+                }
+            }
+            cudaDeviceSynchronize();
+
+            float max_qsa_d = 0.0f, max_qsa_m = 0.0f, max_tail1_d = 0.0f;
+            for (int i = 0; i < Mq * dq.hidden_size; ++i) {
+                max_qsa_m = std::max(max_qsa_m, std::fabs(dyq_s[i]));
+                max_qsa_d = std::max(max_qsa_d, std::fabs(dyq_b[i] - dyq_s[i]));
+            }
+            for (size_t i = 0; i < tail_elems; ++i) max_tail1_d = std::max(max_tail1_d, std::fabs(dtail_m1[i] - dtail_ref1[i]));
+            const float qsa_rel = max_qsa_d / std::max(1.0f, max_qsa_m);
+            std::cout << "       QSA GQA8 + Batched Sparse Indexer M=12 vs M=1 rel_err=" << qsa_rel
+                      << " m1_tail_diff=" << max_tail1_d << std::endl;
+            TEST_CHECK(max_qsa_m > 1e-4f && qsa_rel < 0.015f, "QSA GQA8 + Batched Sparse Indexer M=12 mismatch");
+            TEST_CHECK(max_tail1_d < 5e-4f, "QSA m=1 idx_tail snapshot mismatch");
+
+            cudaFree(dw_q); cudaFree(dw_k); cudaFree(dw_v); cudaFree(dw_o); cudaFree(dw_iq); cudaFree(dw_ik);
+            cudaFree(dq_n); cudaFree(dk_n); cudaFree(diq_n); cudaFree(dik_n);
+            cudaFree(dkc_b); cudaFree(dvc_b); cudaFree(dkc_s); cudaFree(dvc_s);
+            cudaFree(dpool_b); cudaFree(dtail_b); cudaFree(dpool_s); cudaFree(dtail_s);
+            cudaFree(dtail_m0); cudaFree(dtail_m1); cudaFree(dtail_ref1);
+            cudaFree(dxq); cudaFree(dxq_q8); cudaFree(dyq_b); cudaFree(dyq_s); cudaFree(dscr_q); cudaFree(dsel_q); cudaFree(dq8s_q);
+        }
+
+        qf4_bind_workspace_cuda(0, nullptr, nullptr, 0);
+        cudaFree(dws_big);
+    }
+
     for (int e = 0; e < d.n_experts; ++e) cudaFree(d_sep_exp[e]);
     cudaFree(d_contig_exp); cudaFree(d_exp_table);
     cudaFree(d_sh_g); cudaFree(d_sh_u); cudaFree(d_sh_d);

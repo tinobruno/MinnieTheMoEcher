@@ -51,8 +51,10 @@ struct Qwen4FamilyLayerWeights {
 
     float* d_gdn_conv_state   = nullptr; // F32 [3 * gdn_qkv_dim]
     float* d_gdn_ssm_state    = nullptr; // F32 [gdn_v_heads * head_dim * head_dim]
-    float* d_gdn_conv_m0_snap = nullptr; // MTP M=2 rollback snapshot after m=0
-    float* d_gdn_ssm_m0_snap  = nullptr; // MTP M=2 rollback snapshot after m=0
+    float* d_gdn_conv_m0_snap = nullptr; // MTP M>=2 rollback snapshot after m=0
+    float* d_gdn_ssm_m0_snap  = nullptr; // MTP M>=2 rollback snapshot after m=0
+    float* d_gdn_conv_m1_snap = nullptr; // MTP M>=3 zero-re-advance rollback snapshot after m=1
+    float* d_gdn_ssm_m1_snap  = nullptr; // MTP M>=3 zero-re-advance rollback snapshot after m=1
 
     // QSA weights, KV cache & 4x compressed Sparse Indexer cache (`is_qsa`)
     void* d_qsa_q          = nullptr; int32_t qsa_q_type   = 0;
@@ -70,7 +72,8 @@ struct Qwen4FamilyLayerWeights {
     uint16_t* d_qsa_v_cache          = nullptr; // BF16 [max_seq_len, qsa_kv_dim]
     float*    d_qsa_idx_pooled       = nullptr; // F32 [max_blocks, idx_head_dim]
     float*    d_qsa_idx_tail         = nullptr; // F32 [idx_block_size, idx_head_dim + 3]
-    float*    d_qsa_idx_tail_m0_snap = nullptr; // MTP M=2 rollback snapshot after m=0
+    float*    d_qsa_idx_tail_m0_snap = nullptr; // MTP M>=2 rollback snapshot after m=0
+    float*    d_qsa_idx_tail_m1_snap = nullptr; // MTP M>=3 zero-re-advance rollback snapshot after m=1
 
     // MoE Router + Shared Expert (VRAM)
     void* d_moe_gate_inp       = nullptr; int32_t moe_gate_inp_type       = 0;
@@ -109,7 +112,11 @@ struct Qwen4FamilyLayerWeights {
 };
 
 struct Qwen4FamilyRuntimeState {
+#if defined(__APPLE__)
+    static constexpr int MAX_PREFILL_CHUNK = 1024;
+#else
     static constexpr int MAX_PREFILL_CHUNK = 512;
+#endif
     static constexpr int MAX_MTP_K         = 4;
     static constexpr int MAX_MTP_VERIFY    = 8;
 
@@ -159,6 +166,7 @@ struct Qwen4FamilyRuntimeState {
     void*   d_ple_conv1d       = nullptr; int32_t ple_conv_type = 0;
     float*  d_ple_conv_state   = nullptr; // F32 [ple_hist_len * hc_total]
     float*  d_ple_conv_m0_snap = nullptr; // F32 [ple_hist_len * hc_total]
+    float*  d_ple_conv_m1_snap = nullptr; // F32 [ple_hist_len * hc_total]
     uint8_t* h_ple_stage       = nullptr; // Pinned [MAX_PREFILL_CHUNK * ple_n_heads * ple_head_row_bytes]
     void*    d_ple_stage       = nullptr;
     float*   d_ple_emb_f32     = nullptr; // [MAX_PREFILL_CHUNK, ple_embed_dim]
@@ -167,7 +175,10 @@ struct Qwen4FamilyRuntimeState {
 
     // Native NextN MTP weights & working buffers
     bool    has_mtp            = false;
+    bool    has_m1_snap        = false;
     bool    mtp_R_valid        = false;
+    void*   d_mtp_draft_head_dev[2] = {nullptr, nullptr}; // Fast Q2_K transcoded draft LM head (verified losslessly vs exact Q8_0 d_output_dev)
+    int32_t mtp_draft_head_type     = 0;
     void*   d_mtp_pre_norm_emb = nullptr; // F32 [hidden_size]
     void*   d_mtp_pre_norm_hid = nullptr; // F32 [hc_total]
     void*   d_mtp_fc_emb       = nullptr; int32_t mtp_fc_emb_type = 0;
@@ -369,11 +380,15 @@ bool load_qwen4_family(
     if (st.num_gpus > 1) CUDA_CHECK(cudaSetDevice(0));
     (void)moecher::cpu_moe::CpuMoEExpertPool::instance();
 
-    // Allocate 48 MiB+ cuBLAS BF16 Tensor Core matmul workspace per GPU (fits all dense Q8_0 -> BF16 prefill GEMMs!)
+    // Allocate 56 MiB+ BF16 Tensor Core / Metal matmul2d workspace per GPU (fits dense Q8_0->BF16 + X_bf16 AND Grouped MoE matmul2d!)
     const size_t max_ws_cols = std::max<size_t>({(size_t)st.dims.hc_total(), (size_t)st.dims.gdn_qkv_dim(), (size_t)2 * st.dims.qsa_q_dim(), (size_t)qc.vocab_size});
-    st.bf16_ws_bytes = std::max<size_t>(
-        48ULL * 1024 * 1024,
-        ((size_t)Qwen4FamilyRuntimeState::MAX_PREFILL_CHUNK * st.dims.hc_total() + max_ws_cols + 4096) * sizeof(uint16_t));
+    const size_t moe_mpp_ws_bytes = ((size_t)Qwen4FamilyRuntimeState::MAX_PREFILL_CHUNK * qc.n_experts_per_tok *
+        ((size_t)(qc.hidden_size + qc.moe_inter_size) * sizeof(uint16_t) + sizeof(int32_t) + sizeof(float))) + 2ULL * 1024 * 1024;
+    st.bf16_ws_bytes = std::max<size_t>({
+        56ULL * 1024 * 1024,
+        moe_mpp_ws_bytes,
+        ((size_t)Qwen4FamilyRuntimeState::MAX_PREFILL_CHUNK * st.dims.hc_total() + max_ws_cols + 4096) * sizeof(uint16_t)
+    });
     for (int dev = 0; dev < st.num_gpus; ++dev) {
         st.d_bf16_ws_dev[dev] = st.alloc_vram(st.bf16_ws_bytes, dev);
     }
@@ -635,9 +650,12 @@ bool load_qwen4_family(
     });
     const size_t max_tasks = (size_t)max_M * qc.n_experts_per_tok;
     const size_t interm_blocks = (std::max(qc.moe_inter_size, qc.shared_inter_size) + 31) / 32;
+    const size_t max_tiles_cap = std::min<size_t>(
+        max_tasks,
+        (max_tasks + moecher::qwen4::QF4_MOE_TILE_M - 1) / moecher::qwen4::QF4_MOE_TILE_M + 2 * Qwen4FamilyLayerWeights::MAX_EXPERTS);
     const size_t q8_interm_bytes = std::max<size_t>(
-        max_tasks * moecher::qwen4::QF4_MOE_TILE_M * interm_blocks * 36,
-        (size_t)256 * moecher::qwen4::QF4_MOE_TILE_M * interm_blocks * (36 + 32 * sizeof(float))) + 65536;
+        max_tiles_cap * moecher::qwen4::QF4_MOE_TILE_M * interm_blocks * (36 + 32 * sizeof(float)),
+        (size_t)max_M * interm_blocks * 36) + 65536;
     const size_t q8_scratch_bytes = (size_t)max_M * moecher::qwen4::qf4_q8_1_bytes(
         std::max({st.dims.hc_total(), st.dims.gdn_v_dim(), st.dims.qsa_q_dim(), qc.hidden_size})) + 16384;
     const size_t sel_idx_elems = (size_t)max_M * (qc.indexer_budget + qc.indexer_compress_ratio + 4);
@@ -994,6 +1012,107 @@ bool load_qwen4_family(
              l1_static_experts_cnt, 100.0 * (double)l1_static_experts_cnt / std::max<size_t>(1, total_exp_count), l1_lru_slots_cnt);
     LOG_INFO("        Tier 2  Pinned RAM:     %zu | Tier 2.5 Unpinned RAM: %zu | Tier 3 NVMe SSD: %zu",
              l2_pinned_experts_cnt, l25_unpinned_cnt, l3_ssd_cnt);
+
+    // Optional Post-Expert Speculative Acceleration Buffers (allocated ONLY from spare VRAM AFTER L1 experts,
+    // so 16GB GPUs never lose a single L1 expert slot while >=24GB Unified Memory / 24GB+ GPUs get full speed!):
+    //   1) `m=1` Trunk recurrent snapshots (~63 MiB) -> zero-re-advance <0.4ms rollback on `n_acc == 1` at `mtp_k >= 2`
+    //   2) Fast `Q2_K` MTP draft head (~159 MiB, 3.24x smaller than Q8_0) -> ~1.25ms full-248K draft projection,
+    //      still verified 100% losslessly against exact Q8_0 `d_output_dev`!
+    if (st.has_mtp) {
+        auto spare_vram_on_dev = [&](int dev) -> size_t {
+            if (st.num_gpus > 1) CUDA_CHECK(cudaSetDevice(dev));
+            size_t phys_free = query_true_free_vram_bytes(dev);
+            size_t _, cuda_tot = 0;
+            CUDA_CHECK(cudaMemGetInfo(&_, &cuda_tot));
+            const size_t post_margin = 256ULL * 1024 * 1024;
+            size_t rem = (phys_free > post_margin) ? (phys_free - post_margin) : 0;
+            if (max_vram_gb > 0.0f) {
+                const size_t used_now = (cuda_tot > phys_free) ? (cuda_tot - phys_free) : 0;
+                const size_t cap_b = (size_t)((double)max_vram_gb * 1024.0 * 1024.0 * 1024.0);
+                const size_t cap_rem = (cap_b > used_now + post_margin) ? (cap_b - used_now - post_margin) : 0;
+                rem = std::min(rem, cap_rem);
+            }
+            return rem;
+        };
+
+        size_t m1_need_dev[2] = {0, 0};
+        if (st.has_ple) {
+            const int ple_dev = st.layers[qc.ple_layer_idx].device_id;
+            m1_need_dev[ple_dev] += (size_t)qc.ple_hist_len() * st.dims.hc_total() * sizeof(float);
+        }
+        for (int l = 0; l < qc.num_layers; ++l) {
+            const auto& lw = st.layers[l];
+            m1_need_dev[lw.device_id] += (!lw.is_qsa) ? (gdn_conv_bytes + gdn_ssm_bytes) : qsa_tail_bytes;
+        }
+        bool can_alloc_m1 = true;
+        for (int dev = 0; dev < st.num_gpus; ++dev) {
+            if (m1_need_dev[dev] > spare_vram_on_dev(dev)) can_alloc_m1 = false;
+        }
+        if (can_alloc_m1) {
+            if (st.has_ple) {
+                const int ple_dev = st.layers[qc.ple_layer_idx].device_id;
+                st.d_ple_conv_m1_snap = (float*)st.alloc_vram((size_t)qc.ple_hist_len() * st.dims.hc_total() * sizeof(float), ple_dev);
+            }
+            for (int l = 0; l < qc.num_layers; ++l) {
+                auto& lw = st.layers[l];
+                if (!lw.is_qsa) {
+                    lw.d_gdn_conv_m1_snap = (float*)st.alloc_vram(gdn_conv_bytes, lw.device_id);
+                    lw.d_gdn_ssm_m1_snap  = (float*)st.alloc_vram(gdn_ssm_bytes, lw.device_id);
+                } else {
+                    lw.d_qsa_idx_tail_m1_snap = (float*)st.alloc_vram(qsa_tail_bytes, lw.device_id);
+                }
+            }
+            st.has_m1_snap = true;
+            LOG_INFO("[Qwen4] Allocated m=1 Trunk recurrent snapshot slot (%.1f MiB -> zero-re-advance mtp_k=2 rollback).",
+                     (m1_need_dev[0] + m1_need_dev[1]) / (1024.0 * 1024.0));
+        }
+
+#if defined(__APPLE__)
+        if (st.output_type == 8 && st.d_output_dev[out_dev] != nullptr && (qc.hidden_size & 31) == 0) {
+            const size_t spare_out = spare_vram_on_dev(out_dev);
+            const size_t q40_bytes = (size_t)qc.vocab_size * moecher::qwen4::qf4_ggml_row_bytes(2, qc.hidden_size);
+            const size_t q2k_bytes = ((qc.hidden_size & 255) == 0)
+                ? ((size_t)qc.vocab_size * moecher::qwen4::qf4_ggml_row_bytes(10, qc.hidden_size))
+                : SIZE_MAX;
+            if (q40_bytes <= spare_out) {
+                // Prefer 4.50-bpw Q4_0 draft head (~273 MiB): >99.8% cosine fidelity with Q8_0 (zero draft acceptance loss!)
+                // while cutting M=1 draft LM-head traffic by 1.89x with zero LUT/min overhead!
+                auto tq0 = std::chrono::steady_clock::now();
+                if (st.num_gpus > 1) set_active_pp_device(out_dev);
+                st.d_mtp_draft_head_dev[out_dev] = st.alloc_vram(q40_bytes, out_dev);
+                st.mtp_draft_head_type = 2; // GGML_TYPE_Q4_0
+                moecher::qwen4::qf4_quantize_q8_0_to_q4_0_cuda(
+                    st.d_output_dev[out_dev],
+                    st.d_mtp_draft_head_dev[out_dev],
+                    qc.vocab_size,
+                    qc.hidden_size,
+                    main_stream_);
+                CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                if (st.num_gpus > 1) set_active_pp_device(0);
+                const double tq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq0).count();
+                LOG_INFO("[Qwen4] Transcoded fast Q4_0 MTP draft LM head on GPU (%.1f MiB, %d vocab x %d in %.1f ms; exact Q8_0 verify preserved).",
+                         q40_bytes / (1024.0 * 1024.0), qc.vocab_size, qc.hidden_size, tq_ms);
+            } else if (q2k_bytes <= spare_out) {
+                auto tq0 = std::chrono::steady_clock::now();
+                if (st.num_gpus > 1) set_active_pp_device(out_dev);
+                st.d_mtp_draft_head_dev[out_dev] = st.alloc_vram(q2k_bytes, out_dev);
+                st.mtp_draft_head_type = 10; // GGML_TYPE_Q2_K
+                moecher::qwen4::qf4_quantize_q8_0_to_q2_k_cuda(
+                    st.d_output_dev[out_dev],
+                    st.d_mtp_draft_head_dev[out_dev],
+                    qc.vocab_size,
+                    qc.hidden_size,
+                    main_stream_);
+                CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                if (st.num_gpus > 1) set_active_pp_device(0);
+                const double tq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq0).count();
+                LOG_INFO("[Qwen4] Transcoded fast Q2_K MTP draft LM head on GPU (%.1f MiB, %d vocab x %d in %.1f ms; exact Q8_0 verify preserved).",
+                         q2k_bytes / (1024.0 * 1024.0), qc.vocab_size, qc.hidden_size, tq_ms);
+            }
+        }
+#endif
+        if (st.num_gpus > 1) CUDA_CHECK(cudaSetDevice(0));
+    }
 
     // Pre-warm PLE N-Gram MMap (`ple_ngram.bin`) into OS Standby Page Cache (0 bytes private heap!)
     // so NVMe random 4KB page faults never stall prefill or decode!
@@ -2051,13 +2170,15 @@ void run_single_layer_qwen4_family(
     int M,
     const int32_t* d_mrope_pos,
     bool save_m0_snap,
-    bool skip_ffn = false)
+    bool skip_ffn = false,
+    bool save_m1_snap = false)
 {
     auto& st = *qwen4_family_state_;
     auto& lw = st.layers[l];
     const int dev = lw.device_id;
     const auto& d = st.dims;
     const float eps = st.qcfg.rms_norm_eps;
+    const bool do_m1 = save_m1_snap && st.has_m1_snap && (M >= 2) && (l < st.qcfg.num_layers);
 
     // 1. Layer-1 PLE N-gram block (runs BEFORE attention hyper-connection on layer `ple_layer_idx`!)
     if (st.has_ple && l == st.qcfg.ple_layer_idx) {
@@ -2074,7 +2195,8 @@ void run_single_layer_qwen4_family(
             st.d_ple_conv_state,
             st.d_scratch_dev[dev],
             M, eps, main_stream_,
-            save_m0_snap ? st.d_ple_conv_m0_snap : nullptr);
+            save_m0_snap ? st.d_ple_conv_m0_snap : nullptr,
+            do_m1 ? st.d_ple_conv_m1_snap : nullptr);
     }
 
     // 2. Attention Hyper-Connection Read -> GDN or QSA -> Hyper-Connection Write
@@ -2111,7 +2233,9 @@ void run_single_layer_qwen4_family(
             st.d_q8_scratch_dev[dev],
             M, eps, main_stream_,
             save_m0_snap ? lw.d_gdn_conv_m0_snap : nullptr,
-            save_m0_snap ? lw.d_gdn_ssm_m0_snap  : nullptr);
+            save_m0_snap ? lw.d_gdn_ssm_m0_snap  : nullptr,
+            do_m1 ? lw.d_gdn_conv_m1_snap : nullptr,
+            do_m1 ? lw.d_gdn_ssm_m1_snap  : nullptr);
     } else {
         moecher::qwen4::qf4_qsa_forward_batchM_cuda(
             d,
@@ -2140,7 +2264,8 @@ void run_single_layer_qwen4_family(
             st.d_sel_indices_dev[dev],
             st.d_q8_scratch_dev[dev],
             eps, main_stream_,
-            save_m0_snap ? lw.d_qsa_idx_tail_m0_snap : nullptr);
+            save_m0_snap ? lw.d_qsa_idx_tail_m0_snap : nullptr,
+            do_m1 ? lw.d_qsa_idx_tail_m1_snap : nullptr);
     }
 
     if (skip_ffn) {

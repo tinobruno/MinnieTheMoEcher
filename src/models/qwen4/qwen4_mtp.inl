@@ -182,9 +182,10 @@ int draft_mtp_tokens_qwen4_family(
             st.qcfg.rms_norm_eps,
             main_stream_);
 
+        const bool use_fast_draft_head = (st.d_mtp_draft_head_dev[dev] != nullptr && st.mtp_draft_head_type != 0);
         moecher::qwen4::qf4_project_cuda(
-            st.output_type,
-            st.d_output_dev[dev],
+            use_fast_draft_head ? st.mtp_draft_head_type : st.output_type,
+            use_fast_draft_head ? st.d_mtp_draft_head_dev[dev] : st.d_output_dev[dev],
             st.d_x_dev[dev],
             st.d_x_q8_1_dev[dev],
             st.d_mtp_logits,
@@ -320,7 +321,8 @@ void verify_mtp_multi_qwen4_family(
         if (st.num_gpus > 1) set_active_pp_device(0);
     }
 
-    // 2. Run all 40 Trunk layers once for M = K + 1 with `save_m0_snap = true`!
+    // 2. Run all 40 Trunk layers once for M = K + 1 with `save_m0_snap = true` (and `save_m1_snap = true` when M >= 3)!
+    const bool save_m1 = st.has_m1_snap && (M >= 3);
     for (int l = 0; l < st.qcfg.num_layers; ++l) {
         const int dev = st.layers[l].device_id;
         if (st.num_gpus > 1 && active_pp_dev_ != dev) {
@@ -335,7 +337,7 @@ void verify_mtp_multi_qwen4_family(
             moecher::qwen4::qf4_bind_workspace_cuda(dev, cublas_handle_, st.d_bf16_ws_dev[dev], st.bf16_ws_bytes);
         }
         const int32_t* d_mp = use_mrope ? st.d_mrope_pos_dev[dev] : nullptr;
-        run_single_layer_qwen4_family(l, st.d_R_dev[dev], pos_start, M, d_mp, /*save_m0_snap=*/true);
+        run_single_layer_qwen4_family(l, st.d_R_dev[dev], pos_start, M, d_mp, /*save_m0_snap=*/true, /*skip_ffn=*/false, /*save_m1_snap=*/save_m1);
     }
 
     // 3. Save R_trunk[0 .. K] before final hc_head!
@@ -455,17 +457,24 @@ void verify_mtp_multi_qwen4_family(
             main_stream_));
         st.mtp_R_valid = true;
     } else {
-        // ==================== 0 <= n_acc < K (ROLLBACK TO m = 0 SNAPSHOT) ====================
-        for (int p = 0; p < K; ++p) {
+        // ==================== 0 <= n_acc < K (ROLLBACK TO m = 0 OR m = 1 SNAPSHOT) ====================
+        // When `n_acc >= 1` and `st.has_m1_snap` is active, restore the `m = 1` snapshot directly:
+        //   - For `K = 2` (`mtp_k = 2`), BOTH `n_acc = 0` AND `n_acc = 1` execute ZERO Trunk re-advance layers!
+        //   - For `K = 3..4`, `n_acc >= 2` only re-advances `n_acc - 1` tokens instead of `n_acc`.
+        const int snap_slot = (n_acc >= 1 && st.has_m1_snap) ? 1 : 0;
+        for (int p = snap_slot; p < K; ++p) {
             if (!st.token_history.empty()) st.token_history.pop_back();
         }
 
-        if (st.has_ple && st.d_ple_conv_state && st.d_ple_conv_m0_snap) {
-            if (st.num_gpus > 1) set_active_pp_device(st.layers[st.qcfg.ple_layer_idx].device_id);
-            CUDA_CHECK(cudaMemcpyAsync(
-                st.d_ple_conv_state, st.d_ple_conv_m0_snap,
-                (size_t)st.qcfg.ple_hist_len() * st.dims.hc_total() * sizeof(float),
-                cudaMemcpyDeviceToDevice, main_stream_));
+        if (st.has_ple && st.d_ple_conv_state) {
+            const float* ple_src = (snap_slot == 1) ? st.d_ple_conv_m1_snap : st.d_ple_conv_m0_snap;
+            if (ple_src != nullptr) {
+                if (st.num_gpus > 1) set_active_pp_device(st.layers[st.qcfg.ple_layer_idx].device_id);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    st.d_ple_conv_state, ple_src,
+                    (size_t)st.qcfg.ple_hist_len() * st.dims.hc_total() * sizeof(float),
+                    cudaMemcpyDeviceToDevice, main_stream_));
+            }
         }
         const size_t gdn_conv_bytes = 3 * (size_t)st.dims.gdn_qkv_dim() * sizeof(float);
         const size_t gdn_ssm_bytes  = (size_t)st.dims.gdn_v_heads * st.dims.gdn_head_dim * st.dims.gdn_head_dim * sizeof(float);
@@ -475,10 +484,13 @@ void verify_mtp_multi_qwen4_family(
             auto& lw = st.layers[l];
             if (st.num_gpus > 1 && active_pp_dev_ != lw.device_id) set_active_pp_device(lw.device_id);
             if (!lw.is_qsa) {
-                CUDA_CHECK(cudaMemcpyAsync(lw.d_gdn_conv_state, lw.d_gdn_conv_m0_snap, gdn_conv_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                CUDA_CHECK(cudaMemcpyAsync(lw.d_gdn_ssm_state,  lw.d_gdn_ssm_m0_snap,  gdn_ssm_bytes,  cudaMemcpyDeviceToDevice, main_stream_));
+                const float* c_src = (snap_slot == 1) ? lw.d_gdn_conv_m1_snap : lw.d_gdn_conv_m0_snap;
+                const float* s_src = (snap_slot == 1) ? lw.d_gdn_ssm_m1_snap  : lw.d_gdn_ssm_m0_snap;
+                CUDA_CHECK(cudaMemcpyAsync(lw.d_gdn_conv_state, c_src, gdn_conv_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(lw.d_gdn_ssm_state,  s_src, gdn_ssm_bytes,  cudaMemcpyDeviceToDevice, main_stream_));
             } else {
-                CUDA_CHECK(cudaMemcpyAsync(lw.d_qsa_idx_tail, lw.d_qsa_idx_tail_m0_snap, qsa_tail_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                const float* t_src = (snap_slot == 1) ? lw.d_qsa_idx_tail_m1_snap : lw.d_qsa_idx_tail_m0_snap;
+                CUDA_CHECK(cudaMemcpyAsync(lw.d_qsa_idx_tail, t_src, qsa_tail_bytes, cudaMemcpyDeviceToDevice, main_stream_));
             }
         }
         if (st.num_gpus > 1 && active_pp_dev_ != 0) {
@@ -489,28 +501,32 @@ void verify_mtp_multi_qwen4_family(
         if (n_acc > 0) {
             // Advance MTP KV cache using already-computed exact `d_mtp_verify_R_pair[0 .. n_acc - 1]`
             advance_mtp_kv_qwen4_family(st.d_mtp_verify_R_pair, draft_tokens, pos_start, n_acc);
+        }
 
-            // Re-advance Trunk recurrent/KV states for `draft_tokens[0 .. n_acc - 1]` at `pos_start + 1 .. pos_start + n_acc` (no lm_head!)
+        const int rem_adv = n_acc - snap_slot;
+        if (rem_adv > 0) {
+            // Re-advance Trunk recurrent/KV states ONLY for un-snapshotted `draft_tokens[snap_slot .. n_acc - 1]`
             moecher::qwen4::qf4_bind_workspace_cuda(0, cublas_handle_, st.d_bf16_ws_dev[0], st.bf16_ws_bytes);
-            for (int j = 0; j < n_acc; ++j) {
-                const int tok = (draft_tokens[j] >= 0 && draft_tokens[j] < st.qcfg.vocab_size) ? draft_tokens[j] : 0;
+            for (int j = 0; j < rem_adv; ++j) {
+                const int d_tok = draft_tokens[snap_slot + j];
+                const int tok = (d_tok >= 0 && d_tok < st.qcfg.vocab_size) ? d_tok : 0;
                 std::memcpy(
                     st.h_embd_stage + (size_t)j * st.token_embd_row_bytes,
                     st.h_token_embd + (size_t)tok * st.token_embd_row_bytes,
                     st.token_embd_row_bytes);
                 st.h_embd_row_idx[j] = j;
-                st.token_history.push_back(draft_tokens[j]);
+                st.token_history.push_back(d_tok);
             }
-            CUDA_CHECK(cudaMemcpyAsync(st.d_embd_stage_dev[0], st.h_embd_stage, (size_t)n_acc * st.token_embd_row_bytes, cudaMemcpyHostToDevice, main_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(st.d_embd_row_idx_dev[0], st.h_embd_row_idx, (size_t)n_acc * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(st.d_embd_stage_dev[0], st.h_embd_stage, (size_t)rem_adv * st.token_embd_row_bytes, cudaMemcpyHostToDevice, main_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(st.d_embd_row_idx_dev[0], st.h_embd_row_idx, (size_t)rem_adv * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
             moecher::qwen4::qf4_embed_to_hc_batchM_cuda(
                 st.token_embd_type, st.d_embd_stage_dev[0], st.token_embd_row_bytes, st.d_embd_row_idx_dev[0],
-                nullptr, -1, 0, st.d_R_dev[0], n_acc, st.qcfg.hidden_size, st.qcfg.hc_count, main_stream_);
-            if (st.has_ple) stage_ple_rows_qwen4_family((int)st.token_history.size() - n_acc, n_acc);
+                nullptr, -1, 0, st.d_R_dev[0], rem_adv, st.qcfg.hidden_size, st.qcfg.hc_count, main_stream_);
+            if (st.has_ple) stage_ple_rows_qwen4_family((int)st.token_history.size() - rem_adv, rem_adv);
             if (use_mrope) {
                 for (int dev = 0; dev < st.num_gpus; ++dev) {
                     if (st.num_gpus > 1) set_active_pp_device(dev);
-                    CUDA_CHECK(cudaMemcpyAsync(st.d_mrope_pos_dev[dev], mrope_batch + 3, (size_t)n_acc * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(st.d_mrope_pos_dev[dev], mrope_batch + 3 * (1 + snap_slot), (size_t)rem_adv * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
                 }
                 if (st.num_gpus > 1) set_active_pp_device(0);
             }
@@ -521,10 +537,10 @@ void verify_mtp_multi_qwen4_family(
                     const int prev_dev = active_pp_dev_;
                     set_active_pp_device(dev);
                     CUDA_CHECK(cudaStreamWaitEvent(main_stream_, st.stage_ready_event_dev[prev_dev], 0));
-                    CUDA_CHECK(cudaMemcpyAsync(st.d_R_dev[dev], st.d_R_dev[prev_dev], (size_t)n_acc * st.dims.hc_total() * sizeof(float), cudaMemcpyDefault, main_stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(st.d_R_dev[dev], st.d_R_dev[prev_dev], (size_t)rem_adv * st.dims.hc_total() * sizeof(float), cudaMemcpyDefault, main_stream_));
                     moecher::qwen4::qf4_bind_workspace_cuda(dev, cublas_handle_, st.d_bf16_ws_dev[dev], st.bf16_ws_bytes);
                 }
-                run_single_layer_qwen4_family(l, st.d_R_dev[dev], pos_start + 1, n_acc, use_mrope ? st.d_mrope_pos_dev[dev] : nullptr, /*save_m0_snap=*/false);
+                run_single_layer_qwen4_family(l, st.d_R_dev[dev], pos_start + 1 + snap_slot, rem_adv, use_mrope ? st.d_mrope_pos_dev[dev] : nullptr, /*save_m0_snap=*/false);
             }
             if (st.num_gpus > 1 && active_pp_dev_ != 0) {
                 CUDA_CHECK(cudaStreamSynchronize(main_stream_));
