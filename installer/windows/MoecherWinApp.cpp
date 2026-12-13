@@ -22,6 +22,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -29,11 +30,16 @@
 #include <dxgi.h>
 #include <winhttp.h>
 #include <objbase.h>
+#include <objidl.h>
+
+#include <algorithm>
+using std::min;
+using std::max;
+#include <gdiplus.h>
 
 #include <WebView2.h>
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -75,11 +81,50 @@ constexpr UINT IDM_HIDE_TO_TRAY      = 1011;
 constexpr UINT IDM_SHOW_WINDOW       = 1012;
 constexpr UINT IDM_ABOUT             = 1013;
 constexpr UINT IDM_QUIT_APP          = 1014;
+constexpr UINT IDM_WIN_MINIMIZE      = 1015;
+constexpr UINT IDM_WIN_MAX_RESTORE   = 1016;
 constexpr UINT IDM_QUICK_SWITCH_BASE = 2000;
 constexpr UINT IDM_QUICK_SWITCH_MAX  = 2199;
 
 constexpr wchar_t kWndClassName[]    = L"MinnieDesktopWorkbenchWnd";
+constexpr wchar_t kPopupClassName[]  = L"MinnieModernPopupMenuWnd";
 constexpr wchar_t kMutexName[]       = L"Local\\MinnieDesktopWorkbenchSingleton";
+
+void add_rounded_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float rad) {
+    path.Reset();
+    if (rad <= 0.5f || r.Width <= 1.0f || r.Height <= 1.0f) {
+        path.AddRectangle(r);
+        return;
+    }
+    float d = std::min({rad * 2.0f, r.Width, r.Height});
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void enable_win32_dark_menus() {
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    using SetPreferredAppModeFn = int(WINAPI*)(int);
+    using FlushMenuThemesFn     = void(WINAPI*)();
+    auto set_mode = reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
+    auto flush_th = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(ux, MAKEINTRESOURCEA(136)));
+    if (set_mode) set_mode(2 /*ForceDark*/);
+    if (flush_th) flush_th();
+}
+
+struct ModernMenuItem {
+    UINT cmd_id = 0;
+    std::wstring label;
+    std::wstring right_text;
+    bool separator = false;
+    bool header = false;
+    bool enabled = true;
+    bool checked = false;
+    bool danger = false;
+};
 
 // Minimal zero-WRL COM base helper for WebView2 callback interfaces
 template <typename Interface>
@@ -287,11 +332,27 @@ class MoecherWinLauncher {
 public:
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
+    HWND popup_hwnd_ = nullptr;
     HICON app_icon_ = nullptr;
-    HMENU quick_switch_menu_ = nullptr;
     NOTIFYICONDATAW nid_{};
     bool tray_added_ = false;
     bool shown_tray_balloon_ = false;
+
+    // Modern dark top-bar & rounded popup dropdown state
+    struct TopBarPill {
+        int id = -1; // 0..3 = menu dropdowns, 10 = security pill, 11 = status pill, 12 = hub/chat toggle
+        RECT rc{};
+    };
+    std::vector<TopBarPill> topbar_pills_;
+    int hovered_pill_id_ = -1;
+    int open_menu_id_ = -1;
+    ULONGLONG last_popup_close_tick_ = 0;
+    int closed_menu_id_ = -1;
+    bool tracking_mouse_ = false;
+    std::vector<ModernMenuItem> popup_items_;
+    std::vector<RECT> popup_item_rects_;
+    int popup_hover_idx_ = -1;
+    bool popup_tracking_mouse_ = false;
 
     ICoreWebView2Environment* webview_env_ = nullptr;
     ICoreWebView2Controller* webview_ctrl_ = nullptr;
@@ -338,6 +399,7 @@ public:
     explicit MoecherWinLauncher(HINSTANCE hinst) : hinst_(hinst) {}
 
     ~MoecherWinLauncher() {
+        close_popup_menu();
         stop_download_task();
         stop_engine_task();
         remove_tray_icon();
@@ -660,68 +722,696 @@ public:
     }
 
     // --------------------------------------------------------------------------
-    //  Window, Menu Bar & System Tray
+    //  Modern Dark Top Bar, Rounded Dark Popup Menus & System Tray
     // --------------------------------------------------------------------------
-    HMENU build_menu_bar() {
-        HMENU bar = CreateMenu();
+    int window_dpi() const {
+        if (hwnd_) {
+            UINT d = GetDpiForWindow(hwnd_);
+            if (d > 0) return (int)d;
+        }
+        return 96;
+    }
 
-        // 1. Minnie Menu
-        HMENU app_menu = CreatePopupMenu();
-        AppendMenuW(app_menu, MF_STRING, IDM_ABOUT, L"About Minnie (MinnieTheMoEcher)");
-        AppendMenuW(app_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(app_menu, MF_STRING, IDM_SHOW_HUB, L"Launcher, Agentic Permissions && Models...\tCtrl+M");
-        AppendMenuW(app_menu, MF_STRING, IDM_ADD_MODEL_FOLDER, L"Add Existing Model Folder...\tCtrl+O");
-        AppendMenuW(app_menu, MF_STRING, IDM_CHOOSE_WORKSPACE, L"Choose Agentic Workspace Folder...");
-        AppendMenuW(app_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(app_menu, MF_STRING, IDM_HIDE_TO_TRAY, L"Hide Minnie to System Tray\tCtrl+W");
-        AppendMenuW(app_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(app_menu, MF_STRING, IDM_QUIT_APP, L"Quit Minnie\tCtrl+Q");
-        AppendMenuW(bar, MF_POPUP, (UINT_PTR)app_menu, L"&Minnie");
+    int dp(int px) const {
+        return MulDiv(px, window_dpi(), 96);
+    }
 
-        // 2. Moecher Server Menu
-        HMENU srv_menu = CreatePopupMenu();
-        AppendMenuW(srv_menu, MF_STRING, IDM_SHOW_WORKBENCH, L"Open Active Workbench\tCtrl+1");
-        AppendMenuW(srv_menu, MF_STRING, IDM_SHOW_HUB, L"Configure Agentic && Tooling Mode...\tCtrl+2");
-        AppendMenuW(srv_menu, MF_STRING, IDM_OPEN_IN_BROWSER, L"Open in Default Browser\tCtrl+B");
-        AppendMenuW(srv_menu, MF_STRING, IDM_RELOAD_VIEW, L"Reload Page\tF5");
-        AppendMenuW(srv_menu, MF_SEPARATOR, 0, nullptr);
-        quick_switch_menu_ = CreatePopupMenu();
-        AppendMenuW(srv_menu, MF_POPUP, (UINT_PTR)quick_switch_menu_, L"Quick Switch Local Model");
-        AppendMenuW(srv_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(srv_menu, MF_STRING, IDM_OPEN_WORKSPACE, L"Open Workspace Folder in Explorer");
-        AppendMenuW(srv_menu, MF_STRING, IDM_OPEN_MODELS, L"Open Models Folder in Explorer");
-        AppendMenuW(srv_menu, MF_STRING, IDM_VIEW_LOG, L"View Moecher Engine Log (moecher.log)\tCtrl+L");
-        AppendMenuW(srv_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(srv_menu, MF_STRING, IDM_STOP_SERVER, L"Stop Active Moecher Server");
-        AppendMenuW(bar, MF_POPUP, (UINT_PTR)srv_menu, L"&Moecher Server");
+    int topbar_height_px() const {
+        return dp(38);
+    }
 
-        // 3. Window Menu
-        HMENU win_menu = CreatePopupMenu();
-        AppendMenuW(win_menu, MF_STRING, IDM_HIDE_TO_TRAY, L"Close Window (Keep Moecher Server in System Tray)\tCtrl+W");
-        AppendMenuW(bar, MF_POPUP, (UINT_PTR)win_menu, L"&Window");
-
-        return bar;
+    void refresh_topbar() {
+        if (!hwnd_) return;
+        RECT r{0, 0, 10000, topbar_height_px() + 2};
+        InvalidateRect(hwnd_, &r, FALSE);
     }
 
     void rebuild_quick_switch_menu() {
-        if (!quick_switch_menu_) return;
-        while (GetMenuItemCount(quick_switch_menu_) > 0) {
-            DeleteMenu(quick_switch_menu_, 0, MF_BYPOSITION);
+        refresh_topbar();
+    }
+
+    std::vector<ModernMenuItem> build_menu_items_for(int menu_id) const {
+        std::vector<ModernMenuItem> items;
+        auto add = [&](UINT id, const wchar_t* lbl, const wchar_t* sc = L"", bool en = true, bool chk = false, bool dng = false) {
+            ModernMenuItem it;
+            it.cmd_id = id;
+            it.label = lbl;
+            it.right_text = sc;
+            it.enabled = en;
+            it.checked = chk;
+            it.danger = dng;
+            items.push_back(std::move(it));
+        };
+        auto sep = [&]() {
+            ModernMenuItem it;
+            it.separator = true;
+            items.push_back(std::move(it));
+        };
+        auto hdr = [&](const std::wstring& txt) {
+            ModernMenuItem it;
+            it.header = true;
+            it.enabled = false;
+            it.label = txt;
+            items.push_back(std::move(it));
+        };
+
+        if (menu_id == 0) { // Minnie
+            add(IDM_SHOW_HUB, L"Model Hub & Agentic Permissions...", L"Ctrl+M", true, showing_hub_);
+            add(IDM_ADD_MODEL_FOLDER, L"Add Existing Model Folder...", L"Ctrl+O");
+            add(IDM_CHOOSE_WORKSPACE, L"Choose Workspace Sandbox Folder...");
+            sep();
+            add(IDM_ABOUT, L"About Minnie (MinnieTheMoEcher)");
+            add(IDM_HIDE_TO_TRAY, L"Hide Minnie to System Tray", L"Ctrl+W");
+            sep();
+            add(IDM_QUIT_APP, L"Quit Minnie", L"Ctrl+Q", true, false, true);
+        } else if (menu_id == 1) { // Moecher Server
+            add(IDM_SHOW_WORKBENCH, L"Open Active Chat Workbench", L"Ctrl+1", engine_ready_, engine_ready_ && !showing_hub_);
+            add(IDM_SHOW_HUB, L"Configure Agentic & Tooling Mode...", L"Ctrl+2");
+            add(IDM_OPEN_IN_BROWSER, L"Open Workbench in Default Browser", L"Ctrl+B", engine_ready_);
+            add(IDM_RELOAD_VIEW, L"Reload Current View", L"F5");
+            sep();
+            add(IDM_OPEN_WORKSPACE, L"Open Workspace Folder in Explorer");
+            add(IDM_OPEN_MODELS, L"Open Models Folder in Explorer");
+            add(IDM_VIEW_LOG, L"View Moecher Engine Log (moecher.log)", L"Ctrl+L");
+            sep();
+            add(IDM_STOP_SERVER, L"Stop Active Moecher Server", L"", engine_ready_ || is_engine_running(), false, true);
+        } else if (menu_id == 2) { // Switch Model
+            if (discovered_models_.empty()) {
+                add(IDM_SHOW_HUB, L"No local models found — open Model Hub...", L"Ctrl+M");
+            } else {
+                hdr(L"INSTALLED LOCAL MODELS");
+                size_t lim = std::min<size_t>(discovered_models_.size(), IDM_QUICK_SWITCH_MAX - IDM_QUICK_SWITCH_BASE + 1);
+                for (size_t i = 0; i < lim; ++i) {
+                    const auto& m = discovered_models_[i];
+                    wchar_t sz_buf[64];
+                    swprintf_s(sz_buf, L"%.1f GB", m.size_gb);
+                    bool active = engine_ready_ && to_lower_ascii(active_manifest_path_) == to_lower_ascii(m.manifest);
+                    add(IDM_QUICK_SWITCH_BASE + (UINT)i, utf8_to_wide(m.name).c_str(), sz_buf, true, active);
+                }
+                sep();
+                add(IDM_ADD_MODEL_FOLDER, L"+ Add Existing Model Folder...", L"Ctrl+O");
+            }
+        } else if (menu_id == 3) { // Window
+            add(IDM_WIN_MINIMIZE, L"Minimize Window");
+            add(IDM_WIN_MAX_RESTORE, IsZoomed(hwnd_) ? L"Restore Window Size" : L"Maximize Window");
+            sep();
+            add(IDM_HIDE_TO_TRAY, L"Close Window (Keep Moecher in System Tray)", L"Ctrl+W");
+        } else if (menu_id == 99) { // System Tray Menu
+            if (engine_ready_) {
+                hdr(L"\u25CF " + utf8_to_wide(active_model_name_) + L" (127.0.0.1:" + std::to_wstring(active_port_) + L")");
+            } else if (is_engine_running()) {
+                hdr(L"\u25D0 Starting " + utf8_to_wide(active_model_name_) + L"...");
+            } else {
+                hdr(L"\u25CB Moecher Server Idle");
+            }
+            hdr(utf8_to_wide(security_summary_label()));
+            sep();
+            add(IDM_SHOW_WINDOW, L"Show Minnie Window");
+            add(IDM_SHOW_WORKBENCH, L"Open Active Workbench", L"", engine_ready_);
+            add(IDM_OPEN_IN_BROWSER, L"Open Web UI in Browser", L"", engine_ready_);
+            add(IDM_SHOW_HUB, L"Model Hub & Agentic Permissions...");
+            if (!discovered_models_.empty()) {
+                sep();
+                hdr(L"QUICK SWITCH LOCAL MODEL");
+                size_t lim = std::min<size_t>(discovered_models_.size(), 8);
+                for (size_t i = 0; i < lim; ++i) {
+                    const auto& m = discovered_models_[i];
+                    wchar_t sz_buf[64];
+                    swprintf_s(sz_buf, L"%.1f GB", m.size_gb);
+                    bool active = engine_ready_ && to_lower_ascii(active_manifest_path_) == to_lower_ascii(m.manifest);
+                    add(IDM_QUICK_SWITCH_BASE + (UINT)i, utf8_to_wide(m.name).c_str(), sz_buf, true, active);
+                }
+            }
+            sep();
+            add(IDM_OPEN_WORKSPACE, L"Open Workspace Folder");
+            add(IDM_OPEN_MODELS, L"Open Models Folder");
+            add(IDM_VIEW_LOG, L"View Moecher Engine Log");
+            add(IDM_STOP_SERVER, L"Stop Moecher Server", L"", engine_ready_ || is_engine_running(), false, true);
+            sep();
+            add(IDM_QUIT_APP, L"Quit Minnie", L"", true, false, true);
         }
-        if (discovered_models_.empty()) {
-            AppendMenuW(quick_switch_menu_, MF_STRING, IDM_SHOW_HUB, L"No local models yet — click Launcher...");
+        return items;
+    }
+
+    void close_popup_menu() {
+        if (popup_hwnd_) {
+            closed_menu_id_ = open_menu_id_;
+            last_popup_close_tick_ = GetTickCount64();
+            HWND ph = popup_hwnd_;
+            popup_hwnd_ = nullptr;
+            open_menu_id_ = -1;
+            popup_hover_idx_ = -1;
+            DestroyWindow(ph);
+            refresh_topbar();
+        }
+    }
+
+    void open_modern_popup(int menu_id, int screen_x, int screen_y, bool anchor_bottom = false) {
+        close_popup_menu();
+        popup_items_ = build_menu_items_for(menu_id);
+        if (popup_items_.empty()) return;
+
+        open_menu_id_ = menu_id;
+        popup_hover_idx_ = -1;
+        popup_item_rects_.clear();
+        popup_item_rects_.resize(popup_items_.size(), RECT{});
+
+        const float scale = (float)window_dpi() / 96.0f;
+        const int pad_x = dp(6);
+        const int pad_y = dp(6);
+        const int row_h = dp(31);
+        const int hdr_h = dp(24);
+        const int sep_h = dp(9);
+
+        // Measure ideal popup width
+        HDC hdc = GetDC(hwnd_);
+        float max_w = (float)dp(230);
+        {
+            Gdiplus::Graphics g(hdc);
+            Gdiplus::Font font_lbl(L"Segoe UI Semibold", 9.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+            Gdiplus::Font font_hdr(L"Segoe UI Semibold", 8.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+            for (const auto& it : popup_items_) {
+                if (it.separator) continue;
+                Gdiplus::RectF b1, b2;
+                g.MeasureString(it.label.c_str(), -1, it.header ? &font_hdr : &font_lbl, Gdiplus::PointF(0, 0), &b1);
+                if (!it.right_text.empty()) {
+                    g.MeasureString(it.right_text.c_str(), -1, &font_lbl, Gdiplus::PointF(0, 0), &b2);
+                }
+                float w = b1.Width + b2.Width + (it.header ? 40.0f : 116.0f) * scale;
+                if (w > max_w) max_w = w;
+            }
+        }
+        ReleaseDC(hwnd_, hdc);
+
+        int pop_w = std::min(dp(500), (int)std::ceil(max_w));
+        int cur_y = pad_y;
+        for (size_t i = 0; i < popup_items_.size(); ++i) {
+            const auto& it = popup_items_[i];
+            int h = it.separator ? sep_h : (it.header ? hdr_h : row_h);
+            popup_item_rects_[i] = RECT{pad_x, cur_y, pop_w - pad_x, cur_y + h};
+            cur_y += h;
+        }
+        int pop_h = cur_y + pad_y;
+
+        if (anchor_bottom) {
+            screen_y -= pop_h;
+        }
+
+        // Clamp inside target monitor work area
+        POINT anchor_pt{screen_x, screen_y};
+        HMONITOR mon = MonitorFromPoint(anchor_pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            if (screen_x + pop_w > mi.rcWork.right - 6) screen_x = mi.rcWork.right - pop_w - 6;
+            if (screen_x < mi.rcWork.left + 6) screen_x = mi.rcWork.left + 6;
+            if (screen_y + pop_h > mi.rcWork.bottom - 6) screen_y = mi.rcWork.bottom - pop_h - 6;
+            if (screen_y < mi.rcWork.top + 6) screen_y = mi.rcWork.top + 6;
+        }
+
+        popup_hwnd_ = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            kPopupClassName,
+            L"",
+            WS_POPUP,
+            screen_x, screen_y, pop_w, pop_h,
+            hwnd_, nullptr, hinst_, this);
+        if (!popup_hwnd_) {
+            open_menu_id_ = -1;
             return;
         }
-        size_t lim = std::min<size_t>(discovered_models_.size(), IDM_QUICK_SWITCH_MAX - IDM_QUICK_SWITCH_BASE + 1);
-        for (size_t i = 0; i < lim; ++i) {
-            const auto& m = discovered_models_[i];
-            wchar_t buf[512];
-            swprintf_s(buf, L"%s (%.1f GB)", utf8_to_wide(m.name).c_str(), m.size_gb);
-            UINT flags = MF_STRING;
-            if (engine_ready_ && to_lower_ascii(active_manifest_path_) == to_lower_ascii(m.manifest)) {
-                flags |= MF_CHECKED;
+
+        BOOL dark = TRUE;
+        DwmSetWindowAttribute(popup_hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+        DWORD corner = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(popup_hwnd_, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+        COLORREF border_col = RGB(45, 55, 83);
+        DwmSetWindowAttribute(popup_hwnd_, 34 /*DWMWA_BORDER_COLOR*/, &border_col, sizeof(border_col));
+
+        ShowWindow(popup_hwnd_, SW_SHOW);
+        SetForegroundWindow(popup_hwnd_);
+        SetFocus(popup_hwnd_);
+        refresh_topbar();
+    }
+
+    void paint_popup_menu(HWND phwnd) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(phwnd, &ps);
+        RECT rc{};
+        GetClientRect(phwnd, &rc);
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) {
+            EndPaint(phwnd, &ps);
+            return;
+        }
+
+        HDC mem_dc = CreateCompatibleDC(hdc);
+        HBITMAP mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+        HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+
+        {
+            Gdiplus::Graphics g(mem_dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+            Gdiplus::SolidBrush bg_brush(Gdiplus::Color(255, 20, 24, 36));
+            g.FillRectangle(&bg_brush, 0, 0, w, h);
+
+            Gdiplus::Pen border_pen(Gdiplus::Color(255, 46, 56, 84), 1.0f);
+            g.DrawRectangle(&border_pen, 0, 0, w - 1, h - 1);
+
+            Gdiplus::Font font_lbl(L"Segoe UI", 9.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+            Gdiplus::Font font_chk(L"Segoe UI Semibold", 9.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+            Gdiplus::Font font_hdr(L"Segoe UI Semibold", 8.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+            Gdiplus::Font font_rt(L"Segoe UI", 8.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+
+            Gdiplus::StringFormat sf_left;
+            sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+            Gdiplus::StringFormat sf_right;
+            sf_right.SetAlignment(Gdiplus::StringAlignmentFar);
+            sf_right.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf_right.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+            for (size_t i = 0; i < popup_items_.size() && i < popup_item_rects_.size(); ++i) {
+                const auto& it = popup_items_[i];
+                const RECT& ir = popup_item_rects_[i];
+                if (it.separator) {
+                    int sy = (ir.top + ir.bottom) / 2;
+                    Gdiplus::Pen sp(Gdiplus::Color(255, 36, 43, 64), 1.0f);
+                    g.DrawLine(&sp, ir.left + dp(6), sy, ir.right - dp(6), sy);
+                    continue;
+                }
+                if (it.header) {
+                    Gdiplus::SolidBrush hb(Gdiplus::Color(255, 148, 163, 184));
+                    Gdiplus::RectF hr((float)(ir.left + dp(10)), (float)ir.top, (float)(ir.right - ir.left - dp(16)), (float)(ir.bottom - ir.top));
+                    g.DrawString(it.label.c_str(), -1, &font_hdr, hr, &sf_left, &hb);
+                    continue;
+                }
+
+                bool hov = ((int)i == popup_hover_idx_) && it.enabled;
+                if (hov) {
+                    Gdiplus::GraphicsPath hp;
+                    Gdiplus::RectF hrf((float)ir.left, (float)ir.top, (float)(ir.right - ir.left), (float)(ir.bottom - ir.top));
+                    add_rounded_rect(hp, hrf, (float)dp(6));
+                    Gdiplus::SolidBrush hfill(it.danger ? Gdiplus::Color(48, 239, 68, 68) : Gdiplus::Color(255, 35, 42, 66));
+                    Gdiplus::Pen hpen(it.danger ? Gdiplus::Color(150, 220, 38, 38) : Gdiplus::Color(180, 79, 92, 138), 1.0f);
+                    g.FillPath(&hfill, &hp);
+                    g.DrawPath(&hpen, &hp);
+                }
+
+                if (it.checked) {
+                    float dot_r = (float)dp(4);
+                    float cx = (float)(ir.left + dp(12));
+                    float cy = (float)(ir.top + ir.bottom) * 0.5f;
+                    Gdiplus::SolidBrush glow_b(Gdiplus::Color(70, 16, 185, 129));
+                    g.FillEllipse(&glow_b, cx - dot_r * 1.6f, cy - dot_r * 1.6f, dot_r * 3.2f, dot_r * 3.2f);
+                    Gdiplus::SolidBrush dot_b(Gdiplus::Color(255, 52, 211, 153));
+                    g.FillEllipse(&dot_b, cx - dot_r, cy - dot_r, dot_r * 2.0f, dot_r * 2.0f);
+                }
+
+                Gdiplus::Color txt_col = !it.enabled
+                    ? Gdiplus::Color(255, 86, 98, 124)
+                    : (it.danger && hov
+                        ? Gdiplus::Color(255, 254, 202, 202)
+                        : (it.danger
+                            ? Gdiplus::Color(255, 248, 165, 165)
+                            : (it.checked ? Gdiplus::Color(255, 167, 243, 208) : Gdiplus::Color(255, 238, 242, 255))));
+
+                Gdiplus::SolidBrush tb(txt_col);
+                float left_pad = (float)(ir.left + dp(24));
+                float right_pad = (float)(ir.right - dp(10));
+                float right_reserve = it.right_text.empty() ? 0.0f : (float)dp(64);
+                Gdiplus::RectF lr(left_pad, (float)ir.top, std::max(10.0f, right_pad - left_pad - right_reserve), (float)(ir.bottom - ir.top));
+                g.DrawString(it.label.c_str(), -1, it.checked ? &font_chk : &font_lbl, lr, &sf_left, &tb);
+
+                if (!it.right_text.empty()) {
+                    Gdiplus::SolidBrush rb(hov ? Gdiplus::Color(255, 165, 180, 252) : Gdiplus::Color(255, 116, 130, 158));
+                    Gdiplus::RectF rr(right_pad - (float)dp(80), (float)ir.top, (float)dp(80), (float)(ir.bottom - ir.top));
+                    g.DrawString(it.right_text.c_str(), -1, &font_rt, rr, &sf_right, &rb);
+                }
             }
-            AppendMenuW(quick_switch_menu_, flags, IDM_QUICK_SWITCH_BASE + (UINT)i, buf);
+        }
+
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(phwnd, &ps);
+    }
+
+    static LRESULT CALLBACK StaticPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        MoecherWinLauncher* self = nullptr;
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            self = static_cast<MoecherWinLauncher*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        } else {
+            self = reinterpret_cast<MoecherWinLauncher*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        return self ? self->popup_wnd_proc(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    LRESULT popup_wnd_proc(HWND phwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT:
+                paint_popup_menu(phwnd);
+                return 0;
+            case WM_MOUSEMOVE: {
+                if (!popup_tracking_mouse_) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, phwnd, 0};
+                    TrackMouseEvent(&tme);
+                    popup_tracking_mouse_ = true;
+                }
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                int hit = -1;
+                for (size_t i = 0; i < popup_items_.size() && i < popup_item_rects_.size(); ++i) {
+                    const auto& it = popup_items_[i];
+                    if (!it.separator && !it.header && it.enabled && PtInRect(&popup_item_rects_[i], pt)) {
+                        hit = (int)i;
+                        break;
+                    }
+                }
+                if (hit != popup_hover_idx_) {
+                    popup_hover_idx_ = hit;
+                    InvalidateRect(phwnd, nullptr, FALSE);
+                }
+                SetCursor(LoadCursorW(nullptr, hit >= 0 ? IDC_HAND : IDC_ARROW));
+                return 0;
+            }
+            case WM_MOUSELEAVE:
+                popup_tracking_mouse_ = false;
+                if (popup_hover_idx_ != -1) {
+                    popup_hover_idx_ = -1;
+                    InvalidateRect(phwnd, nullptr, FALSE);
+                }
+                return 0;
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP: {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                for (size_t i = 0; i < popup_items_.size() && i < popup_item_rects_.size(); ++i) {
+                    const auto& it = popup_items_[i];
+                    if (!it.separator && !it.header && it.enabled && PtInRect(&popup_item_rects_[i], pt)) {
+                        if (msg == WM_LBUTTONUP) {
+                            UINT cmd = it.cmd_id;
+                            close_popup_menu();
+                            if (cmd != 0) PostMessageW(hwnd_, WM_COMMAND, cmd, 0);
+                        }
+                        return 0;
+                    }
+                }
+                return 0;
+            }
+            case WM_KEYDOWN: {
+                if (wp == VK_ESCAPE) {
+                    close_popup_menu();
+                    return 0;
+                }
+                if (wp == VK_DOWN || wp == VK_UP) {
+                    int n = (int)popup_items_.size();
+                    if (n > 0) {
+                        int step = (wp == VK_DOWN) ? 1 : -1;
+                        int idx = popup_hover_idx_;
+                        for (int tries = 0; tries < n; ++tries) {
+                            idx = (idx + step + n) % n;
+                            if (!popup_items_[idx].separator && !popup_items_[idx].header && popup_items_[idx].enabled) {
+                                popup_hover_idx_ = idx;
+                                InvalidateRect(phwnd, nullptr, FALSE);
+                                break;
+                            }
+                        }
+                    }
+                    return 0;
+                }
+                if (wp == VK_RETURN && popup_hover_idx_ >= 0 && popup_hover_idx_ < (int)popup_items_.size()) {
+                    const auto& it = popup_items_[popup_hover_idx_];
+                    if (!it.separator && !it.header && it.enabled && it.cmd_id != 0) {
+                        UINT cmd = it.cmd_id;
+                        close_popup_menu();
+                        PostMessageW(hwnd_, WM_COMMAND, cmd, 0);
+                    }
+                    return 0;
+                }
+                break;
+            }
+            case WM_ACTIVATE:
+                if (LOWORD(wp) == WA_INACTIVE && popup_hwnd_ == phwnd) {
+                    close_popup_menu();
+                    return 0;
+                }
+                break;
+        }
+        return DefWindowProcW(phwnd, msg, wp, lp);
+    }
+
+    void paint_top_bar() {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd_, &ps);
+        RECT client_rc{};
+        GetClientRect(hwnd_, &client_rc);
+        int w = client_rc.right - client_rc.left;
+        int tbh = topbar_height_px();
+        if (w <= 0 || tbh <= 0) {
+            EndPaint(hwnd_, &ps);
+            return;
+        }
+
+        HDC mem_dc = CreateCompatibleDC(hdc);
+        HBITMAP mem_bmp = CreateCompatibleBitmap(hdc, w, tbh);
+        HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+
+        topbar_pills_.clear();
+
+        {
+            Gdiplus::Graphics g(mem_dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+            // Sleek dark #0b0d14 header bar + subtle bottom hairline
+            Gdiplus::SolidBrush bar_bg(Gdiplus::Color(255, 11, 13, 20));
+            g.FillRectangle(&bar_bg, 0, 0, w, tbh);
+            Gdiplus::Pen line_pen(Gdiplus::Color(255, 34, 41, 61), 1.0f);
+            g.DrawLine(&line_pen, 0, tbh - 1, w, tbh - 1);
+
+            Gdiplus::Font font_menu(L"Segoe UI Semibold", 9.25f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+            Gdiplus::Font font_pill(L"Segoe UI Semibold", 8.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+            const int pill_h = dp(26);
+            const int pill_y = (tbh - pill_h) / 2;
+            int cur_x = dp(10);
+
+            // Draw mini glowing Minnie M.O.E fox-ears glyph in top-left of toolbar
+            {
+                float gx = (float)cur_x;
+                float gy = (float)pill_y + (float)dp(3);
+                float gs = (float)dp(20);
+                Gdiplus::Pen m_pen(Gdiplus::Color(235, 226, 232, 240), std::max(1.5f, (float)dp(2)));
+                m_pen.SetLineJoin(Gdiplus::LineJoinRound);
+                Gdiplus::PointF pts[5] = {
+                    {gx + gs * 0.14f, gy + gs * 0.90f},
+                    {gx + gs * 0.10f, gy + gs * 0.12f},
+                    {gx + gs * 0.50f, gy + gs * 0.44f},
+                    {gx + gs * 0.90f, gy + gs * 0.12f},
+                    {gx + gs * 0.86f, gy + gs * 0.90f}
+                };
+                g.DrawLines(&m_pen, pts, 5);
+                Gdiplus::SolidBrush eye_b(Gdiplus::Color(240, 226, 232, 240));
+                g.FillEllipse(&eye_b, gx + gs * 0.28f, gy + gs * 0.48f, gs * 0.16f, gs * 0.36f);
+                g.FillEllipse(&eye_b, gx + gs * 0.56f, gy + gs * 0.48f, gs * 0.16f, gs * 0.36f);
+                cur_x += dp(28);
+            }
+
+            // Left menu triggers (0..3)
+            const wchar_t* menu_labels[4] = {
+                L"Minnie",
+                L"Moecher Server",
+                L"Switch Model",
+                L"Window"
+            };
+            for (int i = 0; i < 4; ++i) {
+                Gdiplus::RectF mb;
+                g.MeasureString(menu_labels[i], -1, &font_menu, Gdiplus::PointF(0, 0), &mb);
+                int pw = (int)std::ceil(mb.Width) + dp(26);
+                RECT pr{cur_x, pill_y, cur_x + pw, pill_y + pill_h};
+                topbar_pills_.push_back({i, pr});
+
+                bool is_open = (open_menu_id_ == i);
+                bool is_hov  = (hovered_pill_id_ == i);
+                if (is_open || is_hov) {
+                    Gdiplus::GraphicsPath gp;
+                    add_rounded_rect(gp, Gdiplus::RectF((float)pr.left, (float)pr.top, (float)pw, (float)pill_h), (float)dp(6));
+                    Gdiplus::SolidBrush pf(is_open ? Gdiplus::Color(56, 124, 58, 237) : Gdiplus::Color(255, 28, 34, 52));
+                    Gdiplus::Pen pp(is_open ? Gdiplus::Color(210, 139, 92, 246) : Gdiplus::Color(180, 58, 69, 102), 1.0f);
+                    g.FillPath(&pf, &gp);
+                    g.DrawPath(&pp, &gp);
+                }
+
+                Gdiplus::SolidBrush tb((is_open || is_hov) ? Gdiplus::Color(255, 248, 250, 255) : Gdiplus::Color(255, 203, 213, 225));
+                Gdiplus::RectF tr((float)(pr.left + dp(9)), (float)pr.top, (float)(pw - dp(18)), (float)pill_h);
+                g.DrawString(menu_labels[i], -1, &font_menu, tr, &sf_center, &tb);
+
+                // Crisp vector chevron
+                float cx = (float)(pr.right - dp(12));
+                float cy = (float)(pr.top + pill_h * 0.52f);
+                float cs = (float)dp(3);
+                Gdiplus::Pen chev_pen((is_open || is_hov) ? Gdiplus::Color(255, 199, 210, 254) : Gdiplus::Color(255, 124, 138, 165), 1.4f);
+                Gdiplus::PointF cpts[3] = {{cx - cs, cy - cs * 0.5f}, {cx, cy + cs * 0.6f}, {cx + cs, cy - cs * 0.5f}};
+                g.DrawLines(&chev_pen, cpts, 3);
+
+                cur_x += pw + dp(4);
+            }
+
+            // Right-aligned interactive status & view-toggle pills
+            int right_x = w - dp(10);
+
+            auto draw_right_pill = [&](int id, const std::wstring& text, Gdiplus::Color fill_c, Gdiplus::Color border_c, Gdiplus::Color text_c, bool with_dot, Gdiplus::Color dot_c) {
+                Gdiplus::RectF mb;
+                g.MeasureString(text.c_str(), -1, &font_pill, Gdiplus::PointF(0, 0), &mb);
+                int dot_extra = with_dot ? dp(14) : 0;
+                int pw = (int)std::ceil(mb.Width) + dp(18) + dot_extra;
+                if (right_x - pw < cur_x + dp(12)) return;
+                RECT pr{right_x - pw, pill_y, right_x, pill_y + pill_h};
+                topbar_pills_.push_back({id, pr});
+
+                bool hov = (hovered_pill_id_ == id);
+                Gdiplus::GraphicsPath gp;
+                add_rounded_rect(gp, Gdiplus::RectF((float)pr.left, (float)pr.top, (float)pw, (float)pill_h), (float)dp(13));
+                Gdiplus::Color fc = hov
+                    ? Gdiplus::Color((BYTE)std::min(255, (int)fill_c.GetA() + 28), fill_c.GetR(), fill_c.GetG(), fill_c.GetB())
+                    : fill_c;
+                Gdiplus::SolidBrush pf(fc);
+                Gdiplus::Pen pp(border_c, 1.0f);
+                g.FillPath(&pf, &gp);
+                g.DrawPath(&pp, &gp);
+
+                float tx = (float)(pr.left + dp(9));
+                if (with_dot) {
+                    float dr = (float)dp(3);
+                    float dcx = tx + dr + (float)dp(1);
+                    float dcy = (float)pr.top + (float)pill_h * 0.5f;
+                    Gdiplus::SolidBrush db(dot_c);
+                    g.FillEllipse(&db, dcx - dr, dcy - dr, dr * 2.0f, dr * 2.0f);
+                    tx += (float)dp(13);
+                }
+
+                Gdiplus::SolidBrush tb(text_c);
+                Gdiplus::RectF tr(tx, (float)pr.top, (float)(pr.right - (int)tx - dp(6)), (float)pill_h);
+                g.DrawString(text.c_str(), -1, &font_pill, tr, &sf_center, &tb);
+
+                right_x -= (pw + dp(6));
+            };
+
+            // 1. Primary View Toggle Pill (when server is running)
+            if (engine_ready_) {
+                if (!showing_hub_) {
+                    draw_right_pill(
+                        12, L"Model Hub",
+                        Gdiplus::Color(48, 124, 58, 237),
+                        Gdiplus::Color(190, 139, 92, 246),
+                        Gdiplus::Color(255, 224, 231, 255),
+                        false, Gdiplus::Color());
+                } else {
+                    draw_right_pill(
+                        12, L"Workbench \u2192",
+                        Gdiplus::Color(46, 16, 185, 129),
+                        Gdiplus::Color(190, 5, 150, 105),
+                        Gdiplus::Color(255, 167, 243, 208),
+                        false, Gdiplus::Color());
+                }
+            }
+
+            // 2. Runtime Status Pill
+            if (engine_ready_) {
+                std::string short_nm = active_model_name_;
+                if (short_nm.size() > 26) short_nm = short_nm.substr(0, 24) + "..";
+                std::wstring st_txt = utf8_to_wide(short_nm) + L"  :" + std::to_wstring(active_port_);
+                draw_right_pill(
+                    11, st_txt,
+                    Gdiplus::Color(34, 16, 185, 129),
+                    Gdiplus::Color(150, 5, 150, 105),
+                    Gdiplus::Color(255, 167, 243, 208),
+                    true, Gdiplus::Color(255, 52, 211, 153));
+            } else if (is_engine_running()) {
+                draw_right_pill(
+                    11, L"Starting Moecher...",
+                    Gdiplus::Color(38, 245, 158, 11),
+                    Gdiplus::Color(160, 217, 119, 6),
+                    Gdiplus::Color(255, 253, 230, 138),
+                    true, Gdiplus::Color(255, 251, 191, 36));
+            } else {
+                draw_right_pill(
+                    11, L"Moecher Idle",
+                    Gdiplus::Color(255, 22, 27, 41),
+                    Gdiplus::Color(255, 44, 53, 78),
+                    Gdiplus::Color(255, 148, 163, 184),
+                    true, Gdiplus::Color(255, 100, 116, 139));
+            }
+
+            // 3. Security Mode Pill
+            if (allow_host_exec_ || headless_browsing_) {
+                draw_right_pill(
+                    10, L"Host Exec",
+                    Gdiplus::Color(46, 239, 68, 68),
+                    Gdiplus::Color(185, 220, 38, 38),
+                    Gdiplus::Color(255, 252, 165, 165),
+                    true, Gdiplus::Color(255, 248, 113, 113));
+            } else if (allow_file_write_) {
+                draw_right_pill(
+                    10, L"Workspace Write",
+                    Gdiplus::Color(40, 245, 158, 11),
+                    Gdiplus::Color(175, 217, 119, 6),
+                    Gdiplus::Color(255, 252, 211, 77),
+                    true, Gdiplus::Color(255, 251, 191, 36));
+            } else if (enable_tools_ || agentic_mode_) {
+                draw_right_pill(
+                    10, agentic_mode_ ? L"Agentic Mode" : L"Tools Enabled",
+                    Gdiplus::Color(40, 59, 130, 246),
+                    Gdiplus::Color(175, 37, 99, 235),
+                    Gdiplus::Color(255, 147, 197, 253),
+                    true, Gdiplus::Color(255, 96, 165, 250));
+            } else {
+                draw_right_pill(
+                    10, L"Safe Mode",
+                    Gdiplus::Color(28, 16, 185, 129),
+                    Gdiplus::Color(120, 5, 150, 105),
+                    Gdiplus::Color(255, 110, 231, 183),
+                    true, Gdiplus::Color(255, 52, 211, 153));
+            }
+        }
+
+        BitBlt(hdc, 0, 0, w, tbh, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd_, &ps);
+    }
+
+    int hit_test_topbar_pill(POINT pt) const {
+        for (const auto& p : topbar_pills_) {
+            if (PtInRect(&p.rc, pt)) return p.id;
+        }
+        return -1;
+    }
+
+    void trigger_topbar_menu(int pill_id) {
+        for (const auto& p : topbar_pills_) {
+            if (p.id == pill_id) {
+                POINT pt{p.rc.left, p.rc.bottom + dp(3)};
+                ClientToScreen(hwnd_, &pt);
+                open_modern_popup(pill_id, pt.x, pt.y, false);
+                return;
+            }
         }
     }
 
@@ -742,6 +1432,16 @@ public:
         wc.lpszClassName = kWndClassName;
         RegisterClassExW(&wc);
 
+        WNDCLASSEXW pwc{};
+        pwc.cbSize        = sizeof(pwc);
+        pwc.style         = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
+        pwc.lpfnWndProc   = &MoecherWinLauncher::StaticPopupWndProc;
+        pwc.hInstance     = hinst_;
+        pwc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+        pwc.hbrBackground = CreateSolidBrush(RGB(20, 24, 36));
+        pwc.lpszClassName = kPopupClassName;
+        RegisterClassExW(&pwc);
+
         int scr_w = GetSystemMetrics(SM_CXSCREEN);
         int scr_h = GetSystemMetrics(SM_CYSCREEN);
         int w = std::min(1360, std::max(960, scr_w - 80));
@@ -753,18 +1453,22 @@ public:
             ? L"Minnie — Moecher AMD HIP AI Workbench"
             : L"Minnie — Moecher NVIDIA CUDA AI Workbench";
 
+        // No legacy white Win32 HMENU bar (nullptr)! We draw a modern dark Fluent/macOS-style top bar instead.
         hwnd_ = CreateWindowExW(
             0, kWndClassName, title.c_str(),
             WS_OVERLAPPEDWINDOW,
             x, y, w, h,
-            nullptr, build_menu_bar(), hinst_, this);
+            nullptr, nullptr, hinst_, this);
         if (!hwnd_) return false;
 
-        // Enable Windows 10/11 immersive dark titlebar
+        // Enable Windows 10/11 immersive dark titlebar & seamless #0b0d14 caption color
         BOOL use_dark = TRUE;
         DwmSetWindowAttribute(hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &use_dark, sizeof(use_dark));
+        COLORREF caption_col = RGB(11, 13, 20);
+        DwmSetWindowAttribute(hwnd_, 35 /*DWMWA_CAPTION_COLOR*/, &caption_col, sizeof(caption_col));
+        COLORREF text_col = RGB(226, 232, 240);
+        DwmSetWindowAttribute(hwnd_, 36 /*DWMWA_TEXT_COLOR*/, &text_col, sizeof(text_col));
 
-        rebuild_quick_switch_menu();
         ShowWindow(hwnd_, SW_SHOW);
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd_);
@@ -810,50 +1514,9 @@ public:
     }
 
     void show_tray_context_menu() {
-        HMENU menu = CreatePopupMenu();
-        std::wstring status_line = L"\u25CB Moecher Server Idle \u2014 Select a Model";
-        if (engine_ready_) {
-            status_line = L"\u25CF " + utf8_to_wide(active_model_name_) + L" (127.0.0.1:" + std::to_wstring(active_port_) + L")";
-        } else if (is_engine_running()) {
-            status_line = L"\u25D0 Loading " + utf8_to_wide(active_model_name_) + L"...";
-        }
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_line.c_str());
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, utf8_to_wide(security_summary_label()).c_str());
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-        AppendMenuW(menu, MF_STRING, IDM_SHOW_WINDOW, L"Show Minnie Window");
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_IN_BROWSER, L"Open Web UI in Browser");
-        AppendMenuW(menu, MF_STRING, IDM_SHOW_HUB, L"Launcher, Agentic Mode && Models...");
-
-        HMENU qs = CreatePopupMenu();
-        if (discovered_models_.empty()) {
-            AppendMenuW(qs, MF_STRING, IDM_SHOW_HUB, L"No local models yet — click Launcher...");
-        } else {
-            size_t lim = std::min<size_t>(discovered_models_.size(), IDM_QUICK_SWITCH_MAX - IDM_QUICK_SWITCH_BASE + 1);
-            for (size_t i = 0; i < lim; ++i) {
-                const auto& m = discovered_models_[i];
-                wchar_t buf[512];
-                swprintf_s(buf, L"%s (%.1f GB)", utf8_to_wide(m.name).c_str(), m.size_gb);
-                UINT fl = MF_STRING;
-                if (engine_ready_ && to_lower_ascii(active_manifest_path_) == to_lower_ascii(m.manifest)) fl |= MF_CHECKED;
-                AppendMenuW(qs, fl, IDM_QUICK_SWITCH_BASE + (UINT)i, buf);
-            }
-        }
-        AppendMenuW(menu, MF_POPUP, (UINT_PTR)qs, L"Quick Switch Local Model");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_WORKSPACE, L"Open Workspace Folder");
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_MODELS, L"Open Models Folder");
-        AppendMenuW(menu, MF_STRING, IDM_VIEW_LOG, L"View Moecher Engine Log");
-        AppendMenuW(menu, MF_STRING, IDM_STOP_SERVER, L"Stop Moecher Server");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_QUIT_APP, L"Quit Minnie");
-
         POINT pt{};
         GetCursorPos(&pt);
-        SetForegroundWindow(hwnd_);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
-        PostMessageW(hwnd_, WM_NULL, 0, 0);
-        DestroyMenu(menu);
+        open_modern_popup(99, pt.x, pt.y, /*anchor_bottom=*/true);
     }
 
     // --------------------------------------------------------------------------
@@ -996,6 +1659,7 @@ public:
         if (!webview_ctrl_ || !hwnd_) return;
         RECT rc{};
         GetClientRect(hwnd_, &rc);
+        rc.top = std::min<LONG>(rc.bottom, topbar_height_px());
         webview_ctrl_->put_Bounds(rc);
     }
 
@@ -1068,6 +1732,7 @@ public:
 
     void push_hub_state_to_js() {
         update_tray_tooltip();
+        refresh_topbar();
         if (!webview_ready_ || !webview_ || !showing_hub_) return;
         std::string js = "window.onMoecherState && window.onMoecherState(" + build_hub_state_json() + ");";
         webview_->ExecuteScript(utf8_to_wide(js).c_str(), nullptr);
@@ -1083,6 +1748,7 @@ public:
     void show_hub_in_webview() {
         rescan_models();
         showing_hub_ = true;
+        refresh_topbar();
         if (!webview_ready_ || !webview_) return;
         std::string html = moecher::launcher::build_launcher_hub_html(build_hub_state_json());
         webview_->NavigateToString(utf8_to_wide(html).c_str());
@@ -1091,6 +1757,7 @@ public:
     void load_active_workbench_in_webview() {
         if (!engine_ready_ || !webview_ready_ || !webview_) return;
         showing_hub_ = false;
+        refresh_topbar();
         std::wstring url = L"http://127.0.0.1:" + std::to_wstring(active_port_) + L"/";
         webview_->Navigate(url.c_str());
     }
@@ -1733,9 +2400,87 @@ public:
 
     LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
-            case WM_SIZE:
-                resize_webview();
+            case WM_ERASEBKGND:
+                return 1;
+
+            case WM_PAINT:
+                paint_top_bar();
                 return 0;
+
+            case WM_SIZE:
+                close_popup_menu();
+                resize_webview();
+                refresh_topbar();
+                return 0;
+
+            case WM_DPICHANGED: {
+                close_popup_menu();
+                auto* nr = reinterpret_cast<RECT*>(lp);
+                if (nr) {
+                    SetWindowPos(hwnd, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                resize_webview();
+                refresh_topbar();
+                return 0;
+            }
+
+            case WM_MOUSEMOVE: {
+                if (!tracking_mouse_) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                    tracking_mouse_ = true;
+                }
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                int hit = (pt.y < topbar_height_px()) ? hit_test_topbar_pill(pt) : -1;
+                if (hit != hovered_pill_id_) {
+                    hovered_pill_id_ = hit;
+                    refresh_topbar();
+                    if (popup_hwnd_ && open_menu_id_ >= 0 && open_menu_id_ <= 3 && hit >= 0 && hit <= 3 && hit != open_menu_id_) {
+                        trigger_topbar_menu(hit);
+                    }
+                }
+                SetCursor(LoadCursorW(nullptr, hit >= 0 ? IDC_HAND : IDC_ARROW));
+                return 0;
+            }
+
+            case WM_MOUSELEAVE:
+                tracking_mouse_ = false;
+                if (hovered_pill_id_ != -1) {
+                    hovered_pill_id_ = -1;
+                    refresh_topbar();
+                }
+                return 0;
+
+            case WM_LBUTTONDOWN: {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (pt.y < topbar_height_px()) {
+                    int hit = hit_test_topbar_pill(pt);
+                    if (hit >= 0 && hit <= 3) {
+                        bool just_closed_same = (closed_menu_id_ == hit) && ((GetTickCount64() - last_popup_close_tick_) < 180);
+                        if (open_menu_id_ == hit || just_closed_same) {
+                            close_popup_menu();
+                            closed_menu_id_ = -1;
+                        } else {
+                            trigger_topbar_menu(hit);
+                        }
+                    } else if (hit == 10) {
+                        close_popup_menu();
+                        show_hub_in_webview();
+                    } else if (hit == 11) {
+                        close_popup_menu();
+                        if (engine_ready_) load_active_workbench_in_webview();
+                        else show_hub_in_webview();
+                    } else if (hit == 12) {
+                        close_popup_menu();
+                        if (engine_ready_ && showing_hub_) load_active_workbench_in_webview();
+                        else show_hub_in_webview();
+                    } else {
+                        close_popup_menu();
+                    }
+                    return 0;
+                }
+                break;
+            }
 
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
@@ -1856,6 +2601,8 @@ public:
                     case IDM_VIEW_LOG:         open_log_file(); return 0;
                     case IDM_STOP_SERVER:      stop_engine_task(); show_hub_in_webview(); return 0;
                     case IDM_HIDE_TO_TRAY:     hide_window_to_tray(); return 0;
+                    case IDM_WIN_MINIMIZE:     ShowWindow(hwnd_, SW_MINIMIZE); return 0;
+                    case IDM_WIN_MAX_RESTORE:  ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return 0;
                     case IDM_ABOUT:
                         MessageBoxW(
                             hwnd_,
@@ -1898,6 +2645,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    enable_win32_dark_menus();
+
+    Gdiplus::GdiplusStartupInput gdiplus_in{};
+    ULONG_PTR gdiplus_token = 0;
+    Gdiplus::GdiplusStartup(&gdiplus_token, &gdiplus_in, nullptr);
 
     int exit_code = 0;
     {
@@ -1930,6 +2682,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         }
     }
 
+    if (gdiplus_token) Gdiplus::GdiplusShutdown(gdiplus_token);
     CoUninitialize();
     WSACleanup();
     if (single_mutex) CloseHandle(single_mutex);

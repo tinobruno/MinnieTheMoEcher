@@ -450,6 +450,7 @@ if(WIN32 AND MSVC)
         advapi32
         user32
         gdi32
+        gdiplus
         version
     )
 endif()

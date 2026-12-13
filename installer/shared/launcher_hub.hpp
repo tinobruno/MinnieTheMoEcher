@@ -35,6 +35,10 @@ static const char* kLauncherHubHtmlHead = R"MOEHUB(<!DOCTYPE html>
   --danger:#ef4444;
 }
 *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;}
+::-webkit-scrollbar{width:10px;height:10px;}
+::-webkit-scrollbar-track{background:#0b0d14;}
+::-webkit-scrollbar-thumb{background:#283046;border-radius:999px;border:2px solid #0b0d14;}
+::-webkit-scrollbar-thumb:hover{background:#3b4668;}
 body{margin:0;padding:26px 34px;background:radial-gradient(circle at top right,#1e1b4b 0%,var(--bg) 52%);color:var(--txt);min-height:100vh;}
 .top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-bottom:18px;border-bottom:1px solid var(--border);flex-wrap:wrap;}
 .brand-row{display:flex;align-items:center;gap:13px;}
