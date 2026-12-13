@@ -2,10 +2,15 @@
   <img src="graphics/moecher_header_banner.jpg" alt="MinnieTheMoEcher — Bare-Metal Agentic AI Runtime" width="100%" style="border-radius: 12px;">
 </p>
 
-# MinnieTheMoECher
-### The Bare-Metal, Self-Contained Agentic AI Runtime for NVIDIA GPUs & Apple Silicon
+# MinnieTheMoEcher
+### The Bare-Metal, Self-Contained Agentic AI Runtime for NVIDIA CUDA, AMD HIP & Apple Silicon
 
-Most local AI tools stop at token generation. **MinnieTheMoEcher (`moecher`) is a complete, self-contained AI operating runtime** engineered from the ground up in bare-metal C++, CUDA, and Apple Metal. 
+> **Project Naming & Architecture (`MinnieTheMoEcher` = `Moecher` + `Minnie`)**
+> - **`MinnieTheMoEcher`** — The overall open-source project and local AI stack.
+> - **`Moecher`** (`moecher` / `moecher.exe`) — The bare-metal C++, CUDA, AMD HIP, and Apple Metal **server, inference engine, and agentic runtime**.
+> - **`Minnie`** (`Minnie.exe` on Windows, `Minnie.app` on macOS, and the embedded Web UI) — The **user interface**, native desktop launcher/system-tray app, and interactive creative/coding workbench.
+
+Most local AI tools stop at token generation. **MinnieTheMoEcher** pairs **`Moecher`**—a bare-metal AI server & agentic runtime engineered from scratch in C++, CUDA, AMD HIP, and Apple Metal—with **`Minnie`**, an expressive zero-bloat UI and live workbench. 
 
 Compile once, launch a single zero-dependency binary, and unlock the entire spectrum of modern AI directly on your own silicon—with zero cloud lock-in, zero Python environment fragility, and zero runtime bloat:
 
@@ -27,8 +32,10 @@ git clone https://github.com/tinobruno/MinnieTheMoEcher.git
 cd MinnieTheMoEcher
 .\install.ps1
 ```
-Launch the runtime (select or download a model interactively, then open `http://localhost:8001`):
+Launch **`Minnie`** (the native desktop UI & Model Hub) or run the **`Moecher`** server directly from CLI (`http://localhost:8001`):
 ```powershell
+.\Minnie.exe
+# or CLI server directly:
 .\moecher.exe
 ```
 

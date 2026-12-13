@@ -60,8 +60,8 @@ This builds two primary executables:
 - `build/moecher`: The high-performance inference engine and server.
 - `build/test_metal`: The comprehensive 16-stage Metal kernel unit test suite.
 
-### 2b. Build a Drag-and-Drop macOS `.app` & `.dmg` Installer (Optional)
-To package a standalone `MinnieTheMoEcher.app` (native Cocoa `WKWebView` workbench + menu-bar status item + 1-click Hugging Face model downloader) and a compressed drag-and-drop `.dmg` in `dist/`:
+### 2b. Build a Drag-and-Drop macOS `Minnie.app` & `.dmg` Installer (Optional)
+In the **MinnieTheMoEcher** architecture, **`Moecher`** (`moecher`) is the server/inference/agentic runtime and **`Minnie`** (`Minnie.app`) is the UI. To package a standalone `Minnie.app` (native Cocoa `WKWebView` UI + menu-bar controller + bundled `moecher` runtime + 1-click Hugging Face model downloader, branded with Minnie's `M·O·E` icon) and a compressed drag-and-drop `.dmg` in `dist/`:
 ```bash
 bash installer/build_macos_dmg.sh
 ```

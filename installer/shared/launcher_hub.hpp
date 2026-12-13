@@ -18,7 +18,7 @@ static const char* kLauncherHubHtmlHead = R"MOEHUB(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MinnieTheMoEcher Hub</title>
+<title>Minnie — Moecher Model Hub &amp; Workbench</title>
 <style>
 :root{
   color-scheme:dark;
@@ -37,8 +37,11 @@ static const char* kLauncherHubHtmlHead = R"MOEHUB(<!DOCTYPE html>
 *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;}
 body{margin:0;padding:26px 34px;background:radial-gradient(circle at top right,#1e1b4b 0%,var(--bg) 52%);color:var(--txt);min-height:100vh;}
 .top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-bottom:18px;border-bottom:1px solid var(--border);flex-wrap:wrap;}
-.brand h1{margin:0;font-size:23px;font-weight:700;letter-spacing:-0.02em;}
-.brand p{margin:4px 0 0;color:var(--muted);font-size:13px;}
+.brand-row{display:flex;align-items:center;gap:13px;}
+.minnie-mark{width:46px;height:36px;flex-shrink:0;filter:drop-shadow(0 0 6px rgba(227,231,239,0.22));}
+.brand h1{margin:0;font-size:23px;font-weight:750;letter-spacing:-0.02em;display:flex;align-items:baseline;gap:9px;}
+.brand h1 span.proj-tag{font-size:11.5px;font-weight:600;color:#a5b4fc;background:rgba(124,58,237,0.16);border:1px solid rgba(124,58,237,0.38);padding:2px 9px;border-radius:999px;letter-spacing:0.01em;}
+.brand p{margin:3px 0 0;color:var(--muted);font-size:13px;}
 .hw-pill{background:var(--card2);border:1px solid var(--border);padding:7px 13px;border-radius:999px;font-size:12.5px;color:#cbd5e1;font-weight:600;}
 .bar{display:flex;align-items:center;justify-content:space-between;margin:20px 0 10px;flex-wrap:wrap;gap:10px;}
 h2{font-size:14px;text-transform:uppercase;letter-spacing:0.06em;color:#a5b4fc;margin:0;}
@@ -91,9 +94,33 @@ code{font-family:'SF Mono',Menlo,Consolas,'Cascadia Mono',monospace;font-size:11
 </head>
 <body>
 <div class="top">
-  <div class="brand">
-    <h1>⚡ MinnieTheMoEcher</h1>
-    <p id="brandSub">Bare-Metal Local GPU Inference Engine &amp; Agentic Workbench</p>
+  <div class="brand-row">
+    <svg class="minnie-mark" viewBox="76 190 896 650" aria-label="Minnie M.O.E Logo">
+      <defs>
+        <clipPath id="hb-mc"><rect x="0" y="0" width="1024" height="768"/></clipPath>
+        <clipPath id="hb-vc"><rect x="442" y="428" width="140" height="175"/></clipPath>
+      </defs>
+      <g clip-path="url(#hb-mc)">
+        <path d="M 228.3 840.9 L 215.6 282 L 512 488 L 808.4 282 L 795.7 840.9" fill="none" stroke="#e3e7ef" stroke-width="34" stroke-linejoin="round"/>
+        <g clip-path="url(#hb-vc)">
+          <path d="M 215.6 282 L 512 488 L 808.4 282" fill="none" stroke="#e3e7ef" stroke-width="34" stroke-linejoin="miter" stroke-miterlimit="8"/>
+        </g>
+      </g>
+      <path d="M 336.1 544.8 C 321.0 535.6, 311.4 523.8, 308.6 511.9 C 317.6 521.2, 328.6 529.7, 347.1 535.6 Z" fill="#e3e7ef"/>
+      <path d="M 323.8 569.8 C 310.7 564.6, 301.8 555.4, 299.0 544.8 C 308.6 552.1, 318.3 558.0, 332.0 559.3 Z" fill="#e3e7ef"/>
+      <ellipse cx="387" cy="637" rx="81" ry="131" fill="#e3e7ef"/>
+      <ellipse cx="387" cy="641.6" rx="34" ry="64" fill="#0e1017"/>
+      <path d="M 687.9 544.8 C 703.0 535.6, 712.6 523.8, 715.4 511.9 C 706.4 521.2, 695.4 529.7, 676.9 535.6 Z" fill="#e3e7ef"/>
+      <path d="M 700.2 569.8 C 713.3 564.6, 722.2 555.4, 725.0 544.8 C 715.4 552.1, 705.7 558.0, 692.0 559.3 Z" fill="#e3e7ef"/>
+      <ellipse cx="637" cy="637" rx="81" ry="131" fill="#e3e7ef"/>
+      <g transform="translate(637, 641.6)">
+        <path d="M -32.34 -19.78 A 34 64 0 1 1 -32.34 19.78 L 8.84 0 Z" fill="#0e1017"/>
+      </g>
+    </svg>
+    <div class="brand">
+      <h1>Minnie <span class="proj-tag">MinnieTheMoEcher</span></h1>
+      <p id="brandSub">Desktop UI &amp; Workbench • Powered by the Moecher Inference &amp; Agentic Runtime</p>
+    </div>
   </div>
   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
     <div id="hwPill" class="hw-pill">Detecting hardware...</div>
@@ -230,8 +257,8 @@ window.onMoecherState=function(st){
   const isWin=(st.platform==='windows');
   const osName=st.osName||(isWin?'Windows':'macOS');
   document.getElementById('brandSub').textContent=st.brandSubtitle||
-    (isWin?'Bare-Metal NVIDIA CUDA / AMD HIP Inference Engine & Agentic Workbench'
-          :'Bare-Metal Apple Silicon Metal 4 + TensorOps Inference Engine & Agentic Workbench');
+    (isWin?'Desktop UI & Workbench • Powered by Moecher Runtime (NVIDIA CUDA / AMD HIP)'
+          :'Desktop UI & Workbench • Powered by Moecher Runtime (Apple Silicon Metal 4 + TensorOps)');
   document.getElementById('hwPill').textContent=st.hwLabel||(st.chip+' • '+st.ramGB+' GB Unified Memory');
   document.getElementById('descExec').innerHTML='Allows AI-generated '+esc(osName)+' shell commands and local stdio MCP child processes to execute under your user account (<code>--allow-host-exec</code>).';
   document.getElementById('autoChk').checked=!!st.autoLaunch;
@@ -255,7 +282,7 @@ window.onMoecherState=function(st){
   if(st.allowHostExec||st.headlessBrowsing){
     pill.className='sec-pill sec-exec';
     rb.className='risk-banner danger';
-    rb.innerHTML='<b>⚠️ HIGH-RISK HOST EXECUTION ACTIVE:</b> Model-generated shell commands and local stdio MCP servers can run directly on '+esc(osName)+' with your user permissions (not confined to the workspace folder). Prompt injection from untrusted files or web pages can execute arbitrary commands. Host execution automatically resets to OFF when you quit the app.';
+    rb.innerHTML='<b>⚠️ HIGH-RISK HOST EXECUTION ACTIVE:</b> Model-generated shell commands and local stdio MCP servers can run directly on '+esc(osName)+' with your user permissions (not confined to the workspace folder). Prompt injection from untrusted files or web pages can execute arbitrary commands. Host execution automatically resets to OFF when you quit Minnie.';
   }else if(st.allowFileWrite){
     pill.className='sec-pill sec-write';
     rb.className='risk-banner warn';

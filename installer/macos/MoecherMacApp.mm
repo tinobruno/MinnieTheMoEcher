@@ -263,16 +263,16 @@ static int DetectUnifiedMemoryGB(void) {
     if (!self.statusItem) return;
     if (self.engineReady || (self.engineTask && self.engineTask.isRunning)) {
         if (self.allowHostExec || self.headlessBrowsing) {
-            self.statusItem.button.title = @"⚡ Moecher [EXEC]";
+            self.statusItem.button.title = @" Minnie [EXEC]";
         } else if (self.allowFileWrite) {
-            self.statusItem.button.title = @"⚡ Moecher [WRITE]";
+            self.statusItem.button.title = @" Minnie [WRITE]";
         } else if (self.enableTools || self.agenticMode) {
-            self.statusItem.button.title = @"⚡ Moecher [TOOLS]";
+            self.statusItem.button.title = @" Minnie [TOOLS]";
         } else {
-            self.statusItem.button.title = @"⚡ Moecher";
+            self.statusItem.button.title = @" Minnie";
         }
     } else {
-        self.statusItem.button.title = @"⚡ Moecher";
+        self.statusItem.button.title = @" Minnie";
     }
     if (self.securityLineItem) {
         self.securityLineItem.title = [self securitySummaryLabel];
@@ -443,16 +443,16 @@ static int DetectUnifiedMemoryGB(void) {
     NSMenuItem* appMenuItem = [[NSMenuItem alloc] init];
     [menubar addItem:appMenuItem];
     NSMenu* appMenu = [[NSMenu alloc] init];
-    [appMenu addItemWithTitle:@"About MinnieTheMoEcher" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [appMenu addItemWithTitle:@"About Minnie (MinnieTheMoEcher)" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Launcher, Agentic Permissions & Models..." action:@selector(actionShowModelHub:) keyEquivalent:@"m"];
     [appMenu addItemWithTitle:@"Add Existing Model Folder..." action:@selector(actionChooseModelFolder:) keyEquivalent:@"o"];
     [appMenu addItemWithTitle:@"Choose Agentic Workspace Folder..." action:@selector(actionChooseWorkspaceFolder:) keyEquivalent:@""];
-    [appMenu addItemWithTitle:@"Install 'moecher' CLI to ~/.local/bin..." action:@selector(actionInstallCLI:) keyEquivalent:@""];
+    [appMenu addItemWithTitle:@"Install 'moecher' Runtime CLI to ~/.local/bin..." action:@selector(actionInstallCLI:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Hide MinnieTheMoEcher" action:@selector(hide:) keyEquivalent:@"h"];
+    [appMenu addItemWithTitle:@"Hide Minnie" action:@selector(hide:) keyEquivalent:@"h"];
     [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Quit MinnieTheMoEcher" action:@selector(terminate:) keyEquivalent:@"q"];
+    [appMenu addItemWithTitle:@"Quit Minnie" action:@selector(terminate:) keyEquivalent:@"q"];
     [appMenuItem setSubmenu:appMenu];
 
     // 2. Edit Menu (required for Cmd+C / Cmd+V / Cmd+A / Cmd+Z in WKWebView)
@@ -496,11 +496,19 @@ static int DetectUnifiedMemoryGB(void) {
 
 - (void)setupStatusItem {
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.statusItem.button.title = @"⚡ Moecher";
-    self.statusItem.button.toolTip = @"MinnieTheMoEcher Local AI Runtime";
+    NSImage* appIcon = [NSImage imageNamed:@"Minnie"];
+    if (!appIcon) appIcon = [NSApp applicationIconImage];
+    if (appIcon) {
+        NSImage* barIcon = [appIcon copy];
+        barIcon.size = NSMakeSize(18, 18);
+        self.statusItem.button.image = barIcon;
+        self.statusItem.button.imagePosition = NSImageLeft;
+    }
+    self.statusItem.button.title = @" Minnie";
+    self.statusItem.button.toolTip = @"Minnie — Moecher Local AI Runtime (MinnieTheMoEcher)";
 
     NSMenu* menu = [[NSMenu alloc] init];
-    self.statusLineItem = [[NSMenuItem alloc] initWithTitle:@"○ Server Idle — Select a Model" action:nil keyEquivalent:@""];
+    self.statusLineItem = [[NSMenuItem alloc] initWithTitle:@"○ Moecher Server Idle — Select a Model" action:nil keyEquivalent:@""];
     self.statusLineItem.enabled = NO;
     [menu addItem:self.statusLineItem];
 
@@ -509,7 +517,7 @@ static int DetectUnifiedMemoryGB(void) {
     [menu addItem:self.securityLineItem];
     [menu addItem:[NSMenuItem separatorItem]];
 
-    [menu addItemWithTitle:@"Show MinnieTheMoEcher Window" action:@selector(actionShowWindow:) keyEquivalent:@""];
+    [menu addItemWithTitle:@"Show Minnie Window" action:@selector(actionShowWindow:) keyEquivalent:@""];
     [menu addItemWithTitle:@"Open Web UI in Browser" action:@selector(actionOpenInBrowser:) keyEquivalent:@""];
     [menu addItemWithTitle:@"Launcher, Agentic Mode & Models..." action:@selector(actionShowModelHub:) keyEquivalent:@""];
 
@@ -521,10 +529,10 @@ static int DetectUnifiedMemoryGB(void) {
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Open Workspace Folder" action:@selector(actionOpenWorkspaceFolder:) keyEquivalent:@""];
     [menu addItemWithTitle:@"Open Models Folder" action:@selector(actionOpenModelsFolder:) keyEquivalent:@""];
-    [menu addItemWithTitle:@"View Engine Log" action:@selector(actionOpenLogFile:) keyEquivalent:@""];
-    [menu addItemWithTitle:@"Stop Model Server" action:@selector(actionStopServer:) keyEquivalent:@""];
+    [menu addItemWithTitle:@"View Moecher Engine Log" action:@selector(actionOpenLogFile:) keyEquivalent:@""];
+    [menu addItemWithTitle:@"Stop Moecher Server" action:@selector(actionStopServer:) keyEquivalent:@""];
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"Quit MinnieTheMoEcher" action:@selector(terminate:) keyEquivalent:@""];
+    [menu addItemWithTitle:@"Quit Minnie" action:@selector(terminate:) keyEquivalent:@""];
 
     self.statusItem.menu = menu;
 }
@@ -554,7 +562,7 @@ static int DetectUnifiedMemoryGB(void) {
     NSRect frame = NSMakeRect(0, 0, 1360, 880);
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
     self.window = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"MinnieTheMoEcher — Bare-Metal Apple Silicon AI Runtime";
+    self.window.title = @"Minnie — Moecher Apple Silicon AI Workbench";
     self.window.minSize = NSMakeSize(920, 660);
     self.window.backgroundColor = [NSColor colorWithCalibratedRed:0.055 green:0.063 blue:0.090 alpha:1.0];
     self.window.delegate = self;
@@ -603,7 +611,7 @@ static int DetectUnifiedMemoryGB(void) {
         @"• Indirect prompt injection from untrusted files, repos, or web pages can trick the model into running arbitrary shell commands.\n"
         @"• Shell commands are NOT confined to the workspace folder — they run with your macOS user permissions.\n"
         @"• Never expose a host-exec server port to untrusted networks (the launcher binds strictly to 127.0.0.1 loopback).\n\n"
-        @"For your safety, Host Execution automatically resets to OFF whenever you quit MinnieTheMoEcher.";
+        @"For your safety, Host Execution automatically resets to OFF whenever you quit Minnie.";
     [alert addButtonWithTitle:@"Keep Disabled (Safe Mode)"];
     NSButton* enableBtn = [alert addButtonWithTitle:@"I Accept the Risks — Enable Host Execution"];
     if ([enableBtn respondsToSelector:@selector(setHasDestructiveAction:)]) {
@@ -868,7 +876,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
     if (self.headlessBrowsing) [args addObject:@"--headless-browsing"];
 
     self.statusLineItem.title = [NSString stringWithFormat:@"◐ Loading %@...", self.activeModelName];
-    self.window.title = [NSString stringWithFormat:@"MinnieTheMoEcher — Loading %@...", self.activeModelName];
+    self.window.title = [NSString stringWithFormat:@"Minnie — Loading %@ on Moecher...", self.activeModelName];
     [self updateMenuBarSecurityIndicators];
     if (!self.showingHub) [self showHubInWebView];
 
@@ -913,8 +921,8 @@ createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
                 strongSelf.engineReady = NO;
                 [strongSelf.healthPollTimer invalidate];
                 strongSelf.healthPollTimer = nil;
-                strongSelf.statusLineItem.title = @"○ Server Stopped";
-                strongSelf.window.title = @"MinnieTheMoEcher — Model Hub";
+                strongSelf.statusLineItem.title = @"○ Moecher Server Stopped";
+                strongSelf.window.title = @"Minnie — Moecher Model Hub";
                 [strongSelf updateMenuBarSecurityIndicators];
                 [strongSelf rebuildQuickSwitchMenu];
                 if (!strongSelf.showingHub) [strongSelf showHubInWebView];
@@ -967,7 +975,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
                 NSString* modeTag = (strongSelf.allowHostExec || strongSelf.headlessBrowsing) ? @" [HOST EXEC]"
                                   : (strongSelf.allowFileWrite ? @" [Agentic/Write]"
                                   : ((strongSelf.enableTools || strongSelf.agenticMode) ? @" [Tools]" : @""));
-                strongSelf.window.title = [NSString stringWithFormat:@"MinnieTheMoEcher — %@%@ (http://127.0.0.1:%d)",
+                strongSelf.window.title = [NSString stringWithFormat:@"Minnie — %@%@ (Moecher http://127.0.0.1:%d)",
                                            strongSelf.activeModelName, modeTag, strongSelf.activePort];
                 [strongSelf updateMenuBarSecurityIndicators];
                 [strongSelf rebuildQuickSwitchMenu];
@@ -1008,7 +1016,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
     g_child_engine_pid = 0;
     self.engineReady = NO;
     self.launchedConfigSignature = @"";
-    self.statusLineItem.title = @"○ Server Idle — Select a Model";
+    self.statusLineItem.title = @"○ Moecher Server Idle — Select a Model";
     [self updateMenuBarSecurityIndicators];
     [self rebuildQuickSwitchMenu];
 }

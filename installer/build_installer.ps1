@@ -26,13 +26,13 @@ if (-not $IsccExe) {
 
 Write-Host "Found Inno Setup Compiler: $IsccExe" -ForegroundColor Green
 
-# Stage latest MinnieTheMoEcher.exe & moecher.exe into build\Release\ (prefers fresh build\ binaries even if root moecher.exe is locked)
+# Stage latest Minnie.exe (UI) & moecher.exe (Runtime) into build\Release\
 New-Item -ItemType Directory -Path "build\Release" -Force | Out-Null
-if (Test-Path "build\MinnieTheMoEcher.exe") {
-    Copy-Item "build\MinnieTheMoEcher.exe" "build\Release\MinnieTheMoEcher.exe" -Force
-    try { Copy-Item "build\MinnieTheMoEcher.exe" "MinnieTheMoEcher.exe" -Force -ErrorAction Stop } catch {}
-} elseif (Test-Path "MinnieTheMoEcher.exe") {
-    Copy-Item "MinnieTheMoEcher.exe" "build\Release\MinnieTheMoEcher.exe" -Force
+if (Test-Path "build\Minnie.exe") {
+    Copy-Item "build\Minnie.exe" "build\Release\Minnie.exe" -Force
+    try { Copy-Item "build\Minnie.exe" "Minnie.exe" -Force -ErrorAction Stop } catch {}
+} elseif (Test-Path "Minnie.exe") {
+    Copy-Item "Minnie.exe" "build\Release\Minnie.exe" -Force
 }
 if (Test-Path "build\moecher.exe") {
     Copy-Item "build\moecher.exe" "build\Release\moecher.exe" -Force
@@ -72,7 +72,7 @@ foreach ($cdir in $CudaSearchDirs) {
 
 # 2. Verify all prerequisite files
 $RequiredFiles = @(
-    "build\Release\MinnieTheMoEcher.exe",
+    "build\Release\Minnie.exe",
     "build\Release\moecher.exe",
     "installer\Moecher_Setup.iss",
     "installer\start_qwen4_16g_server.bat",
@@ -83,6 +83,7 @@ $RequiredFiles = @(
     "installer\start_deepseek_server.bat",
     "installer\test_qwen.bat",
     "installer\download_model.ps1",
+    "graphics\minnie.ico",
     "graphics\moecher.ico",
     "graphics\installer_wizard.bmp",
     "graphics\installer_small.bmp",

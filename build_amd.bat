@@ -16,9 +16,9 @@ if exist build_amd\moecher.exe (
     copy /y build_amd\moecher.exe moecher-amd.exe >nul
     echo [INFO] Copied build_amd\moecher.exe to moecher-amd.exe.
 )
-if exist build_amd\MinnieTheMoEcher.exe (
-    copy /y build_amd\MinnieTheMoEcher.exe MinnieTheMoEcher.exe >nul
-    echo [INFO] Copied build_amd\MinnieTheMoEcher.exe to MinnieTheMoEcher.exe.
+if exist build_amd\Minnie.exe (
+    copy /y build_amd\Minnie.exe Minnie.exe >nul
+    echo [INFO] Copied build_amd\Minnie.exe to Minnie.exe.
 )
 
 echo [SUCCESS] AMD build completed successfully!

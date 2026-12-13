@@ -1,9 +1,9 @@
 // ==============================================================================
-//  MinnieTheMoEcher — Native Windows Desktop Launcher, System Tray & Workbench
+//  Minnie — Native Windows Desktop UI, System Tray & Workbench (Minnie.exe)
 // ==============================================================================
-//  Win32 + Microsoft Edge WebView2 + DXGI + WinHTTP C++17 host sharing 100% of
-//  its Launcher / Agentic Permissions / Hugging Face Hub UI with macOS
-//  (installer/shared/launcher_hub.hpp).
+//  Part of the MinnieTheMoEcher project:
+//    - Minnie  (Minnie.exe / Minnie.app / Web UI) : User Interface & Workbench
+//    - Moecher (moecher.exe / moecher)            : Server, Inference & Agentic Runtime
 // ==============================================================================
 
 #ifndef UNICODE
@@ -78,8 +78,8 @@ constexpr UINT IDM_QUIT_APP          = 1014;
 constexpr UINT IDM_QUICK_SWITCH_BASE = 2000;
 constexpr UINT IDM_QUICK_SWITCH_MAX  = 2199;
 
-constexpr wchar_t kWndClassName[]    = L"MinnieTheMoEcherLauncherWnd";
-constexpr wchar_t kMutexName[]       = L"Local\\MinnieTheMoEcherLauncherSingleton";
+constexpr wchar_t kWndClassName[]    = L"MinnieDesktopWorkbenchWnd";
+constexpr wchar_t kMutexName[]       = L"Local\\MinnieDesktopWorkbenchSingleton";
 
 // Minimal zero-WRL COM base helper for WebView2 callback interfaces
 template <typename Interface>
@@ -665,20 +665,20 @@ public:
     HMENU build_menu_bar() {
         HMENU bar = CreateMenu();
 
-        // 1. MinnieTheMoEcher Menu
+        // 1. Minnie Menu
         HMENU app_menu = CreatePopupMenu();
-        AppendMenuW(app_menu, MF_STRING, IDM_ABOUT, L"About MinnieTheMoEcher");
+        AppendMenuW(app_menu, MF_STRING, IDM_ABOUT, L"About Minnie (MinnieTheMoEcher)");
         AppendMenuW(app_menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(app_menu, MF_STRING, IDM_SHOW_HUB, L"Launcher, Agentic Permissions && Models...\tCtrl+M");
         AppendMenuW(app_menu, MF_STRING, IDM_ADD_MODEL_FOLDER, L"Add Existing Model Folder...\tCtrl+O");
         AppendMenuW(app_menu, MF_STRING, IDM_CHOOSE_WORKSPACE, L"Choose Agentic Workspace Folder...");
         AppendMenuW(app_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(app_menu, MF_STRING, IDM_HIDE_TO_TRAY, L"Hide to System Tray\tCtrl+W");
+        AppendMenuW(app_menu, MF_STRING, IDM_HIDE_TO_TRAY, L"Hide Minnie to System Tray\tCtrl+W");
         AppendMenuW(app_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(app_menu, MF_STRING, IDM_QUIT_APP, L"Quit MinnieTheMoEcher\tCtrl+Q");
-        AppendMenuW(bar, MF_POPUP, (UINT_PTR)app_menu, L"&MinnieTheMoEcher");
+        AppendMenuW(app_menu, MF_STRING, IDM_QUIT_APP, L"Quit Minnie\tCtrl+Q");
+        AppendMenuW(bar, MF_POPUP, (UINT_PTR)app_menu, L"&Minnie");
 
-        // 2. Server Menu
+        // 2. Moecher Server Menu
         HMENU srv_menu = CreatePopupMenu();
         AppendMenuW(srv_menu, MF_STRING, IDM_SHOW_WORKBENCH, L"Open Active Workbench\tCtrl+1");
         AppendMenuW(srv_menu, MF_STRING, IDM_SHOW_HUB, L"Configure Agentic && Tooling Mode...\tCtrl+2");
@@ -690,14 +690,14 @@ public:
         AppendMenuW(srv_menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(srv_menu, MF_STRING, IDM_OPEN_WORKSPACE, L"Open Workspace Folder in Explorer");
         AppendMenuW(srv_menu, MF_STRING, IDM_OPEN_MODELS, L"Open Models Folder in Explorer");
-        AppendMenuW(srv_menu, MF_STRING, IDM_VIEW_LOG, L"View Engine Log (moecher.log)\tCtrl+L");
+        AppendMenuW(srv_menu, MF_STRING, IDM_VIEW_LOG, L"View Moecher Engine Log (moecher.log)\tCtrl+L");
         AppendMenuW(srv_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(srv_menu, MF_STRING, IDM_STOP_SERVER, L"Stop Active Model Server");
-        AppendMenuW(bar, MF_POPUP, (UINT_PTR)srv_menu, L"&Server");
+        AppendMenuW(srv_menu, MF_STRING, IDM_STOP_SERVER, L"Stop Active Moecher Server");
+        AppendMenuW(bar, MF_POPUP, (UINT_PTR)srv_menu, L"&Moecher Server");
 
         // 3. Window Menu
         HMENU win_menu = CreatePopupMenu();
-        AppendMenuW(win_menu, MF_STRING, IDM_HIDE_TO_TRAY, L"Close Window (Keep Server in System Tray)\tCtrl+W");
+        AppendMenuW(win_menu, MF_STRING, IDM_HIDE_TO_TRAY, L"Close Window (Keep Moecher Server in System Tray)\tCtrl+W");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)win_menu, L"&Window");
 
         return bar;
@@ -750,8 +750,8 @@ public:
         int y = (scr_h - h) / 2;
 
         std::wstring title = hw_.is_amd
-            ? L"MinnieTheMoEcher — Bare-Metal AMD HIP AI Runtime"
-            : L"MinnieTheMoEcher — Bare-Metal NVIDIA CUDA AI Runtime";
+            ? L"Minnie — Moecher AMD HIP AI Workbench"
+            : L"Minnie — Moecher NVIDIA CUDA AI Workbench";
 
         hwnd_ = CreateWindowExW(
             0, kWndClassName, title.c_str(),
@@ -780,22 +780,22 @@ public:
         nid_.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid_.uCallbackMessage = WM_APP_TRAYICON;
         nid_.hIcon            = app_icon_;
-        wcscpy_s(nid_.szTip, L"MinnieTheMoEcher — Local AI Runtime");
+        wcscpy_s(nid_.szTip, L"Minnie — Moecher Local AI Runtime");
         tray_added_ = (Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE);
     }
 
     void update_tray_tooltip() {
         if (!tray_added_) return;
-        std::wstring tip = L"MinnieTheMoEcher";
+        std::wstring tip = L"Minnie";
         if (engine_ready_) {
             tip += L" — " + utf8_to_wide(active_model_name_);
             if (allow_host_exec_ || headless_browsing_) tip += L" [EXEC]";
             else if (allow_file_write_) tip += L" [WRITE]";
             else if (enable_tools_ || agentic_mode_) tip += L" [TOOLS]";
         } else if (is_engine_running()) {
-            tip += L" — Loading model...";
+            tip += L" — Starting Moecher...";
         } else {
-            tip += L" — Idle";
+            tip += L" — Moecher Idle";
         }
         wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
         nid_.uFlags = NIF_TIP;
@@ -811,7 +811,7 @@ public:
 
     void show_tray_context_menu() {
         HMENU menu = CreatePopupMenu();
-        std::wstring status_line = L"\u25CB Server Idle \u2014 Select a Model";
+        std::wstring status_line = L"\u25CB Moecher Server Idle \u2014 Select a Model";
         if (engine_ready_) {
             status_line = L"\u25CF " + utf8_to_wide(active_model_name_) + L" (127.0.0.1:" + std::to_wstring(active_port_) + L")";
         } else if (is_engine_running()) {
@@ -821,7 +821,7 @@ public:
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, utf8_to_wide(security_summary_label()).c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-        AppendMenuW(menu, MF_STRING, IDM_SHOW_WINDOW, L"Show MinnieTheMoEcher Window");
+        AppendMenuW(menu, MF_STRING, IDM_SHOW_WINDOW, L"Show Minnie Window");
         AppendMenuW(menu, MF_STRING, IDM_OPEN_IN_BROWSER, L"Open Web UI in Browser");
         AppendMenuW(menu, MF_STRING, IDM_SHOW_HUB, L"Launcher, Agentic Mode && Models...");
 
@@ -843,10 +843,10 @@ public:
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_OPEN_WORKSPACE, L"Open Workspace Folder");
         AppendMenuW(menu, MF_STRING, IDM_OPEN_MODELS, L"Open Models Folder");
-        AppendMenuW(menu, MF_STRING, IDM_VIEW_LOG, L"View Engine Log");
-        AppendMenuW(menu, MF_STRING, IDM_STOP_SERVER, L"Stop Model Server");
+        AppendMenuW(menu, MF_STRING, IDM_VIEW_LOG, L"View Moecher Engine Log");
+        AppendMenuW(menu, MF_STRING, IDM_STOP_SERVER, L"Stop Moecher Server");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_QUIT_APP, L"Quit MinnieTheMoEcher");
+        AppendMenuW(menu, MF_STRING, IDM_QUIT_APP, L"Quit Minnie");
 
         POINT pt{};
         GetCursorPos(&pt);
@@ -1017,8 +1017,8 @@ public:
                                launched_config_sig_ != current_config_signature();
 
         std::string brand_sub = hw_.is_amd
-            ? "Bare-Metal AMD RDNA/CDNA HIP + WMMA Inference Engine & Agentic Workbench"
-            : "Bare-Metal NVIDIA CUDA + Tensor Core Inference Engine & Agentic Workbench";
+            ? "Desktop UI & Workbench \xE2\x80\xA2 Powered by Moecher Runtime (AMD RDNA/CDNA HIP + WMMA)"
+            : "Desktop UI & Workbench \xE2\x80\xA2 Powered by Moecher Runtime (NVIDIA CUDA + Tensor Cores)";
         std::string hw_label = hw_.gpu_name + " \xE2\x80\xA2 " +
                                std::to_string(hw_.vram_gb) + " GB VRAM \xE2\x80\xA2 " +
                                std::to_string(hw_.ram_gb) + " GB RAM";
@@ -1122,7 +1122,7 @@ public:
             L"\u2022 Indirect prompt injection from untrusted files, repos, or web pages can trick the model into running arbitrary shell commands.\n"
             L"\u2022 Shell commands are NOT confined to the workspace folder \u2014 they run with your Windows user permissions.\n"
             L"\u2022 Never expose a host-exec server port to untrusted networks (the launcher binds strictly to 127.0.0.1 loopback).\n\n"
-            L"For your safety, Host Execution automatically resets to OFF whenever you quit MinnieTheMoEcher.\n\n"
+            L"For your safety, Host Execution automatically resets to OFF whenever you quit Minnie.\n\n"
             L"Click OK only if you accept these risks.";
         return MessageBoxW(
             hwnd_, body, title,
@@ -1318,7 +1318,7 @@ public:
             cmdline += quote_cmd_arg(args[i]);
         }
 
-        std::wstring wtitle = L"MinnieTheMoEcher \u2014 Loading " + utf8_to_wide(active_model_name_) + L"...";
+        std::wstring wtitle = L"Minnie \u2014 Loading " + utf8_to_wide(active_model_name_) + L" on Moecher...";
         SetWindowTextW(hwnd_, wtitle.c_str());
         if (!showing_hub_) show_hub_in_webview();
         if (webview_ready_ && webview_) {
@@ -1454,7 +1454,7 @@ public:
         engine_ready_ = false;
         launched_config_sig_.clear();
         if (hwnd_ && !is_quitting_) {
-            SetWindowTextW(hwnd_, L"MinnieTheMoEcher \u2014 Model Hub");
+            SetWindowTextW(hwnd_, L"Minnie \u2014 Moecher Model Hub");
         }
         update_tray_tooltip();
         rebuild_quick_switch_menu();
@@ -1698,10 +1698,10 @@ public:
             shown_tray_balloon_ = true;
             NOTIFYICONDATAW b = nid_;
             b.uFlags = NIF_INFO;
-            wcscpy_s(b.szInfoTitle, L"MinnieTheMoEcher");
+            wcscpy_s(b.szInfoTitle, L"Minnie");
             wcscpy_s(b.szInfo, engine_ready_
-                ? L"Local AI server is still running in the system tray. Click the tray icon anytime to reopen."
-                : L"MinnieTheMoEcher is minimized to the system tray.");
+                ? L"Moecher local AI server is still running in the system tray. Click Minnie's tray icon anytime to reopen."
+                : L"Minnie is minimized to the system tray.");
             b.dwInfoFlags = NIIF_INFO;
             Shell_NotifyIconW(NIM_MODIFY, &b);
         }
@@ -1785,8 +1785,8 @@ public:
                 if (allow_host_exec_ || headless_browsing_) mode_tag = L" [HOST EXEC]";
                 else if (allow_file_write_) mode_tag = L" [Agentic/Write]";
                 else if (enable_tools_ || agentic_mode_) mode_tag = L" [Tools]";
-                std::wstring title = L"MinnieTheMoEcher \u2014 " + utf8_to_wide(active_model_name_) +
-                                     mode_tag + L" (http://127.0.0.1:" + std::to_wstring(active_port_) + L")";
+                std::wstring title = L"Minnie \u2014 " + utf8_to_wide(active_model_name_) +
+                                     mode_tag + L" (Moecher http://127.0.0.1:" + std::to_wstring(active_port_) + L")";
                 SetWindowTextW(hwnd_, title.c_str());
                 update_tray_tooltip();
                 rebuild_quick_switch_menu();
@@ -1801,7 +1801,7 @@ public:
                     engine_proc_ = nullptr;
                 }
                 engine_ready_ = false;
-                SetWindowTextW(hwnd_, L"MinnieTheMoEcher \u2014 Model Hub");
+                SetWindowTextW(hwnd_, L"Minnie \u2014 Moecher Model Hub");
                 update_tray_tooltip();
                 rebuild_quick_switch_menu();
                 if (!showing_hub_) show_hub_in_webview();
@@ -1859,10 +1859,11 @@ public:
                     case IDM_ABOUT:
                         MessageBoxW(
                             hwnd_,
-                            L"MinnieTheMoEcher — Bare-Metal Local AI Runtime & Agentic Workbench\n\n"
-                            L"Unified Desktop Launcher across Windows (NVIDIA CUDA & AMD HIP) and macOS (Apple Silicon Metal).\n"
-                            L"Closing the window keeps your local OpenAI-compatible server running in the System Tray.",
-                            L"About MinnieTheMoEcher",
+                            L"MinnieTheMoEcher Project\n\n"
+                            L"\u2022 Minnie (Minnie.exe / Minnie.app / Web UI): Desktop User Interface & Interactive Workbench\n"
+                            L"\u2022 Moecher (moecher.exe / moecher): Bare-Metal Local AI Server, Inference Engine & Agentic Runtime\n\n"
+                            L"Closing the Minnie window keeps your local Moecher OpenAI-compatible server running in the System Tray.",
+                            L"About Minnie — MinnieTheMoEcher",
                             MB_ICONINFORMATION | MB_OK);
                         return 0;
                     case IDM_QUIT_APP:         quit_application(); return 0;

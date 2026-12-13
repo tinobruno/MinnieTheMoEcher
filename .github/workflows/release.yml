@@ -38,7 +38,7 @@ jobs:
       - name: Set up MSVC Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Embed Web UI & Build MinnieTheMoEcher.exe + moecher.exe (CUDA)
+      - name: Embed Web UI & Build Minnie.exe + moecher.exe (CUDA)
         shell: pwsh
         run: |
           python scripts/embed_web.py
@@ -48,11 +48,11 @@ jobs:
             -DPORTABLE_RELEASE=ON `
             -DENABLE_UNSAFE_HOST_EXEC=ON `
             -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120a"
-          cmake --build build --config Release --target moecher MinnieTheMoEcher
-          .\build\MinnieTheMoEcher.exe --self-check
-          if ($LASTEXITCODE -ne 0) { throw "MinnieTheMoEcher.exe --self-check failed" }
+          cmake --build build --config Release --target moecher Minnie
+          .\build\Minnie.exe --self-check
+          if ($LASTEXITCODE -ne 0) { throw "Minnie.exe --self-check failed" }
           Copy-Item build/moecher.exe moecher.exe -Force
-          Copy-Item build/MinnieTheMoEcher.exe MinnieTheMoEcher.exe -Force
+          Copy-Item build/Minnie.exe Minnie.exe -Force
 
       - name: Package Portable ZIP & Inno Setup GUI Installer
         shell: pwsh
@@ -68,7 +68,7 @@ jobs:
           Copy-Item dist/Moecher-Setup.exe "release_out/Moecher-Setup-$ver-win-x64-cuda.exe" -Force
 
           # Build Portable ZIP
-          Copy-Item MinnieTheMoEcher.exe, moecher.exe stage_win_cuda/
+          Copy-Item Minnie.exe, moecher.exe stage_win_cuda/
           if (Test-Path "build/cuda_redist/*.dll") {
             Copy-Item build/cuda_redist/*.dll stage_win_cuda/
           }
@@ -97,18 +97,18 @@ jobs:
       - name: Set up MSVC Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build & Package MinnieTheMoEcher.exe + moecher.exe (AMD HIP)
+      - name: Build & Package Minnie.exe + moecher.exe (AMD HIP)
         shell: pwsh
         run: |
           $ver = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "${{ inputs.version_label || 'v2.10' }}" }
           python scripts/embed_web.py
           cmake -B build_amd -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_AMD=ON -DPORTABLE_RELEASE=ON -DENABLE_UNSAFE_HOST_EXEC=ON
-          cmake --build build_amd --config Release --target moecher MinnieTheMoEcher
-          .\build_amd\MinnieTheMoEcher.exe --self-check
-          if ($LASTEXITCODE -ne 0) { throw "MinnieTheMoEcher.exe --self-check failed" }
+          cmake --build build_amd --config Release --target moecher Minnie
+          .\build_amd\Minnie.exe --self-check
+          if ($LASTEXITCODE -ne 0) { throw "Minnie.exe --self-check failed" }
 
           New-Item -ItemType Directory -Force -Path release_out, stage_win_amd | Out-Null
-          Copy-Item build_amd/MinnieTheMoEcher.exe stage_win_amd/MinnieTheMoEcher.exe
+          Copy-Item build_amd/Minnie.exe stage_win_amd/Minnie.exe
           Copy-Item build_amd/moecher.exe stage_win_amd/moecher.exe
           Copy-Item installer/start_*.bat, installer/download_model.ps1, README.md, LICENSE.txt stage_win_amd/ -ErrorAction SilentlyContinue
           Compress-Archive -Path "stage_win_amd/*" -DestinationPath "release_out/moecher-$ver-win-x64-amd.zip" -Force
@@ -226,7 +226,7 @@ jobs:
           cmake --build build --config Release --target moecher
           codesign --force --sign - build/moecher
 
-          # 1. Build native drag-and-drop MinnieTheMoEcher-<VER>-macos-arm64.dmg
+          # 1. Build native drag-and-drop Minnie-<VER>-macos-arm64.dmg (Minnie.app UI + bundled moecher runtime)
           mkdir -p "release_out"
           chmod +x installer/build_macos_dmg.sh
           bash installer/build_macos_dmg.sh \
@@ -234,7 +234,7 @@ jobs:
             --engine-bin build/moecher \
             --out-dir release_dmg \
             --skip-engine-build
-          cp "release_dmg/MinnieTheMoEcher-${VER}-macos-arm64.dmg" "release_out/"
+          cp "release_dmg/Minnie-${VER}-macos-arm64.dmg" "release_out/"
 
           # 2. Also publish portable CLI tarball
           STAGE="moecher-${VER}-macos-arm64-metal"
@@ -282,11 +282,11 @@ jobs:
 
             | Platform & Accelerator | Download | Notes |
             | :--- | :--- | :--- |
-            | **Windows x64 — NVIDIA CUDA (Installer)** | `Moecher-Setup-${{ github.ref_name }}-win-x64-cuda.exe` | 1-click GUI setup + `MinnieTheMoEcher.exe` Desktop Workbench, System Tray & HF Model Hub (RTX 30/40/50 & Ampere/Hopper) |
-            | **Windows x64 — NVIDIA CUDA (Portable)** | `moecher-${{ github.ref_name }}-win-x64-cuda.zip` | Portable `MinnieTheMoEcher.exe` Desktop App + `moecher.exe` CLI + bundled cuBLAS DLLs (only NVIDIA driver required) |
-            | **Windows x64 — AMD Radeon HIP (Portable)** | `moecher-${{ github.ref_name }}-win-x64-amd.zip` | Portable `MinnieTheMoEcher.exe` Desktop App + standalone RDNA 3 / RDNA 4 (`gfx1100` / `gfx1201`) HIP+WMMA `moecher.exe` |
-            | **Linux x64 — NVIDIA CUDA** | `moecher-${{ github.ref_name }}-linux-x64-cuda.tar.gz` | Portable `glibc 2.35+` x86_64 binary (`sm_80;86;89;90;120a`) + runtime AVX-512 VNNI / AVX2 dispatch |
-            | **Linux x64 — AMD ROCm / HIP** | `moecher-${{ github.ref_name }}-linux-x64-amd.tar.gz` | Standalone RDNA 3 / RDNA 4 / CDNA HIP binary + Zen 4/5 AVX-512 VNNI CPU MoE pool |
-            | **macOS arm64 — Apple Silicon Metal (Desktop DMG)** | `MinnieTheMoEcher-${{ github.ref_name }}-macos-arm64.dmg` | Drag-and-drop native macOS `.app` (`WKWebView` workbench + menu-bar server + 1-click Hugging Face downloader) |
-            | **macOS arm64 — Apple Silicon Metal (CLI Tarball)** | `moecher-${{ github.ref_name }}-macos-arm64-metal.tar.gz` | Single-file M-series Metal + Accelerate CLI/server binary (embedded Web UI & Metal shaders) |
+            | **Windows x64 — NVIDIA CUDA (Installer)** | `Moecher-Setup-${{ github.ref_name }}-win-x64-cuda.exe` | 1-click GUI setup + `Minnie.exe` Desktop UI/System Tray + `moecher.exe` CUDA Runtime (RTX 30/40/50 & Ampere/Hopper) |
+            | **Windows x64 — NVIDIA CUDA (Portable)** | `moecher-${{ github.ref_name }}-win-x64-cuda.zip` | Portable `Minnie.exe` Desktop UI + `moecher.exe` CUDA Runtime + bundled cuBLAS DLLs (only NVIDIA driver required) |
+            | **Windows x64 — AMD Radeon HIP (Portable)** | `moecher-${{ github.ref_name }}-win-x64-amd.zip` | Portable `Minnie.exe` Desktop UI + standalone RDNA 3 / RDNA 4 (`gfx1100` / `gfx1201`) HIP+WMMA `moecher.exe` Runtime |
+            | **Linux x64 — NVIDIA CUDA** | `moecher-${{ github.ref_name }}-linux-x64-cuda.tar.gz` | Portable `glibc 2.35+` x86_64 `moecher` Runtime (`sm_80;86;89;90;120a`) + embedded Minnie Web UI |
+            | **Linux x64 — AMD ROCm / HIP** | `moecher-${{ github.ref_name }}-linux-x64-amd.tar.gz` | Standalone RDNA 3 / RDNA 4 / CDNA HIP `moecher` Runtime + Zen 4/5 AVX-512 VNNI CPU MoE pool + embedded Minnie Web UI |
+            | **macOS arm64 — Apple Silicon Metal (Desktop DMG)** | `Minnie-${{ github.ref_name }}-macos-arm64.dmg` | Drag-and-drop native `Minnie.app` UI (`WKWebView` workbench + menu bar + 1-click HF downloader + bundled `moecher` Runtime) |
+            | **macOS arm64 — Apple Silicon Metal (CLI Tarball)** | `moecher-${{ github.ref_name }}-macos-arm64-metal.tar.gz` | Single-file M-series Metal + Accelerate `moecher` CLI/server Runtime (embedded Minnie Web UI & Metal shaders) |
 

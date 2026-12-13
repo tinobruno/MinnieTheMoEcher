@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>MinnieTheMoEcher</string>
+    <string>Minnie</string>
     <key>CFBundleExecutable</key>
-    <string>MinnieTheMoEcher</string>
+    <string>Minnie</string>
     <key>CFBundleIconFile</key>
-    <string>MinnieTheMoEcher</string>
+    <string>Minnie</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.tinobruno.moecher</string>
+    <string>io.github.tinobruno.minnie</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>MinnieTheMoEcher</string>
+    <string>Minnie</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

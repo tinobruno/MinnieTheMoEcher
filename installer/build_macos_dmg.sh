@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  MinnieTheMoEcher — Native Apple Silicon .app Bundle & Drag-and-Drop .dmg Builder
+#  MinnieTheMoEcher — Native Apple Silicon Minnie.app Bundle & .dmg Builder
 # ==============================================================================
 #  Produces:
-#    - dist/MinnieTheMoEcher.app
-#    - dist/MinnieTheMoEcher-<version>-macos-arm64.dmg
+#    - dist/Minnie.app                    (Minnie UI + bundled moecher Runtime)
+#    - dist/Minnie-<version>-macos-arm64.dmg
 #
 #  Usage:
 #    bash installer/build_macos_dmg.sh [--version v2.10] [--engine-bin build/moecher]
@@ -117,7 +117,7 @@ fi
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-APP_NAME="MinnieTheMoEcher"
+APP_NAME="Minnie"
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 DMG_NAME="${APP_NAME}-${VERSION_LABEL}-macos-arm64.dmg"
 DMG_PATH="${OUT_DIR}/${DMG_NAME}"
@@ -151,8 +151,11 @@ chmod +x "${APP_BUNDLE}/Contents/Resources/scripts/download_model.py"
 sed "s/@MOECHER_VERSION@/${NUMERIC_VER}/g" \
     "${REPO_ROOT}/installer/macos/Info.plist.in" > "${APP_BUNDLE}/Contents/Info.plist"
 
-# 4. Generate Retina multi-resolution .icns from graphics/moecher_logo.png
-LOGO_SRC="${REPO_ROOT}/graphics/moecher_logo.png"
+# 4. Generate Retina multi-resolution Minnie.icns from graphics/minnie_logo.png
+LOGO_SRC="${REPO_ROOT}/graphics/minnie_logo.png"
+if [[ ! -f "${LOGO_SRC}" ]]; then
+    LOGO_SRC="${REPO_ROOT}/graphics/moecher_logo.png"
+fi
 if [[ -f "${LOGO_SRC}" ]]; then
     echo "==> [4/6] Generating Retina app icon (${APP_NAME}.icns)..."
     ICONSET_DIR="${WORK_TMP}/${APP_NAME}.iconset"
@@ -192,30 +195,32 @@ cp -R "${APP_BUNDLE}" "${DMG_STAGE}/${APP_NAME}.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 
 cat > "${DMG_STAGE}/README - First Launch.txt" <<EOF
-MinnieTheMoEcher ${VERSION_LABEL} — Native Apple Silicon (Metal 4 + TensorOps)
+MinnieTheMoEcher ${VERSION_LABEL} — Minnie UI + Moecher Runtime (Apple Silicon Metal 4)
 ==============================================================================
+  * Minnie  (Minnie.app) : Native macOS User Interface & Interactive Workbench
+  * Moecher (moecher)    : Bare-Metal Local AI Server, Inference & Agentic Runtime
 
 1. INSTALL
-   Drag "MinnieTheMoEcher.app" onto the "Applications" folder shortcut.
+   Drag "Minnie.app" onto the "Applications" folder shortcut.
 
 2. FIRST LAUNCH (macOS Gatekeeper Note for Unsigned Community Builds)
    If macOS displays an "unidentified developer" / Gatekeeper prompt on first open:
-     - Right-click (Control-click) MinnieTheMoEcher.app in /Applications -> click "Open", OR
+     - Right-click (Control-click) Minnie.app in /Applications -> click "Open", OR
      - Run once in Terminal:
-         xattr -cr /Applications/MinnieTheMoEcher.app
+         xattr -cr /Applications/Minnie.app
 
 3. MODELS & STORAGE
-   - Launch MinnieTheMoEcher.app to open the built-in Model Hub:
+   - Launch Minnie.app to open the built-in Model Hub:
        * One-click download pre-quantized models from Hugging Face into:
            ~/Library/Application Support/MinnieTheMoEcher/models/
        * Or click "+ Add Existing Model Folder..." to point directly at weights already on disk.
-   - Closing the main window (Cmd+W) keeps the local OpenAI-compatible server
-     (http://127.0.0.1:8001/v1) running in the top-right macOS menu bar ("⚡ Moecher").
+   - Closing the main window (Cmd+W) keeps the local Moecher OpenAI-compatible server
+     (http://127.0.0.1:8001/v1) running in the top-right macOS menu bar ("Minnie").
 
 4. OPTIONAL TERMINAL CLI
-   To also use 'moecher' directly from Terminal, open the app menu:
-     MinnieTheMoEcher -> "Install 'moecher' CLI to /usr/local/bin..."
-   (creates ~/.local/bin/moecher -> /Applications/MinnieTheMoEcher.app/Contents/MacOS/moecher).
+   To also use the 'moecher' runtime directly from Terminal, open the app menu:
+     Minnie -> "Install 'moecher' Runtime CLI to ~/.local/bin..."
+   (creates ~/.local/bin/moecher -> /Applications/Minnie.app/Contents/MacOS/moecher).
 EOF
 
 hdiutil create \

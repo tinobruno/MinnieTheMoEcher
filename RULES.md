@@ -5,6 +5,11 @@ Whether you are a human software engineer or an autonomous AI coding agent worki
 > 💡 **Interactive Architecture Portal:**  
 > Open [`docs/DEVELOPER_GUIDE.html`](docs/DEVELOPER_GUIDE.html) in your browser or read [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) for the complete architecture walkthrough.
 
+## Project Naming Convention (`MinnieTheMoEcher` = `Moecher` + `Minnie`)
+- **`MinnieTheMoEcher`** is the **whole project** and repository.
+- **`Moecher`** (`moecher` / `moecher.exe` / `moecher.ico`) is the **server, inference engine, and agentic runtime**.
+- **`Minnie`** (`Minnie.exe` / `Minnie.app` / `minnie.ico` / `minnie_logo.png` + Web UI) is the **user interface**, native desktop launcher, and interactive workbench.
+
 ---
 
 ## Rule #1 — Zero User-Installed Dependencies & Zero Host OS Pollution
@@ -22,8 +27,9 @@ Keep the repository root strictly minimal. Only the following files belong in th
 - `CMakeLists.txt` — Root CMake build configuration
 - `install.ps1` — Windows 1-click installer & builder
 - `install.sh` — Linux (CUDA) & macOS (Apple Silicon Metal) 1-click installer & builder
-- `build_fast.bat` — Fast incremental Windows developer build script
-- `moecher.exe` / `moecher` — Compiled standalone binary (gitignored)
+- `build_fast.bat` / `build_amd.bat` — Fast incremental Windows developer build scripts (CUDA / AMD HIP)
+- `moecher.exe` / `moecher-amd.exe` / `moecher` — Compiled **Moecher** runtime server binary (gitignored)
+- `Minnie.exe` — Compiled **Minnie** native Windows desktop UI & launcher (gitignored)
 
 **Where everything else MUST go:**
 - **Architectural Plans**: `docs/plans/`

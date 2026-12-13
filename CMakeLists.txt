@@ -417,7 +417,7 @@ if(NOT APPLE AND NOT USE_AMD)
     endif()
 endif()
 
-# ── Native Windows Desktop Launcher & System Tray Workbench (MinnieTheMoEcher.exe) ──
+# ── Minnie: Native Windows Desktop UI, System Tray & Workbench (Minnie.exe) ──
 if(WIN32 AND MSVC)
     FetchContent_Declare(
         webview2
@@ -427,15 +427,15 @@ if(WIN32 AND MSVC)
     )
     FetchContent_MakeAvailable(webview2)
 
-    add_executable(MinnieTheMoEcher WIN32
+    add_executable(Minnie WIN32
         installer/windows/MoecherWinApp.cpp
-        src/moecher.rc
+        src/minnie.rc
     )
-    target_include_directories(MinnieTheMoEcher PRIVATE
+    target_include_directories(Minnie PRIVATE
         "${webview2_SOURCE_DIR}/build/native/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/installer/shared"
     )
-    target_link_libraries(MinnieTheMoEcher PRIVATE
+    target_link_libraries(Minnie PRIVATE
         "${webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib"
         nlohmann_json::nlohmann_json
         dwmapi
