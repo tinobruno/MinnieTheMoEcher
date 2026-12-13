@@ -72,6 +72,8 @@ __pycache__/
 *.pyc
 dist*/
 *.zip
+*.dmg
+.DS_Store
 tmp/
 .moecher_config.json
 mcp_servers.json

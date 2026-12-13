@@ -187,6 +187,17 @@ static std::vector<DiscoveredModel> discover_available_models(const char* argv0)
         if (env_dir[0]) add_root(std::filesystem::path(env_dir));
     }
 
+#if defined(__APPLE__)
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0]) {
+            std::filesystem::path hp(home);
+            add_root(hp / "Library" / "Application Support" / "MinnieTheMoEcher" / "models");
+            add_root(hp / "Moecher" / "models");
+            add_root(hp / "Models");
+        }
+    }
+#endif
+
 #if defined(_WIN32) || defined(_WIN64)
     for (const char* drive : {"C:", "D:", "E:", "F:", "G:"}) {
         add_root(std::filesystem::path(std::string(drive) + "/Moecher/models"));

@@ -320,6 +320,12 @@ def main():
         help="Override destination directory"
     )
     parser.add_argument(
+        "--models-root",
+        type=str,
+        default=None,
+        help="Override parent models/ directory (also reads MOECHER_MODELS_DIR)"
+    )
+    parser.add_argument(
         "--skip-vision",
         action="store_true",
         help="Skip downloading multimodal vision delegate if configured"
@@ -332,7 +338,8 @@ def main():
     args = parser.parse_args()
 
     cfg = MODELS[args.model]
-    base_models_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
+    models_root_override = args.models_root or os.environ.get("MOECHER_MODELS_DIR")
+    base_models_dir = os.path.abspath(models_root_override) if models_root_override else os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
     dest_dir = args.dest_dir or os.path.join(base_models_dir, cfg["dir"])
 
     if "official_hf_repo" in cfg and args.from_official:

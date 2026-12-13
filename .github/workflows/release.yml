@@ -208,18 +208,29 @@ jobs:
       - name: Install Ninja
         run: brew install ninja
 
-      - name: Build & Ad-Hoc Sign moecher (Apple Silicon Metal)
+      - name: Build & Package macOS .dmg + CLI Tarball (Apple Silicon Metal)
         run: |
           VER="${GITHUB_REF_NAME}"
           if [[ "$VER" != v* ]]; then VER="${{ inputs.version_label || 'v2.10' }}"; fi
 
           python3 scripts/embed_web.py
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_UNSAFE_HOST_EXEC=ON
           cmake --build build --config Release --target moecher
           codesign --force --sign - build/moecher
 
+          # 1. Build native drag-and-drop MinnieTheMoEcher-<VER>-macos-arm64.dmg
+          mkdir -p "release_out"
+          chmod +x installer/build_macos_dmg.sh
+          bash installer/build_macos_dmg.sh \
+            --version "${VER}" \
+            --engine-bin build/moecher \
+            --out-dir release_dmg \
+            --skip-engine-build
+          cp "release_dmg/MinnieTheMoEcher-${VER}-macos-arm64.dmg" "release_out/"
+
+          # 2. Also publish portable CLI tarball
           STAGE="moecher-${VER}-macos-arm64-metal"
-          mkdir -p "release_out" "${STAGE}/scripts"
+          mkdir -p "${STAGE}/scripts"
           cp build/moecher "${STAGE}/moecher"
           chmod +x "${STAGE}/moecher"
           cp scripts/download_model.py "${STAGE}/scripts/"
@@ -268,5 +279,6 @@ jobs:
             | **Windows x64 — AMD Radeon HIP (Portable)** | `moecher-${{ github.ref_name }}-win-x64-amd.zip` | Standalone RDNA 3 / RDNA 4 (`gfx1100` / `gfx1201`) HIP+WMMA binary (standard AMD Adrenalin driver) |
             | **Linux x64 — NVIDIA CUDA** | `moecher-${{ github.ref_name }}-linux-x64-cuda.tar.gz` | Portable `glibc 2.35+` x86_64 binary (`sm_80;86;89;90;120a`) + runtime AVX-512 VNNI / AVX2 dispatch |
             | **Linux x64 — AMD ROCm / HIP** | `moecher-${{ github.ref_name }}-linux-x64-amd.tar.gz` | Standalone RDNA 3 / RDNA 4 / CDNA HIP binary + Zen 4/5 AVX-512 VNNI CPU MoE pool |
-            | **macOS arm64 — Apple Silicon Metal** | `moecher-${{ github.ref_name }}-macos-arm64-metal.tar.gz` | Single-file M-series Metal + Accelerate binary (embedded Web UI & Metal shaders) |
+            | **macOS arm64 — Apple Silicon Metal (Desktop DMG)** | `MinnieTheMoEcher-${{ github.ref_name }}-macos-arm64.dmg` | Drag-and-drop native macOS `.app` (`WKWebView` workbench + menu-bar server + 1-click Hugging Face downloader) |
+            | **macOS arm64 — Apple Silicon Metal (CLI Tarball)** | `moecher-${{ github.ref_name }}-macos-arm64-metal.tar.gz` | Single-file M-series Metal + Accelerate CLI/server binary (embedded Web UI & Metal shaders) |
 

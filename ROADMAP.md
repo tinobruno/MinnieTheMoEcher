@@ -75,3 +75,4 @@ This roadmap tracks active architecture, quantization-quality, and hardware-opti
   - [ ] Benchmark & profile `Nemotron-3.5 / Bolt` (`Mamba-2` + `NVFP4`/`IQ2_XXS` ReLU² MoE) on Apple M6.
   - [ ] Benchmark & profile `DeepSeek-V4.1-Flash` (Dual-Cache MLA + Engram + Mixed `MXFP4`/`IQ2_XXS` MoE) on Apple M6.
 - [ ] **Merge `porting/metal` back into `develop` / `master`** after cross-platform CI verification on CUDA (`sm_86`, `sm_89`, `sm_120`), AMD ROCm, and macOS Metal.
+
