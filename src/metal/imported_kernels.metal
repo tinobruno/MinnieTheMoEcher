@@ -239,6 +239,90 @@ kernel void imp_cublas_gemm_kernel(
     }
 }
 
+// Apple M6 Hardware MetalPerformancePrimitives (matmul2d) Col-Major BF16 cuBLAS GEMM (all 4 transpose modes!)
+template <bool TRANS_A, bool TRANS_B>
+inline void imp_cublas_mpp_bf16_impl(
+    device const bfloat* Ab,
+    device const bfloat* Bb,
+    device uchar* C,
+    constant ImpCublasGemmParams& p,
+    uint3 tgpig)
+{
+    constexpr int NRB = 32; // tile along n
+    constexpr int NRA = 64; // tile along m
+    const int rb = int(tgpig.x) * NRB;
+    const int ra = int(tgpig.y) * NRA;
+    if (rb >= p.n || ra >= p.m) return;
+
+    device bfloat* ptrB = (device bfloat*)(Bb + (TRANS_B ? ulong(rb) : (ulong(rb) * ulong(p.ldb))));
+    device bfloat* ptrA = (device bfloat*)(Ab + (TRANS_A ? (ulong(ra) * ulong(p.lda)) : ulong(ra)));
+
+    auto extB = TRANS_B ? dextents<int32_t, 2>(p.n - rb, p.k) : dextents<int32_t, 2>(p.k, p.n - rb);
+    auto extA = TRANS_A ? dextents<int32_t, 2>(p.k, p.m - ra) : dextents<int32_t, 2>(p.m - ra, p.k);
+
+    auto tLeft  = tensor(ptrB, extB, array<int, 2>({1, p.ldb}));
+    auto tRight = tensor(ptrA, extA, array<int, 2>({1, p.lda}));
+
+    matmul2d<
+        matmul2d_descriptor(NRB, NRA, dynamic_extent, TRANS_B, TRANS_A, true,
+                            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tLeft), decltype(tRight), float>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
+
+    mm.run(tLeft, tRight, cT);
+
+    if (p.c_type == 0) {
+        device float* dstC = (device float*)C + ulong(rb) * ulong(p.ldc) + ulong(ra);
+        auto tC = tensor(dstC, dextents<int32_t, 2>(p.m - ra, p.n - rb), array<int, 2>({1, p.ldc}));
+        if (p.beta != 0.0f) {
+            auto oldT = mm.template get_destination_cooperative_tensor<decltype(tLeft), decltype(tRight), float>();
+            oldT.load(tC);
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = p.alpha * cT[i] + p.beta * oldT[i];
+        } else if (p.alpha != 1.0f) {
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] *= p.alpha;
+        }
+        cT.store(tC);
+    } else {
+        device bfloat* dstC = (device bfloat*)C + ulong(rb) * ulong(p.ldc) + ulong(ra);
+        auto tC = tensor(dstC, dextents<int32_t, 2>(p.m - ra, p.n - rb), array<int, 2>({1, p.ldc}));
+        auto outT = mm.template get_destination_cooperative_tensor<decltype(tLeft), decltype(tRight), bfloat>();
+        if (p.beta != 0.0f) {
+            outT.load(tC);
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) {
+                outT[i] = bfloat(p.alpha * cT[i] + p.beta * float(outT[i]));
+            }
+        } else {
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) {
+                outT[i] = bfloat(p.alpha * cT[i]);
+            }
+        }
+        outT.store(tC);
+    }
+}
+
+#define DEFINE_IMP_CUBLAS_MPP_BF16(NAME, TA, TB) \
+kernel void NAME( \
+    device const bfloat* A [[buffer(0)]], \
+    device const bfloat* B [[buffer(1)]], \
+    device uchar*        C [[buffer(2)]], \
+    constant ImpCublasGemmParams& p [[buffer(3)]], \
+    uint3 tgpig [[threadgroup_position_in_grid]]) \
+{ \
+    imp_cublas_mpp_bf16_impl<TA, TB>(A, B, C, p, tgpig); \
+}
+
+DEFINE_IMP_CUBLAS_MPP_BF16(imp_cublas_mpp_bf16_nn_kernel, false, false)
+DEFINE_IMP_CUBLAS_MPP_BF16(imp_cublas_mpp_bf16_tn_kernel, true,  false)
+DEFINE_IMP_CUBLAS_MPP_BF16(imp_cublas_mpp_bf16_nt_kernel, false, true)
+DEFINE_IMP_CUBLAS_MPP_BF16(imp_cublas_mpp_bf16_tt_kernel, true,  true)
+
 // ════════════════════════════════════════════════════════════════════════════════
 //  1. Elementwise, Quantize, Dequantize & Device-Pos Helpers
 // ════════════════════════════════════════════════════════════════════════════════
@@ -783,7 +867,7 @@ struct ImpQuantGemmParams {
     float swiglu_limit;
 };
 
-// FP8 Block-2D (E8M0 scales) Grouped / Ungrouped Batch GEMV: out [M, groups * N], vec [M, groups * K], weight [groups * N, K]
+// FP8 Block-2D (E8M0 scales) Grouped / Ungrouped 8-Token Batch GEMV: reads each FP8 weight row ONCE for up to 8 tokens!
 kernel void imp_gemv_fp8_grouped_batch_kernel(
     device ushort*               out    [[buffer(0)]],
     device const ushort*         vec    [[buffer(1)]],
@@ -793,45 +877,126 @@ kernel void imp_gemv_fp8_grouped_batch_kernel(
     uint3 tgpig                         [[threadgroup_position_in_grid]],
     uint  tid                           [[thread_index_in_threadgroup]])
 {
-    // 256 threads = 8 warps -> 8 rows per threadgroup
     uint warp = tid >> 5;
     uint lane = tid & 31u;
-    int row = (int)(tgpig.x * 8u + warp);
-    int grp = (int)tgpig.y;
-    int m   = (int)tgpig.z;
-    if (row >= p.N || grp >= p.groups || m >= p.M) return;
+    int row    = (int)(tgpig.x * 8u + warp);
+    int grp    = (int)tgpig.y;
+    int m_base = (int)(tgpig.z * 8u);
+    if (row >= p.N || grp >= p.groups || m_base >= p.M) return;
 
+    int active_m = min(8, p.M - m_base);
     int scale_cols = (p.K + p.block_size - 1) / p.block_size;
     int scale_rows_per_grp = (p.N + p.block_size - 1) / p.block_size;
     int br = row / p.block_size;
 
-    device const ushort* g_vec = vec + ((ulong)m * (ulong)p.groups + (ulong)grp) * (ulong)p.K;
-    device const uchar*  g_w   = weight + ((ulong)grp * (ulong)p.N + (ulong)row) * (ulong)p.K;
-    device const uchar*  g_s   = scale + ((ulong)grp * (ulong)scale_rows_per_grp + (ulong)br) * (ulong)scale_cols;
+    device const uchar* g_w = weight + ((ulong)grp * (ulong)p.N + (ulong)row) * (ulong)p.K;
+    device const uchar* g_s = scale  + ((ulong)grp * (ulong)scale_rows_per_grp + (ulong)br) * (ulong)scale_cols;
 
-    float sum = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     int k4 = p.K >> 2;
     for (int idx = (int)lane; idx < k4; idx += 32) {
         int col = idx << 2;
         float s_val = imp_e8m0_to_fp32(g_s[col / p.block_size]);
         uint w4 = ((device const uint*)g_w)[idx];
-        float chunk = imp_fp8_e4m3_to_fp32((uchar)(w4 & 0xFFu))         * imp_bf16_to_fp32(g_vec[col + 0])
-                    + imp_fp8_e4m3_to_fp32((uchar)((w4 >> 8) & 0xFFu))  * imp_bf16_to_fp32(g_vec[col + 1])
-                    + imp_fp8_e4m3_to_fp32((uchar)((w4 >> 16) & 0xFFu)) * imp_bf16_to_fp32(g_vec[col + 2])
-                    + imp_fp8_e4m3_to_fp32((uchar)(w4 >> 24))           * imp_bf16_to_fp32(g_vec[col + 3]);
-        sum += chunk * s_val;
+        float fw0 = imp_fp8_e4m3_to_fp32((uchar)(w4 & 0xFFu))         * s_val;
+        float fw1 = imp_fp8_e4m3_to_fp32((uchar)((w4 >> 8) & 0xFFu))  * s_val;
+        float fw2 = imp_fp8_e4m3_to_fp32((uchar)((w4 >> 16) & 0xFFu)) * s_val;
+        float fw3 = imp_fp8_e4m3_to_fp32((uchar)(w4 >> 24))           * s_val;
+        for (int t = 0; t < active_m; ++t) {
+            device const ushort* g_vec = vec + ((ulong)(m_base + t) * (ulong)p.groups + (ulong)grp) * (ulong)p.K + (ulong)col;
+            acc[t] += fw0 * imp_bf16_to_fp32(g_vec[0])
+                    + fw1 * imp_bf16_to_fp32(g_vec[1])
+                    + fw2 * imp_bf16_to_fp32(g_vec[2])
+                    + fw3 * imp_bf16_to_fp32(g_vec[3]);
+        }
     }
     for (int col = (k4 << 2) + (int)lane; col < p.K; col += 32) {
-        float s_val = imp_e8m0_to_fp32(g_s[col / p.block_size]);
-        sum += imp_fp8_e4m3_to_fp32(g_w[col]) * s_val * imp_bf16_to_fp32(g_vec[col]);
+        float fw = imp_fp8_e4m3_to_fp32(g_w[col]) * imp_e8m0_to_fp32(g_s[col / p.block_size]);
+        for (int t = 0; t < active_m; ++t) {
+            device const ushort* g_vec = vec + ((ulong)(m_base + t) * (ulong)p.groups + (ulong)grp) * (ulong)p.K;
+            acc[t] += fw * imp_bf16_to_fp32(g_vec[col]);
+        }
     }
-    sum = simd_sum(sum);
-    if (lane == 0u) {
-        out[((ulong)m * (ulong)p.groups + (ulong)grp) * (ulong)p.N + (ulong)row] = imp_fp32_to_bf16(sum);
+    for (int t = 0; t < active_m; ++t) {
+        float sum = simd_sum(acc[t]);
+        if (lane == 0u) {
+            out[((ulong)(m_base + t) * (ulong)p.groups + (ulong)grp) * (ulong)p.N + (ulong)row] = imp_fp32_to_bf16(sum);
+        }
     }
 }
 
-// INT4 Symmetric (zero-point 8, BF16 block-32 scale) Grouped Batch GEMV: out [M, groups * N]
+// Apple M6 Hardware MPP (matmul2d) On-The-Fly Dequant FP8 Block-2D GEMM (groups == 1, M >= 8)
+kernel void imp_gemm_fp8_e8m0_mpp_kernel(
+    device bfloat*               out    [[buffer(0)]],
+    device const bfloat*         vec    [[buffer(1)]],
+    device const uchar*          weight [[buffer(2)]],
+    device const uchar*          scale  [[buffer(3)]],
+    constant ImpQuantGemmParams& p      [[buffer(4)]],
+    threadgroup bfloat*          s_w    [[threadgroup(0)]], // 4096 bytes
+    uint3 tgpig                         [[threadgroup_position_in_grid]],
+    ushort tiitg                        [[thread_index_in_threadgroup]])
+{
+    constexpr int NRA = 64;
+    constexpr int NRB = 32;
+    constexpr int NK  = 32;
+
+    const int rb = int(tgpig.x) * NRB;
+    const int ra = int(tgpig.y) * NRA;
+    if (rb >= p.M || ra >= p.N) return;
+
+    auto tW = tensor(s_w, dextents<int32_t, 2>(NK, NRA));
+    device bfloat* ptrA = (device bfloat*)(vec + ulong(rb) * ulong(p.K));
+    auto tA = tensor(ptrA, dextents<int32_t, 2>(p.K, p.M - rb), array<int, 2>({1, p.K}));
+
+    matmul2d<
+        matmul2d_descriptor(NRB, NRA, dynamic_extent, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
+
+    int row_idx    = int(tiitg >> 1);
+    int sub_half   = int(tiitg & 1u);
+    int global_row = ra + row_idx;
+    int scale_cols = (p.K + p.block_size - 1) / p.block_size;
+    device const uchar* row_w = (global_row < p.N) ? (weight + ulong(global_row) * ulong(p.K)) : nullptr;
+    device const uchar* row_s = (global_row < p.N) ? (scale  + ulong(global_row / p.block_size) * ulong(scale_cols)) : nullptr;
+    threadgroup bfloat* dst = s_w + row_idx * NK + sub_half * 16;
+
+    for (int loop_k = 0; loop_k < p.K; loop_k += NK) {
+        if (row_w != nullptr) {
+            int col0 = loop_k + sub_half * 16;
+            float s_val = imp_e8m0_to_fp32(row_s[col0 / p.block_size]);
+            device const uchar* src = row_w + col0;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                dst[i] = bfloat(imp_fp8_e4m3_to_fp32(src[i]) * s_val);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) dst[i] = 0.0bf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int kExt = min(NK, p.K - loop_k);
+        auto tWv = tensor(s_w, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK}));
+        auto tAv = tensor(ptrA + loop_k, dextents<int32_t, 2>(kExt, p.M - rb), array<int, 2>({1, p.K}));
+        mm.run(tAv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto outT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), bfloat>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) outT[i] = bfloat(cT[i]);
+    device bfloat* dstC = out + ulong(rb) * ulong(p.N) + ulong(ra);
+    auto tC = tensor(dstC, dextents<int32_t, 2>(p.N - ra, p.M - rb), array<int, 2>({1, p.N}));
+    outT.store(tC);
+}
+
+// INT4 Symmetric (zero-point 8, BF16 block-32 scale) Grouped 8-Token Batch GEMV: reads weights ONCE for up to 8 tokens!
 kernel void imp_gemv_int4_grouped_batch_kernel(
     device ushort*               out    [[buffer(0)]],
     device const ushort*         vec    [[buffer(1)]],
@@ -843,32 +1008,35 @@ kernel void imp_gemv_int4_grouped_batch_kernel(
 {
     uint warp = tid >> 5;
     uint lane = tid & 31u;
-    int row = (int)(tgpig.x * 8u + warp);
-    int grp = (int)tgpig.y;
-    int m   = (int)tgpig.z;
-    if (row >= p.N || grp >= p.groups || m >= p.M) return;
+    int row    = (int)(tgpig.x * 8u + warp);
+    int grp    = (int)tgpig.y;
+    int m_base = (int)(tgpig.z * 8u);
+    if (row >= p.N || grp >= p.groups || m_base >= p.M) return;
 
+    int active_m   = min(8, p.M - m_base);
     int num_blocks = p.K / 32;
-    device const ushort* g_vec = vec + ((ulong)m * (ulong)p.groups + (ulong)grp) * (ulong)p.K;
     device const uchar*  row_w = weight + ((ulong)grp * (ulong)p.N + (ulong)row) * (ulong)(p.K / 2);
     device const ushort* row_s = scale  + ((ulong)grp * (ulong)p.N + (ulong)row) * (ulong)num_blocks;
 
-    float sum = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int b = (int)lane; b < num_blocks; b += 32) {
         float s_val = imp_bf16_to_fp32(row_s[b]);
         device const uchar* bw = row_w + b * 16;
-        device const ushort* bv = g_vec + b * 32;
-        float bsum = 0.0f;
         for (int i = 0; i < 16; ++i) {
             uchar pb = bw[i];
-            bsum += ((float)(pb & 0x0Fu) - 8.0f) * imp_bf16_to_fp32(bv[i * 2 + 0])
-                  + ((float)(pb >> 4)    - 8.0f) * imp_bf16_to_fp32(bv[i * 2 + 1]);
+            float w0 = ((float)(pb & 0x0Fu) - 8.0f) * s_val;
+            float w1 = ((float)(pb >> 4)    - 8.0f) * s_val;
+            for (int t = 0; t < active_m; ++t) {
+                device const ushort* bv = vec + ((ulong)(m_base + t) * (ulong)p.groups + (ulong)grp) * (ulong)p.K + (ulong)(b * 32 + i * 2);
+                acc[t] += w0 * imp_bf16_to_fp32(bv[0]) + w1 * imp_bf16_to_fp32(bv[1]);
+            }
         }
-        sum += bsum * s_val;
     }
-    sum = simd_sum(sum);
-    if (lane == 0u) {
-        out[((ulong)m * (ulong)p.groups + (ulong)grp) * (ulong)p.N + (ulong)row] = imp_fp32_to_bf16(sum);
+    for (int t = 0; t < active_m; ++t) {
+        float sum = simd_sum(acc[t]);
+        if (lane == 0u) {
+            out[((ulong)(m_base + t) * (ulong)p.groups + (ulong)grp) * (ulong)p.N + (ulong)row] = imp_fp32_to_bf16(sum);
+        }
     }
 }
 
@@ -1158,6 +1326,105 @@ kernel void imp_gemm_nvfp4_batch_kernel(
                 out_bf[o_idx] = imp_fp32_to_bf16(val);
             }
         }
+    }
+}
+
+// Apple M6 Hardware MPP (matmul2d) On-The-Fly Dequant NVFP4 GEMM (Nemotron-3.5 / Bolt Prefill!)
+kernel void imp_gemm_nvfp4_mpp_kernel(
+    device void*                 out       [[buffer(0)]],
+    device const bfloat*         mat       [[buffer(1)]],
+    device const uchar*          weight    [[buffer(2)]],
+    device const uchar*          scale_fp8 [[buffer(3)]],
+    constant ImpQuantGemmParams& p         [[buffer(4)]],
+    threadgroup bfloat*          s_w       [[threadgroup(0)]], // 4096 bytes
+    uint3 tgpig                            [[threadgroup_position_in_grid]],
+    ushort tiitg                           [[thread_index_in_threadgroup]])
+{
+    constexpr int NRA = 64;
+    constexpr int NRB = 32;
+    constexpr int NK  = 32;
+
+    const int rb = int(tgpig.x) * NRB;
+    const int ra = int(tgpig.y) * NRA;
+    if (rb >= p.M || ra >= p.N) return;
+
+    auto tW = tensor(s_w, dextents<int32_t, 2>(NK, NRA));
+    device bfloat* ptrA = (device bfloat*)(mat + ulong(rb) * ulong(p.K));
+    auto tA = tensor(ptrA, dextents<int32_t, 2>(p.K, p.M - rb), array<int, 2>({1, p.K}));
+
+    matmul2d<
+        matmul2d_descriptor(NRB, NRA, dynamic_extent, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
+
+    int row_idx    = int(tiitg >> 1);
+    int sub_grp    = int(tiitg & 1u); // 16 elements = 1 NVFP4 group (8 bytes)
+    int global_row = ra + row_idx;
+    int num_groups = p.K / 16;
+    device const uchar* row_w = (global_row < p.N) ? (weight    + ulong(global_row) * ulong(p.K / 2)) : nullptr;
+    device const uchar* row_s = (global_row < p.N) ? (scale_fp8 + ulong(global_row) * ulong(num_groups)) : nullptr;
+    threadgroup bfloat* dst = s_w + row_idx * NK + sub_grp * 16;
+
+    for (int loop_k = 0; loop_k < p.K; loop_k += NK) {
+        if (row_w != nullptr) {
+            int g = (loop_k >> 4) + sub_grp;
+            float sv = imp_fp8_e4m3_to_fp32(row_s[g]);
+            device const uchar* gw = row_w + g * 8;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                float2 w2 = imp_fp4_byte_to_fp32x2(gw[b]) * sv;
+                dst[b * 2 + 0] = bfloat(w2.x);
+                dst[b * 2 + 1] = bfloat(w2.y);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) dst[i] = 0.0bf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int kExt = min(NK, p.K - loop_k);
+        auto tWv = tensor(s_w, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK}));
+        auto tAv = tensor(ptrA + loop_k, dextents<int32_t, 2>(kExt, p.M - rb), array<int, 2>({1, p.K}));
+        mm.run(tAv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float mult = p.scale_2 * p.alpha;
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        float v = cT[i] * mult;
+        if (p.relu2 != 0) v = (v > 0.0f) ? (v * v) : 0.0f;
+        cT[i] = v;
+    }
+
+    if (p.out_is_f32 != 0) {
+        device float* dstC = (device float*)out + ulong(rb) * ulong(p.N) + ulong(ra);
+        auto tC = tensor(dstC, dextents<int32_t, 2>(p.N - ra, p.M - rb), array<int, 2>({1, p.N}));
+        if (p.residual != 0) {
+            auto oldT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+            oldT.load(tC);
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] += oldT[i];
+        }
+        cT.store(tC);
+    } else {
+        device bfloat* dstC = (device bfloat*)out + ulong(rb) * ulong(p.N) + ulong(ra);
+        auto tC = tensor(dstC, dextents<int32_t, 2>(p.N - ra, p.M - rb), array<int, 2>({1, p.N}));
+        auto outT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), bfloat>();
+        if (p.residual != 0) {
+            outT.load(tC);
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) outT[i] = bfloat(cT[i] + float(outT[i]));
+        } else {
+            #pragma unroll
+            for (ushort i = 0; i < cT.get_capacity(); ++i) outT[i] = bfloat(cT[i]);
+        }
+        outT.store(tC);
     }
 }
 

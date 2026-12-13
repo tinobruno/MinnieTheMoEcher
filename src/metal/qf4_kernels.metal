@@ -2073,6 +2073,800 @@ kernel void qf4_mmvq_batchM_kernel(
 }
 
 // ============================================================================
+//  0b. Specialized Unpack-Once Vectorized Kernels + Apple M6 Hardware MPP GEMM
+// ============================================================================
+
+inline int qf4_dot_char4x8_sram(thread const char4 (&w)[8], threadgroup const Qf4BlockQ8_1& sx) {
+    threadgroup const char4* xq = (threadgroup const char4*)(sx.qs);
+    short4 p0 = short4(w[0]) * short4(xq[0]) + short4(w[1]) * short4(xq[1]);
+    short4 p1 = short4(w[2]) * short4(xq[2]) + short4(w[3]) * short4(xq[3]);
+    short4 p2 = short4(w[4]) * short4(xq[4]) + short4(w[5]) * short4(xq[5]);
+    short4 p3 = short4(w[6]) * short4(xq[6]) + short4(w[7]) * short4(xq[7]);
+    int4 s = int4(p0) + int4(p1) + int4(p2) + int4(p3);
+    return s.x + s.y + s.z + s.w;
+}
+
+inline int qf4_dot_char4x8_reg(thread const char4 (&w)[8], thread const short4 (&xq)[8]) {
+    short4 p0 = short4(w[0]) * xq[0] + short4(w[1]) * xq[1];
+    short4 p1 = short4(w[2]) * xq[2] + short4(w[3]) * xq[3];
+    short4 p2 = short4(w[4]) * xq[4] + short4(w[5]) * xq[5];
+    short4 p3 = short4(w[6]) * xq[6] + short4(w[7]) * xq[7];
+    int4 s = int4(p0) + int4(p1) + int4(p2) + int4(p3);
+    return s.x + s.y + s.z + s.w;
+}
+
+inline int2 qf4_dot_char4x4_pair_sram(thread const char4 (&w)[8], threadgroup const Qf4BlockQ8_1& sx) {
+    threadgroup const char4* xq = (threadgroup const char4*)(sx.qs);
+    short4 p0 = short4(w[0]) * short4(xq[0]) + short4(w[1]) * short4(xq[1]);
+    short4 p1 = short4(w[2]) * short4(xq[2]) + short4(w[3]) * short4(xq[3]);
+    short4 p2 = short4(w[4]) * short4(xq[4]) + short4(w[5]) * short4(xq[5]);
+    short4 p3 = short4(w[6]) * short4(xq[6]) + short4(w[7]) * short4(xq[7]);
+    int4 s0 = int4(p0) + int4(p1);
+    int4 s1 = int4(p2) + int4(p3);
+    return int2(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w);
+}
+
+inline int2 qf4_dot_char4x4_pair_reg(thread const char4 (&w)[8], thread const short4 (&xq)[8]) {
+    short4 p0 = short4(w[0]) * xq[0] + short4(w[1]) * xq[1];
+    short4 p1 = short4(w[2]) * xq[2] + short4(w[3]) * xq[3];
+    short4 p2 = short4(w[4]) * xq[4] + short4(w[5]) * xq[5];
+    short4 p3 = short4(w[6]) * xq[6] + short4(w[7]) * xq[7];
+    int4 s0 = int4(p0) + int4(p1);
+    int4 s1 = int4(p2) + int4(p3);
+    return int2(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w);
+}
+
+inline void qf4_load_q8_1_reg(threadgroup const Qf4BlockQ8_1& sx, thread short4 (&xq)[8], thread float& dx) {
+    dx = float(sx.ds.x);
+    threadgroup const char4* pq = (threadgroup const char4*)(sx.qs);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) xq[j] = short4(pq[j]);
+}
+
+inline void qf4_unpack_q8_0_sub32(device const uchar* row, int kbx, thread char4 (&w)[8], thread float& d) {
+    device const uchar* bq = row + kbx * 34;
+    d = qf4_read_half(bq);
+    device const packed_char4* wq = (device const packed_char4*)(bq + 2);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) w[j] = char4(wq[j]);
+}
+
+inline void qf4_unpack_iq3_xxs_sub32(device const uchar* row, int idx, thread char4 (&w)[8], thread float& scale) {
+    int kbx = idx >> 3;
+    int sub = idx & 7;
+    int iqs = 2 * sub;
+    device const uchar* bq3 = row + kbx * 98;
+    int2 q3p = int2(qf4_get_int_b2(bq3 + 2, iqs), qf4_get_int_b2(bq3 + 2, iqs + 1));
+    uint aux32 = uint(qf4_get_int_b2(bq3 + 2, 16 + sub));
+    #pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        int gp0 = int(qf4_iq3xxs_grid[qf4_get_u8_2(q3p, l0 + 0)]);
+        int gp1 = int(qf4_iq3xxs_grid[qf4_get_u8_2(q3p, l0 + 1)]);
+        uint signs = qf4_unpack_ksigns(uchar(aux32 >> (7 * l0 / 2)));
+        int s0 = qf4_vcmpne4_zero(signs & 0x08040201u);
+        int s1 = qf4_vcmpne4_zero(signs & 0x80402010u);
+        w[l0 + 0] = as_type<char4>(qf4_vsub4(gp0 ^ s0, s0));
+        w[l0 + 1] = as_type<char4>(qf4_vsub4(gp1 ^ s1, s1));
+    }
+    int ls = int(aux32 >> 28);
+    scale = 0.25f * qf4_read_half(bq3) * float(2 * ls + 1);
+}
+
+inline void qf4_unpack_iq2_xs_sub32(
+    device const uchar* row, int idx,
+    thread char4 (&w)[8], thread float& d, thread int& ls0, thread int& ls1)
+{
+    int kbx = idx >> 3;
+    int sub = idx & 7;
+    int iqs = 2 * sub;
+    device const uchar* bq2 = row + kbx * 74;
+    int2 q2p = int2(qf4_get_int_b2(bq2 + 2, iqs), qf4_get_int_b2(bq2 + 2, iqs + 1));
+    uchar sc_b = bq2[66 + sub];
+    ls0 = int(sc_b & 0x0Fu);
+    ls1 = int(sc_b >> 4);
+    d = qf4_read_half(bq2);
+    #pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        int q2_val = qf4_get_u16_2(q2p, l0 / 2);
+        ulong g64 = qf4_iq2xs_grid[q2_val & 0x1FF];
+        uint2 gp = uint2(uint(g64 & 0xFFFFFFFFul), uint(g64 >> 32));
+        uint signs = qf4_unpack_ksigns(uchar(uint(q2_val) >> 9));
+        int s0 = qf4_vcmpne4_zero(signs & 0x08040201u);
+        int s1 = qf4_vcmpne4_zero(signs & 0x80402010u);
+        w[l0 + 0] = as_type<char4>(qf4_vsub4(int(gp.x) ^ s0, s0));
+        w[l0 + 1] = as_type<char4>(qf4_vsub4(int(gp.y) ^ s1, s1));
+    }
+}
+
+inline void qf4_unpack_iq4_nl_sub32(device const uchar* row, int kbx, thread char4 (&w)[8], thread float& d) {
+    device const uchar* bq = row + kbx * 18;
+    d = qf4_read_half(bq);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int2 v = qf4_table16_pair(qf4_get_int_b2(bq + 2, j));
+        w[j + 0] = as_type<char4>(v.x);
+        w[j + 4] = as_type<char4>(v.y);
+    }
+}
+
+inline void qf4_unpack_q4_k_sub64(
+    device const uchar* row, int idx,
+    thread char4 (&w0)[8], thread char4 (&w1)[8],
+    thread float2& dm, thread float& sc0, thread float& sc1, thread float& m0, thread float& m1)
+{
+    int kbx = idx >> 2;
+    int j   = idx & 3;
+    int bq8_off = 2 * j;
+    device const uchar* bq4 = row + kbx * 144;
+    uint scm = qf4_k_scale_min_u32(bq4 + 4, bq8_off);
+    dm  = qf4_read_half2(bq4);
+    sc0 = float(qf4_get_u8(int(scm), 0));
+    sc1 = float(qf4_get_u8(int(scm), 1));
+    m0  = float(qf4_get_u8(int(scm), 2));
+    m1  = float(qf4_get_u8(int(scm), 3));
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        int qv = qf4_get_int_b2(bq4 + 16, j * 8 + l);
+        w0[l] = as_type<char4>(qv & 0x0F0F0F0F);
+        w1[l] = as_type<char4>((int(uint(qv) >> 4)) & 0x0F0F0F0F);
+    }
+}
+
+// High-occupancy dynamic-SRAM BF16 x FP32 -> FP32 kernel for M = 1..8 (single weight pass, bfloat4 vector loads)
+kernel void qf4_bf16_multiM8_vec_kernel(
+    device const bfloat* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup float* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    constexpr int K_TILE = 512;
+    uint lane = tid2.x;
+    uint warp = tid2.y; // 0..3 (128 threads total)
+    uint tid  = warp * 32u + lane;
+    int mc    = min(p.M, 8);
+    int rows_per_warp = (p.n_rows >= 16) ? 2 : 1;
+    int row0  = (int(tgpig.x) * 4 + int(warp)) * rows_per_warp;
+    int row1  = row0 + 1;
+    bool v0   = (row0 < p.n_rows);
+    bool v1   = (rows_per_warp == 2 && row1 < p.n_rows);
+
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    device const bfloat* wr0 = v0 ? (W + ulong(row0) * ulong(p.n_cols)) : nullptr;
+    device const bfloat* wr1 = v1 ? (W + ulong(row1) * ulong(p.n_cols)) : nullptr;
+    bool vec8 = ((p.n_cols & 7) == 0);
+
+    for (int k0 = 0; k0 < p.n_cols; k0 += K_TILE) {
+        int k_len = min(K_TILE, p.n_cols - k0);
+        for (int m = 0; m < mc; ++m) {
+            device const float* xm = x + ulong(m) * ulong(p.n_cols) + ulong(k0);
+            threadgroup float* sm = s_x + m * K_TILE;
+            if ((k_len & 3) == 0) {
+                int n4 = k_len >> 2;
+                for (int i = int(tid); i < n4; i += 128) {
+                    ((threadgroup float4*)sm)[i] = ((device const float4*)xm)[i];
+                }
+            } else {
+                for (int i = int(tid); i < k_len; i += 128) sm[i] = xm[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (vec8 && (k_len & 7) == 0) {
+            for (int j = int(lane) * 8; j < k_len; j += 256) {
+                float4 w0a = 0.0f, w0b = 0.0f, w1a = 0.0f, w1b = 0.0f;
+                if (v0) {
+                    device const bfloat4* p0 = (device const bfloat4*)(wr0 + k0 + j);
+                    w0a = float4(p0[0]);
+                    w0b = float4(p0[1]);
+                }
+                if (v1) {
+                    device const bfloat4* p1 = (device const bfloat4*)(wr1 + k0 + j);
+                    w1a = float4(p1[0]);
+                    w1b = float4(p1[1]);
+                }
+                for (int m = 0; m < mc; ++m) {
+                    threadgroup const float4* sx4 = (threadgroup const float4*)(s_x + m * K_TILE + j);
+                    float4 xa = sx4[0];
+                    float4 xb = sx4[1];
+                    if (v0) acc0[m] += dot(w0a, xa) + dot(w0b, xb);
+                    if (v1) acc1[m] += dot(w1a, xa) + dot(w1b, xb);
+                }
+            }
+        } else {
+            for (int j = int(lane); j < k_len; j += 32) {
+                float w0v = v0 ? float(wr0[k0 + j]) : 0.0f;
+                float w1v = v1 ? float(wr1[k0 + j]) : 0.0f;
+                for (int m = 0; m < mc; ++m) {
+                    float xv = s_x[m * K_TILE + j];
+                    if (v0) acc0[m] += w0v * xv;
+                    if (v1) acc1[m] += w1v * xv;
+                }
+            }
+        }
+        if (k0 + K_TILE < p.n_cols) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int m = 0; m < mc; ++m) {
+        if (v0) {
+            float s0 = simd_sum(acc0[m]);
+            if (lane == 0) y[ulong(m) * ulong(p.n_rows) + ulong(row0)] = s0;
+        }
+        if (v1) {
+            float s1 = simd_sum(acc1[m]);
+            if (lane == 0) y[ulong(m) * ulong(p.n_rows) + ulong(row1)] = s1;
+        }
+    }
+}
+
+// High-occupancy 4-Row x M=1..2 Q8_0 kernel (128 threads/TG, dynamic SRAM = 2.3 KB at M=1, K=2048 -> 8 TGs/core!)
+template <int LANES>
+inline void qf4_q8_0_4row_m12_dyn_impl(
+    device const uchar* W,
+    device const Qf4BlockQ8_1* x_q8,
+    device float* y,
+    constant Qf4GemvParams& p,
+    threadgroup Qf4BlockQ8_1* s_x,
+    uint tgpig_x,
+    uint2 tid2)
+{
+    constexpr int B_TILE = 64; // 2048 cols per K-tile
+    uint tid     = tid2.y * 32u + tid2.x; // 0..127
+    int n_blocks = p.n_cols >> 5;
+    int mc       = min(p.M, 2);
+
+    int sub_id   = int(tid) / LANES;
+    int sub_lane = int(tid) % LANES;
+    int row_base = (int(tgpig_x) * (128 / LANES) + sub_id) * 4;
+
+    device const uchar* br[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        br[r] = (row_base + r < p.n_rows) ? (W + ulong(row_base + r) * p.row_bytes) : nullptr;
+    }
+
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int b0 = 0; b0 < n_blocks; b0 += B_TILE) {
+        int b_len = min(B_TILE, n_blocks - b0);
+        for (int m = 0; m < mc; ++m) {
+            qf4_copy_q8_1_smem(s_x + m * B_TILE, x_q8 + ulong(m * n_blocks + b0), b_len, tid, 128);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (br[0] != nullptr) {
+            for (int ib = sub_lane; ib < b_len; ib += LANES) {
+                short4 x0[8], x1[8];
+                float dx0 = 0.0f, dx1 = 0.0f;
+                qf4_load_q8_1_reg(s_x[ib], x0, dx0);
+                if (mc > 1) qf4_load_q8_1_reg(s_x[B_TILE + ib], x1, dx1);
+
+                int g_ib = b0 + ib;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if (br[r] != nullptr) {
+                        char4 w[8];
+                        float dw;
+                        qf4_unpack_q8_0_sub32(br[r], g_ib, w, dw);
+                        acc0[r] += (dw * dx0) * float(qf4_dot_char4x8_reg(w, x0));
+                        if (mc > 1) acc1[r] += (dw * dx1) * float(qf4_dot_char4x8_reg(w, x1));
+                    }
+                }
+            }
+        }
+        if (b0 + B_TILE < n_blocks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float s0 = qf4_subwarp_sum<LANES>(acc0[r]);
+        if (sub_lane == 0 && (row_base + r) < p.n_rows) {
+            y[row_base + r] = s0;
+        }
+        if (mc > 1) {
+            float s1 = qf4_subwarp_sum<LANES>(acc1[r]);
+            if (sub_lane == 0 && (row_base + r) < p.n_rows) {
+                y[ulong(p.n_rows) + ulong(row_base + r)] = s1;
+            }
+        }
+    }
+}
+
+kernel void qf4_q8_0_4row_m12_l8_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    qf4_q8_0_4row_m12_dyn_impl<8>(W, x_q8, y, p, s_x, tgpig.x, tid2);
+}
+
+kernel void qf4_q8_0_4row_m12_l16_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    qf4_q8_0_4row_m12_dyn_impl<16>(W, x_q8, y, p, s_x, tgpig.x, tid2);
+}
+
+kernel void qf4_q8_0_4row_m12_l32_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    qf4_q8_0_4row_m12_dyn_impl<32>(W, x_q8, y, p, s_x, tgpig.x, tid2);
+}
+
+// Single-pass 2-Row x M=1..8 Q8_0 kernel (tiles K in 64-block = 2048-col chunks so M=5..8 reads weights ONCE for any n_cols!)
+template <int LANES>
+inline void qf4_q8_0_2row_m8_dyn_impl(
+    device const uchar* W,
+    device const Qf4BlockQ8_1* x_q8,
+    device float* y,
+    constant Qf4GemvParams& p,
+    threadgroup Qf4BlockQ8_1* s_x,
+    uint tgpig_x,
+    uint2 tid2)
+{
+    constexpr int B_TILE = 64;
+    uint tid     = tid2.y * 32u + tid2.x; // 0..127
+    int n_blocks = p.n_cols >> 5;
+    int mc       = min(p.M, 8);
+
+    int sub_id   = int(tid) / LANES;
+    int sub_lane = int(tid) % LANES;
+    int row0     = (int(tgpig_x) * (128 / LANES) + sub_id) * 2;
+    int row1     = row0 + 1;
+
+    device const uchar* b0_ptr = (row0 < p.n_rows) ? (W + ulong(row0) * p.row_bytes) : nullptr;
+    device const uchar* b1_ptr = (row1 < p.n_rows) ? (W + ulong(row1) * p.row_bytes) : nullptr;
+
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int b0 = 0; b0 < n_blocks; b0 += B_TILE) {
+        int b_len = min(B_TILE, n_blocks - b0);
+        for (int m = 0; m < mc; ++m) {
+            qf4_copy_q8_1_smem(s_x + m * B_TILE, x_q8 + ulong(m * n_blocks + b0), b_len, tid, 128);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (b0_ptr != nullptr || b1_ptr != nullptr) {
+            for (int ib = sub_lane; ib < b_len; ib += LANES) {
+                int g_ib = b0 + ib;
+                char4 w0[8], w1[8];
+                float d0 = 0.0f, d1 = 0.0f;
+                if (b0_ptr != nullptr) qf4_unpack_q8_0_sub32(b0_ptr, g_ib, w0, d0);
+                if (b1_ptr != nullptr) qf4_unpack_q8_0_sub32(b1_ptr, g_ib, w1, d1);
+
+                for (int m = 0; m < mc; ++m) {
+                    threadgroup const Qf4BlockQ8_1& sx = s_x[m * B_TILE + ib];
+                    float dx = float(sx.ds.x);
+                    if (b0_ptr != nullptr) acc0[m] += (d0 * dx) * float(qf4_dot_char4x8_sram(w0, sx));
+                    if (b1_ptr != nullptr) acc1[m] += (d1 * dx) * float(qf4_dot_char4x8_sram(w1, sx));
+                }
+            }
+        }
+        if (b0 + B_TILE < n_blocks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int m = 0; m < mc; ++m) {
+        float s0 = qf4_subwarp_sum<LANES>(acc0[m]);
+        float s1 = qf4_subwarp_sum<LANES>(acc1[m]);
+        if (sub_lane == 0) {
+            if (row0 < p.n_rows) y[ulong(m) * ulong(p.n_rows) + ulong(row0)] = s0;
+            if (row1 < p.n_rows) y[ulong(m) * ulong(p.n_rows) + ulong(row1)] = s1;
+        }
+    }
+}
+
+kernel void qf4_q8_0_2row_m8_l8_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    qf4_q8_0_2row_m8_dyn_impl<8>(W, x_q8, y, p, s_x, tgpig.x, tid2);
+}
+
+kernel void qf4_q8_0_2row_m8_l16_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    qf4_q8_0_2row_m8_dyn_impl<16>(W, x_q8, y, p, s_x, tgpig.x, tid2);
+}
+
+kernel void qf4_q8_0_2row_m8_l32_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    qf4_q8_0_2row_m8_dyn_impl<32>(W, x_q8, y, p, s_x, tgpig.x, tid2);
+}
+
+// Specialized Unpack-Once Multi-M8 Projection Kernels for IQ3_XXS, IQ2_XS, IQ4_NL, Q4_K
+template <int GGML_T, int LANES>
+inline void qf4_spec_quant_2row_m8_dyn_impl(
+    device const uchar* W,
+    device const Qf4BlockQ8_1* x_q8,
+    device float* y,
+    constant Qf4GemvParams& p,
+    threadgroup Qf4BlockQ8_1* s_x,
+    uint tgpig_x,
+    uint2 tid2)
+{
+    constexpr int B_TILE = 64; // 64 Q8_1 blocks = 2048 cols (multiple of 256 superblock!)
+    uint tid     = tid2.y * 32u + tid2.x; // 0..127
+    int n_blocks = p.n_cols >> 5;
+    int mc       = min(p.M, 8);
+
+    int sub_id   = int(tid) / LANES;
+    int sub_lane = int(tid) % LANES;
+    int row0     = (int(tgpig_x) * (128 / LANES) + sub_id) * 2;
+    int row1     = row0 + 1;
+
+    device const uchar* r0 = (row0 < p.n_rows) ? (W + ulong(row0) * p.row_bytes) : nullptr;
+    device const uchar* r1 = (row1 < p.n_rows) ? (W + ulong(row1) * p.row_bytes) : nullptr;
+
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int b0 = 0; b0 < n_blocks; b0 += B_TILE) {
+        int b_len = min(B_TILE, n_blocks - b0);
+        for (int m = 0; m < mc; ++m) {
+            qf4_copy_q8_1_smem(s_x + m * B_TILE, x_q8 + ulong(m * n_blocks + b0), b_len, tid, 128);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r0 != nullptr || r1 != nullptr) {
+            if (GGML_T == QF4_TYPE_Q4_K) {
+                int sub64_len = b_len >> 1;
+                int sub64_0   = b0 >> 1;
+                for (int is = sub_lane; is < sub64_len; is += LANES) {
+                    char4 w0a[8], w0b[8], w1a[8], w1b[8];
+                    float2 dm0 = 0.0f, dm1 = 0.0f;
+                    float sc00 = 0, sc01 = 0, m00 = 0, m01 = 0;
+                    float sc10 = 0, sc11 = 0, m10 = 0, m11 = 0;
+                    if (r0 != nullptr) qf4_unpack_q4_k_sub64(r0, sub64_0 + is, w0a, w0b, dm0, sc00, sc01, m00, m01);
+                    if (r1 != nullptr) qf4_unpack_q4_k_sub64(r1, sub64_0 + is, w1a, w1b, dm1, sc10, sc11, m10, m11);
+                    for (int m = 0; m < mc; ++m) {
+                        threadgroup const Qf4BlockQ8_1& sx0 = s_x[m * B_TILE + is * 2 + 0];
+                        threadgroup const Qf4BlockQ8_1& sx1 = s_x[m * B_TILE + is * 2 + 1];
+                        float d8_0 = float(sx0.ds.x), d8_1 = float(sx1.ds.x);
+                        float s8_0 = float(sx0.ds.y), s8_1 = float(sx1.ds.y);
+                        if (r0 != nullptr) {
+                            int dot0 = qf4_dot_char4x8_sram(w0a, sx0);
+                            int dot1 = qf4_dot_char4x8_sram(w0b, sx1);
+                            acc0[m] += dm0.x * (d8_0 * sc00 * float(dot0) + d8_1 * sc01 * float(dot1))
+                                     - dm0.y * (m00 * s8_0 + m01 * s8_1);
+                        }
+                        if (r1 != nullptr) {
+                            int dot0 = qf4_dot_char4x8_sram(w1a, sx0);
+                            int dot1 = qf4_dot_char4x8_sram(w1b, sx1);
+                            acc1[m] += dm1.x * (d8_0 * sc10 * float(dot0) + d8_1 * sc11 * float(dot1))
+                                     - dm1.y * (m10 * s8_0 + m11 * s8_1);
+                        }
+                    }
+                }
+            } else if (GGML_T == QF4_TYPE_IQ2_XS) {
+                for (int ib = sub_lane; ib < b_len; ib += LANES) {
+                    char4 w0[8], w1[8];
+                    float d0 = 0.0f, d1 = 0.0f;
+                    int l00 = 0, l01 = 0, l10 = 0, l11 = 0;
+                    if (r0 != nullptr) qf4_unpack_iq2_xs_sub32(r0, b0 + ib, w0, d0, l00, l01);
+                    if (r1 != nullptr) qf4_unpack_iq2_xs_sub32(r1, b0 + ib, w1, d1, l10, l11);
+                    for (int m = 0; m < mc; ++m) {
+                        threadgroup const Qf4BlockQ8_1& sx = s_x[m * B_TILE + ib];
+                        float dx = float(sx.ds.x);
+                        if (r0 != nullptr) {
+                            int2 sp = qf4_dot_char4x4_pair_sram(w0, sx);
+                            int sumi = (sp.x * l00 + sp.y * l01 + (sp.x + sp.y) / 2) / 4;
+                            acc0[m] += (d0 * dx) * float(sumi);
+                        }
+                        if (r1 != nullptr) {
+                            int2 sp = qf4_dot_char4x4_pair_sram(w1, sx);
+                            int sumi = (sp.x * l10 + sp.y * l11 + (sp.x + sp.y) / 2) / 4;
+                            acc1[m] += (d1 * dx) * float(sumi);
+                        }
+                    }
+                }
+            } else {
+                for (int ib = sub_lane; ib < b_len; ib += LANES) {
+                    char4 w0[8], w1[8];
+                    float sc0 = 0.0f, sc1 = 0.0f;
+                    if (GGML_T == QF4_TYPE_IQ3_XXS) {
+                        if (r0 != nullptr) qf4_unpack_iq3_xxs_sub32(r0, b0 + ib, w0, sc0);
+                        if (r1 != nullptr) qf4_unpack_iq3_xxs_sub32(r1, b0 + ib, w1, sc1);
+                    } else {
+                        if (r0 != nullptr) qf4_unpack_iq4_nl_sub32(r0, b0 + ib, w0, sc0);
+                        if (r1 != nullptr) qf4_unpack_iq4_nl_sub32(r1, b0 + ib, w1, sc1);
+                    }
+                    for (int m = 0; m < mc; ++m) {
+                        threadgroup const Qf4BlockQ8_1& sx = s_x[m * B_TILE + ib];
+                        float dx = float(sx.ds.x);
+                        if (r0 != nullptr) acc0[m] += (sc0 * dx) * float(qf4_dot_char4x8_sram(w0, sx));
+                        if (r1 != nullptr) acc1[m] += (sc1 * dx) * float(qf4_dot_char4x8_sram(w1, sx));
+                    }
+                }
+            }
+        }
+        if (b0 + B_TILE < n_blocks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int m = 0; m < mc; ++m) {
+        float s0 = qf4_subwarp_sum<LANES>(acc0[m]);
+        float s1 = qf4_subwarp_sum<LANES>(acc1[m]);
+        if (sub_lane == 0) {
+            if (row0 < p.n_rows) y[ulong(m) * ulong(p.n_rows) + ulong(row0)] = s0;
+            if (row1 < p.n_rows) y[ulong(m) * ulong(p.n_rows) + ulong(row1)] = s1;
+        }
+    }
+}
+
+#define DEFINE_QF4_SPEC_M8_KERNEL(NAME, GT, LANES) \
+kernel void NAME( \
+    device const uchar* W [[buffer(0)]], \
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]], \
+    device float* y [[buffer(2)]], \
+    constant Qf4GemvParams& p [[buffer(3)]], \
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]], \
+    uint2 tgpig [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    qf4_spec_quant_2row_m8_dyn_impl<GT, LANES>(W, x_q8, y, p, s_x, tgpig.x, tid2); \
+}
+
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq3_xxs_m8_l8_kernel,  QF4_TYPE_IQ3_XXS, 8)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq3_xxs_m8_l16_kernel, QF4_TYPE_IQ3_XXS, 16)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq3_xxs_m8_l32_kernel, QF4_TYPE_IQ3_XXS, 32)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq2_xs_m8_l8_kernel,   QF4_TYPE_IQ2_XS,  8)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq2_xs_m8_l16_kernel,  QF4_TYPE_IQ2_XS,  16)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq2_xs_m8_l32_kernel,  QF4_TYPE_IQ2_XS,  32)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq4_nl_m8_l8_kernel,   QF4_TYPE_IQ4_NL,  8)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq4_nl_m8_l16_kernel,  QF4_TYPE_IQ4_NL,  16)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_iq4_nl_m8_l32_kernel,  QF4_TYPE_IQ4_NL,  32)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_q4_k_m8_l16_kernel,    QF4_TYPE_Q4_K,    16)
+DEFINE_QF4_SPEC_M8_KERNEL(qf4_q4_k_m8_l32_kernel,    QF4_TYPE_Q4_K,    32)
+
+// ============================================================================
+//  0c. Apple M6 Hardware MetalPerformancePrimitives (matmul2d) Prefill GEMMs
+// ============================================================================
+
+// Direct float [M, K] x bfloat [N, K]^T -> float [M, N] on Apple M6 TensorOps (0 workspace bytes!)
+kernel void qf4_bf16_mpp_f32_kernel(
+    device const bfloat* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    uint3 tgpig [[threadgroup_position_in_grid]])
+{
+    constexpr int NRB = 32; // M tile (tokens)
+    constexpr int NRA = 64; // N tile (output rows)
+
+    const int rb = int(tgpig.x) * NRB;
+    const int ra = int(tgpig.y) * NRA;
+    if (rb >= p.M || ra >= p.n_rows) return;
+
+    device float* ptrA = (device float*)(x + ulong(rb) * ulong(p.n_cols));
+    device bfloat* ptrW = (device bfloat*)(W + ulong(ra) * ulong(p.n_cols));
+    auto tA = tensor(ptrA, dextents<int32_t, 2>(p.n_cols, p.M - rb), array<int, 2>({1, p.n_cols}));
+    auto tW = tensor(ptrW, dextents<int32_t, 2>(p.n_cols, p.n_rows - ra), array<int, 2>({1, p.n_cols}));
+
+    matmul2d<
+        matmul2d_descriptor(NRB, NRA, dynamic_extent, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        cT[i] = 0.0f;
+    }
+
+    mm.run(tA, tW, cT);
+
+    device float* dstC = y + ulong(rb) * ulong(p.n_rows) + ulong(ra);
+    auto tC = tensor(dstC, dextents<int32_t, 2>(p.n_rows - ra, p.M - rb), array<int, 2>({1, p.n_rows}));
+    cT.store(tC);
+}
+
+// Fused On-The-Fly Q8_0 Dequant (4 KB threadgroup SRAM!) + Hardware MPP TensorOps GEMM -> FP32
+kernel void qf4_q8_0_mpp_f32_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup bfloat* s_w [[threadgroup(0)]], // [64 * 32] = 4096 bytes
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort tiitg [[thread_index_in_threadgroup]])
+{
+    constexpr int NRA = 64; // N tile (output rows)
+    constexpr int NRB = 32; // M tile (tokens)
+    constexpr int NK  = 32; // K tile (1 Q8_0 block = 32 weights)
+
+    const int rb = int(tgpig.x) * NRB;
+    const int ra = int(tgpig.y) * NRA;
+    if (rb >= p.M || ra >= p.n_rows) return;
+
+    auto tW = tensor(s_w, dextents<int32_t, 2>(NK, NRA));
+    device float* ptrA = (device float*)(x + ulong(rb) * ulong(p.n_cols));
+    auto tA = tensor(ptrA, dextents<int32_t, 2>(p.n_cols, p.M - rb), array<int, 2>({1, p.n_cols}));
+
+    matmul2d<
+        matmul2d_descriptor(NRB, NRA, dynamic_extent, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        cT[i] = 0.0f;
+    }
+
+    int row_idx   = int(tiitg >> 1); // 0..63
+    int sub_block = int(tiitg & 1u); // 0 or 1 (16 elements each)
+    int global_row = ra + row_idx;
+    device const uchar* row_ptr = (global_row < p.n_rows) ? (W + ulong(global_row) * p.row_bytes) : nullptr;
+    threadgroup bfloat* dst = s_w + row_idx * NK + sub_block * 16;
+
+    for (int loop_k = 0; loop_k < p.n_cols; loop_k += NK) {
+        if (row_ptr != nullptr) {
+            device const uchar* bq = row_ptr + (loop_k >> 5) * 34;
+            float d = qf4_read_half(bq);
+            device const packed_char4* wq = (device const packed_char4*)(bq + 2 + sub_block * 16);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                char4 c4 = char4(wq[j]);
+                dst[j * 4 + 0] = bfloat(float(c4.x) * d);
+                dst[j * 4 + 1] = bfloat(float(c4.y) * d);
+                dst[j * 4 + 2] = bfloat(float(c4.z) * d);
+                dst[j * 4 + 3] = bfloat(float(c4.w) * d);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) dst[i] = 0.0bf;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int kExt = min(NK, p.n_cols - loop_k);
+        auto tWv = tensor(s_w, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK}));
+        auto tAv = tensor(ptrA + loop_k, dextents<int32_t, 2>(kExt, p.M - rb), array<int, 2>({1, p.n_cols}));
+        mm.run(tAv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* dstC = y + ulong(rb) * ulong(p.n_rows) + ulong(ra);
+    auto tC = tensor(dstC, dextents<int32_t, 2>(p.n_rows - ra, p.M - rb), array<int, 2>({1, p.n_rows}));
+    cT.store(tC);
+}
+
+// Fused On-The-Fly IQ3_XXS Dequant (4 KB threadgroup SRAM!) + Hardware MPP TensorOps GEMM -> FP32
+kernel void qf4_iq3_xxs_mpp_f32_kernel(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Qf4GemvParams& p [[buffer(3)]],
+    threadgroup bfloat* s_w [[threadgroup(0)]], // [64 * 32] = 4096 bytes
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort tiitg [[thread_index_in_threadgroup]])
+{
+    constexpr int NRA = 64;
+    constexpr int NRB = 32;
+    constexpr int NK  = 32;
+
+    const int rb = int(tgpig.x) * NRB;
+    const int ra = int(tgpig.y) * NRA;
+    if (rb >= p.M || ra >= p.n_rows) return;
+
+    auto tW = tensor(s_w, dextents<int32_t, 2>(NK, NRA));
+    device float* ptrA = (device float*)(x + ulong(rb) * ulong(p.n_cols));
+    auto tA = tensor(ptrA, dextents<int32_t, 2>(p.n_cols, p.M - rb), array<int, 2>({1, p.n_cols}));
+
+    matmul2d<
+        matmul2d_descriptor(NRB, NRA, dynamic_extent, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+    #pragma unroll
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        cT[i] = 0.0f;
+    }
+
+    int row_idx    = int(tiitg >> 1);
+    int sub_half   = int(tiitg & 1u); // 0 (first 16) or 1 (second 16)
+    int global_row = ra + row_idx;
+    device const uchar* row_ptr = (global_row < p.n_rows) ? (W + ulong(global_row) * p.row_bytes) : nullptr;
+    threadgroup bfloat* dst = s_w + row_idx * NK + sub_half * 16;
+
+    for (int loop_k = 0; loop_k < p.n_cols; loop_k += NK) {
+        if (row_ptr != nullptr) {
+            int idx = loop_k >> 5;
+            int kbx = idx >> 3;
+            int sub = idx & 7;
+            device const uchar* bq3 = row_ptr + kbx * 98;
+            int q3_u32 = qf4_get_int_b2(bq3 + 2, 2 * sub + sub_half);
+            uint aux32 = uint(qf4_get_int_b2(bq3 + 2, 16 + sub));
+            int ls = int(aux32 >> 28);
+            float sc = 0.25f * qf4_read_half(bq3) * float(2 * ls + 1);
+            #pragma unroll
+            for (int h0 = 0; h0 < 4; h0 += 2) {
+                int gp0 = int(qf4_iq3xxs_grid[qf4_get_u8(q3_u32, h0 + 0)]);
+                int gp1 = int(qf4_iq3xxs_grid[qf4_get_u8(q3_u32, h0 + 1)]);
+                uint signs = qf4_unpack_ksigns(uchar(aux32 >> (7 * (sub_half * 2 + h0 / 2))));
+                int s0 = qf4_vcmpne4_zero(signs & 0x08040201u);
+                int s1 = qf4_vcmpne4_zero(signs & 0x80402010u);
+                char4 c0 = as_type<char4>(qf4_vsub4(gp0 ^ s0, s0));
+                char4 c1 = as_type<char4>(qf4_vsub4(gp1 ^ s1, s1));
+                dst[h0 * 4 + 0] = bfloat(float(c0.x) * sc);
+                dst[h0 * 4 + 1] = bfloat(float(c0.y) * sc);
+                dst[h0 * 4 + 2] = bfloat(float(c0.z) * sc);
+                dst[h0 * 4 + 3] = bfloat(float(c0.w) * sc);
+                dst[h0 * 4 + 4] = bfloat(float(c1.x) * sc);
+                dst[h0 * 4 + 5] = bfloat(float(c1.y) * sc);
+                dst[h0 * 4 + 6] = bfloat(float(c1.z) * sc);
+                dst[h0 * 4 + 7] = bfloat(float(c1.w) * sc);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) dst[i] = 0.0bf;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int kExt = min(NK, p.n_cols - loop_k);
+        auto tWv = tensor(s_w, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK}));
+        auto tAv = tensor(ptrA + loop_k, dextents<int32_t, 2>(kExt, p.M - rb), array<int, 2>({1, p.n_cols}));
+        mm.run(tAv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* dstC = y + ulong(rb) * ulong(p.n_rows) + ulong(ra);
+    auto tC = tensor(dstC, dextents<int32_t, 2>(p.n_rows - ra, p.M - rb), array<int, 2>({1, p.n_rows}));
+    cT.store(tC);
+}
+
+
+// ============================================================================
 // 1. Embedding Lookup + Visual Override + 4-Stream HC Broadcast
 // ============================================================================
 
@@ -2922,7 +3716,7 @@ kernel void qf4_qsa_indexer_select_topk_kernel(
     threadgroup float s_min[8];
     threadgroup float s_max[8];
     threadgroup int   s_cnt[2][8];
-    threadgroup float s_lo, s_hi;
+    threadgroup float s_lohi[2];
     threadgroup atomic_int s_written;
 
     uint warp = tid >> 5;
@@ -2975,11 +3769,11 @@ kernel void qf4_qsa_indexer_select_topk_kernel(
         l_max = (lane < 8) ? s_max[lane] : -1e30f;
         l_min = simd_min(l_min);
         l_max = simd_max(l_max);
-        if (lane == 0) { s_lo = l_min; s_hi = l_max + 1e-5f; }
+        if (lane == 0) { s_lohi[0] = l_min; s_lohi[1] = l_max + 1e-5f; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float lo = s_lo, hi = s_hi;
+    float lo = s_lohi[0], hi = s_lohi[1];
     for (int iter = 0; iter < 20; ++iter) {
         float mid = 0.5f * (lo + hi);
         int c = 0;
@@ -3924,6 +4718,576 @@ kernel void qf4_moe_tiles_down_atomic_kernel(
         }
     }
 }
+
+// ============================================================================
+//  Specialized Zero-Switch MoE Decode (M=1) & Unpack-Once Multi-Token Tile Kernels
+// ============================================================================
+
+template <int QUANT_T>
+inline float qf4_spec_dot_block_reg(
+    device const uchar* row_ptr,
+    int ib,
+    thread const short4 (&xq)[8],
+    float dx,
+    float sx_sum)
+{
+    if (QUANT_T == QF4_TYPE_Q8_0) {
+        char4 w[8]; float dw;
+        qf4_unpack_q8_0_sub32(row_ptr, ib, w, dw);
+        return (dw * dx) * float(qf4_dot_char4x8_reg(w, xq));
+    } else if (QUANT_T == QF4_TYPE_IQ3_XXS) {
+        char4 w[8]; float sc;
+        qf4_unpack_iq3_xxs_sub32(row_ptr, ib, w, sc);
+        return (sc * dx) * float(qf4_dot_char4x8_reg(w, xq));
+    } else if (QUANT_T == QF4_TYPE_IQ2_XS) {
+        char4 w[8]; float dw; int ls0, ls1;
+        qf4_unpack_iq2_xs_sub32(row_ptr, ib, w, dw, ls0, ls1);
+        int2 sp = qf4_dot_char4x4_pair_reg(w, xq);
+        int sumi = (sp.x * ls0 + sp.y * ls1 + (sp.x + sp.y) / 2) / 4;
+        return (dw * dx) * float(sumi);
+    } else {
+        // QF4_TYPE_IQ4_NL
+        char4 w[8]; float dw;
+        qf4_unpack_iq4_nl_sub32(row_ptr, ib, w, dw);
+        return (dw * dx) * float(qf4_dot_char4x8_reg(w, xq));
+    }
+    (void)sx_sum;
+}
+
+template <int EXP_T, int SHEXP_T>
+inline void qf4_moe_gate_up_spec_impl(
+    device const uchar* w_gate_shexp,
+    device const uchar* w_up_shexp,
+    device const uchar* base_vram_exp,
+    constant Qf4GpuPtr* exp_table,
+    device const int* d_top_idx,
+    device const Qf4BlockQ8_1* x_q8,
+    device Qf4BlockQ8_1* q8_interm_out,
+    device float* swiglu_f32_out,
+    constant Qf4MoeDecodeParams& p,
+    threadgroup Qf4BlockQ8_1* s_x,
+    threadgroup float* s_act,
+    uint2 tgpig,
+    uint2 tid2)
+{
+    int b32  = int(tgpig.x);
+    int slot = int(tgpig.y);
+    uint lane = tid2.x;
+    uint warp = tid2.y;
+    uint tid  = warp * 32u + lane; // 0..255
+
+    bool is_shared = (slot == p.top_k);
+    int inter_dim  = is_shared ? p.shared_inter : p.moe_inter;
+    if (b32 * 32 >= inter_dim) return;
+
+    device const uchar* g_base = nullptr;
+    device const uchar* u_base = nullptr;
+    ulong g_rb = p.ge_rb, u_rb = p.ue_rb;
+
+    if (is_shared) {
+        g_base = w_gate_shexp; g_rb = p.gs_rb;
+        u_base = w_up_shexp;   u_rb = p.us_rb;
+    } else {
+        int eid = d_top_idx[slot];
+        device const uchar* blob = nullptr;
+        if (p.has_base_vram != 0) blob = base_vram_exp + ulong(eid) * p.expert_blob_bytes;
+        else if (p.has_exp_table != 0) blob = exp_table[eid].p;
+        if (blob == nullptr) return;
+        g_base = blob;
+        u_base = blob + p.gate_exp_bytes;
+    }
+
+    int hidden_blocks = p.hidden_size >> 5;
+    qf4_copy_q8_1_smem(s_x, x_q8, hidden_blocks, tid, 256);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int sub_id   = int(tid >> 4); // 0..15
+    int sub_lane = int(tid & 15u);
+    int row0     = b32 * 32 + sub_id * 2 + 0;
+    int row1     = row0 + 1;
+    bool v0      = (row0 < inter_dim);
+    bool v1      = (row1 < inter_dim);
+
+    device const uchar* g0 = v0 ? (g_base + ulong(row0) * g_rb) : nullptr;
+    device const uchar* u0 = v0 ? (u_base + ulong(row0) * u_rb) : nullptr;
+    device const uchar* g1 = v1 ? (g_base + ulong(row1) * g_rb) : nullptr;
+    device const uchar* u1 = v1 ? (u_base + ulong(row1) * u_rb) : nullptr;
+
+    float gp0 = 0.0f, up0 = 0.0f, gp1 = 0.0f, up1 = 0.0f;
+
+    if (is_shared) {
+        for (int ib = sub_lane; ib < hidden_blocks; ib += 16) {
+            short4 xq[8]; float dx;
+            qf4_load_q8_1_reg(s_x[ib], xq, dx);
+            float sx_s = float(s_x[ib].ds.y);
+            if (v0) {
+                gp0 += qf4_spec_dot_block_reg<SHEXP_T>(g0, ib, xq, dx, sx_s);
+                up0 += qf4_spec_dot_block_reg<SHEXP_T>(u0, ib, xq, dx, sx_s);
+            }
+            if (v1) {
+                gp1 += qf4_spec_dot_block_reg<SHEXP_T>(g1, ib, xq, dx, sx_s);
+                up1 += qf4_spec_dot_block_reg<SHEXP_T>(u1, ib, xq, dx, sx_s);
+            }
+        }
+    } else {
+        for (int ib = sub_lane; ib < hidden_blocks; ib += 16) {
+            short4 xq[8]; float dx;
+            qf4_load_q8_1_reg(s_x[ib], xq, dx);
+            float sx_s = float(s_x[ib].ds.y);
+            if (v0) {
+                gp0 += qf4_spec_dot_block_reg<EXP_T>(g0, ib, xq, dx, sx_s);
+                up0 += qf4_spec_dot_block_reg<EXP_T>(u0, ib, xq, dx, sx_s);
+            }
+            if (v1) {
+                gp1 += qf4_spec_dot_block_reg<EXP_T>(g1, ib, xq, dx, sx_s);
+                up1 += qf4_spec_dot_block_reg<EXP_T>(u1, ib, xq, dx, sx_s);
+            }
+        }
+    }
+
+    float gv0 = qf4_subwarp_sum<16>(gp0);
+    float uv0 = qf4_subwarp_sum<16>(up0);
+    float gv1 = qf4_subwarp_sum<16>(gp1);
+    float uv1 = qf4_subwarp_sum<16>(up1);
+    if (sub_lane == 0) {
+        float sw0 = v0 ? ((gv0 / (1.0f + exp(-gv0))) * uv0) : 0.0f;
+        float sw1 = v1 ? ((gv1 / (1.0f + exp(-gv1))) * uv1) : 0.0f;
+        s_act[sub_id * 2 + 0] = sw0;
+        s_act[sub_id * 2 + 1] = sw1;
+        if (p.has_f32_interm != 0) {
+            if (v0) swiglu_f32_out[ulong(slot) * ulong(p.interm_blocks_stride * 32) + ulong(row0)] = sw0;
+            if (v1) swiglu_f32_out[ulong(slot) * ulong(p.interm_blocks_stride * 32) + ulong(row1)] = sw1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0) {
+        qf4_write_q8_1_lane(q8_interm_out + ulong(slot) * ulong(p.interm_blocks_stride) + ulong(b32), s_act[lane], lane);
+    }
+}
+
+template <int EXP_T, int SHEXP_T>
+inline void qf4_moe_down_spec_impl(
+    device const Qf4BlockQ8_1* q8_interm,
+    device const uchar* w_down_shexp,
+    device const uchar* base_vram_exp,
+    constant Qf4GpuPtr* exp_table,
+    device const int* d_top_idx,
+    device float* d_down_all,
+    constant Qf4MoeDecodeParams& p,
+    threadgroup Qf4BlockQ8_1* s_q8,
+    uint2 tgpig,
+    uint2 tid2)
+{
+    int slot     = int(tgpig.y);
+    uint tid     = tid2.y * 32u + tid2.x; // 0..127 (4 warps = 16 subwarps of 8 lanes -> 32 rows/TG!)
+    int sub_id   = int(tid >> 3);         // 0..15
+    int sub_lane = int(tid & 7u);
+    int row0     = int(tgpig.x) * 32 + sub_id * 2 + 0;
+    int row1     = row0 + 1;
+
+    bool is_shared = (slot == p.top_k);
+    int inter_dim  = is_shared ? p.shared_inter : p.moe_inter;
+    device const uchar* d_base = nullptr;
+    ulong d_rb = p.de_rb;
+
+    if (is_shared) {
+        d_base = w_down_shexp; d_rb = p.ds_rb;
+    } else {
+        int eid = d_top_idx[slot];
+        device const uchar* blob = nullptr;
+        if (p.has_base_vram != 0) blob = base_vram_exp + ulong(eid) * p.expert_blob_bytes;
+        else if (p.has_exp_table != 0) blob = exp_table[eid].p;
+        if (blob == nullptr) {
+            if (sub_lane == 0) {
+                if (row0 < p.hidden_size) d_down_all[ulong(slot) * ulong(p.hidden_size) + ulong(row0)] = 0.0f;
+                if (row1 < p.hidden_size) d_down_all[ulong(slot) * ulong(p.hidden_size) + ulong(row1)] = 0.0f;
+            }
+            return;
+        }
+        d_base = blob + p.down_off_bytes;
+    }
+
+    device const Qf4BlockQ8_1* x_q8_g = q8_interm + ulong(slot) * ulong(p.interm_blocks_stride);
+    int inter_blocks = inter_dim >> 5;
+    qf4_copy_q8_1_smem(s_q8, x_q8_g, inter_blocks, tid, 128);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool v0 = (row0 < p.hidden_size);
+    bool v1 = (row1 < p.hidden_size);
+    device const uchar* d0 = v0 ? (d_base + ulong(row0) * d_rb) : nullptr;
+    device const uchar* d1 = v1 ? (d_base + ulong(row1) * d_rb) : nullptr;
+
+    float p0 = 0.0f, p1 = 0.0f;
+    if (is_shared) {
+        for (int ib = sub_lane; ib < inter_blocks; ib += 8) {
+            short4 xq[8]; float dx;
+            qf4_load_q8_1_reg(s_q8[ib], xq, dx);
+            float sx_s = float(s_q8[ib].ds.y);
+            if (v0) p0 += qf4_spec_dot_block_reg<SHEXP_T>(d0, ib, xq, dx, sx_s);
+            if (v1) p1 += qf4_spec_dot_block_reg<SHEXP_T>(d1, ib, xq, dx, sx_s);
+        }
+    } else {
+        for (int ib = sub_lane; ib < inter_blocks; ib += 8) {
+            short4 xq[8]; float dx;
+            qf4_load_q8_1_reg(s_q8[ib], xq, dx);
+            float sx_s = float(s_q8[ib].ds.y);
+            if (v0) p0 += qf4_spec_dot_block_reg<EXP_T>(d0, ib, xq, dx, sx_s);
+            if (v1) p1 += qf4_spec_dot_block_reg<EXP_T>(d1, ib, xq, dx, sx_s);
+        }
+    }
+
+    float s0 = qf4_subwarp_sum<8>(p0);
+    float s1 = qf4_subwarp_sum<8>(p1);
+    if (sub_lane == 0) {
+        if (v0) d_down_all[ulong(slot) * ulong(p.hidden_size) + ulong(row0)] = s0;
+        if (v1) d_down_all[ulong(slot) * ulong(p.hidden_size) + ulong(row1)] = s1;
+    }
+}
+
+#define DEFINE_QF4_MOE_DECODE_SPEC(SUFFIX, EXP_T, SHEXP_T) \
+kernel void qf4_moe_gate_up_##SUFFIX##_kernel( \
+    device const float* x_f32 [[buffer(0)]], \
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]], \
+    device const uchar* w_gate_shexp [[buffer(2)]], \
+    device const uchar* w_up_shexp [[buffer(3)]], \
+    device const uchar* base_vram_exp [[buffer(4)]], \
+    constant Qf4GpuPtr* exp_table [[buffer(5)]], \
+    device const int* d_top_idx [[buffer(6)]], \
+    device Qf4BlockQ8_1* q8_interm_out [[buffer(7)]], \
+    device float* swiglu_f32_out [[buffer(8)]], \
+    constant Qf4MoeDecodeParams& p [[buffer(9)]], \
+    uint2 tgpig [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    (void)x_f32; \
+    threadgroup Qf4BlockQ8_1 s_x[80]; \
+    threadgroup float s_act[32]; \
+    qf4_moe_gate_up_spec_impl<EXP_T, SHEXP_T>( \
+        w_gate_shexp, w_up_shexp, base_vram_exp, exp_table, d_top_idx, \
+        x_q8, q8_interm_out, swiglu_f32_out, p, s_x, s_act, tgpig, tid2); \
+} \
+kernel void qf4_moe_down_##SUFFIX##_kernel( \
+    device const Qf4BlockQ8_1* q8_interm [[buffer(0)]], \
+    device const float* swiglu_f32 [[buffer(1)]], \
+    device const uchar* w_down_shexp [[buffer(2)]], \
+    device const uchar* base_vram_exp [[buffer(3)]], \
+    constant Qf4GpuPtr* exp_table [[buffer(4)]], \
+    device const int* d_top_idx [[buffer(5)]], \
+    device float* d_down_all [[buffer(6)]], \
+    constant Qf4MoeDecodeParams& p [[buffer(7)]], \
+    uint2 tgpig [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    (void)swiglu_f32; \
+    threadgroup Qf4BlockQ8_1 s_q8[32]; \
+    qf4_moe_down_spec_impl<EXP_T, SHEXP_T>( \
+        q8_interm, w_down_shexp, base_vram_exp, exp_table, d_top_idx, \
+        d_down_all, p, s_q8, tgpig, tid2); \
+}
+
+DEFINE_QF4_MOE_DECODE_SPEC(iq3_xxs_q8_0,    QF4_TYPE_IQ3_XXS, QF4_TYPE_Q8_0)
+DEFINE_QF4_MOE_DECODE_SPEC(iq3_xxs_iq3_xxs, QF4_TYPE_IQ3_XXS, QF4_TYPE_IQ3_XXS)
+DEFINE_QF4_MOE_DECODE_SPEC(iq2_xs_q8_0,     QF4_TYPE_IQ2_XS,  QF4_TYPE_Q8_0)
+
+// Specialized Unpack-Once Multi-Token Grouped Tile Kernels (reads each expert weight block ONCE across up to 8/16 tokens!)
+template <int EXP_T>
+inline void qf4_moe_tiles_gate_up_spec_impl(
+    device const Qf4BlockQ8_1* x_q8,
+    device const uchar* base_vram_exp,
+    device const Qf4GpuPtr* exp_blobs,
+    device const Qf4MoETileTaskMtl* tasks,
+    device const int* d_n_tiles_opt,
+    device Qf4BlockQ8_1* q8_interm_out,
+    device float* f32_interm_out,
+    constant Qf4MoeTileParams& p,
+    threadgroup Qf4BlockQ8_1* s_x,
+    threadgroup float (*s_act)[32],
+    threadgroup Qf4MoETileTaskMtl& s_tk,
+    uint2 tgpig,
+    uint2 tid2)
+{
+    int b32  = int(tgpig.x);
+    int t_id = int(tgpig.y);
+    if (b32 * 32 >= p.moe_inter) return;
+    if (p.has_n_tiles_opt != 0 && t_id >= *d_n_tiles_opt) return;
+
+    uint lane = tid2.x;
+    uint warp = tid2.y;
+    uint tid  = warp * 32u + lane;
+    if (tid == 0) s_tk = tasks[t_id];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int cnt = min(s_tk.n_toks, QF4_MTL_TILE_M);
+    if (cnt <= 0) return;
+
+    device const uchar* blob = nullptr;
+    if (s_tk.blob_idx >= 0) {
+        blob = (p.has_exp_blobs != 0) ? exp_blobs[s_tk.blob_idx].p : nullptr;
+    } else {
+        int eid = -s_tk.blob_idx - 1;
+        if (p.has_base_vram != 0) blob = base_vram_exp + ulong(eid) * p.expert_blob_bytes;
+        else if (p.has_exp_blobs != 0) blob = exp_blobs[eid].p;
+    }
+    if (blob == nullptr) return;
+
+    device const uchar* g_base = blob;
+    device const uchar* u_base = blob + p.gate_exp_bytes;
+    int sub_id   = int(tid >> 4);
+    int sub_lane = int(tid & 15u);
+    int n_blocks = p.hidden_size >> 5;
+    int hb_stride = p.hidden_blocks;
+
+    for (int c_base = 0; c_base < cnt; c_base += 8) {
+        int chunk = min(cnt - c_base, 8);
+        for (int c = 0; c < chunk; ++c) {
+            qf4_copy_q8_1_smem(s_x + c * hb_stride, x_q8 + ulong(s_tk.tok_idx[c_base + c]) * ulong(hb_stride), hb_stride, tid, 256);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int r = 0; r < 2; ++r) {
+            int row = b32 * 32 + sub_id * 2 + r;
+            bool valid = (row < p.moe_inter);
+            float g_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float u_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+            if (valid) {
+                device const uchar* g_row = g_base + ulong(row) * p.ge_rb;
+                device const uchar* u_row = u_base + ulong(row) * p.ue_rb;
+
+                if (EXP_T == QF4_TYPE_Q4_K) {
+                    int n_sub64 = n_blocks >> 1;
+                    for (int is = sub_lane; is < n_sub64; is += 16) {
+                        char4 gw0[8], gw1[8], uw0[8], uw1[8];
+                        float2 gdm, udm;
+                        float gsc0, gsc1, gm0, gm1, usc0, usc1, um0, um1;
+                        qf4_unpack_q4_k_sub64(g_row, is, gw0, gw1, gdm, gsc0, gsc1, gm0, gm1);
+                        qf4_unpack_q4_k_sub64(u_row, is, uw0, uw1, udm, usc0, usc1, um0, um1);
+                        for (int c = 0; c < chunk; ++c) {
+                            threadgroup const Qf4BlockQ8_1& sx0 = s_x[c * hb_stride + is * 2 + 0];
+                            threadgroup const Qf4BlockQ8_1& sx1 = s_x[c * hb_stride + is * 2 + 1];
+                            float d8_0 = float(sx0.ds.x), d8_1 = float(sx1.ds.x);
+                            float s8_0 = float(sx0.ds.y), s8_1 = float(sx1.ds.y);
+                            int gd0 = qf4_dot_char4x8_sram(gw0, sx0);
+                            int gd1 = qf4_dot_char4x8_sram(gw1, sx1);
+                            int ud0 = qf4_dot_char4x8_sram(uw0, sx0);
+                            int ud1 = qf4_dot_char4x8_sram(uw1, sx1);
+                            g_acc[c] += gdm.x * (d8_0 * gsc0 * float(gd0) + d8_1 * gsc1 * float(gd1))
+                                      - gdm.y * (gm0 * s8_0 + gm1 * s8_1);
+                            u_acc[c] += udm.x * (d8_0 * usc0 * float(ud0) + d8_1 * usc1 * float(ud1))
+                                      - udm.y * (um0 * s8_0 + um1 * s8_1);
+                        }
+                    }
+                } else if (EXP_T == QF4_TYPE_IQ2_XS) {
+                    for (int ib = sub_lane; ib < n_blocks; ib += 16) {
+                        char4 gw[8], uw[8];
+                        float gd, ud;
+                        int gl0, gl1, ul0, ul1;
+                        qf4_unpack_iq2_xs_sub32(g_row, ib, gw, gd, gl0, gl1);
+                        qf4_unpack_iq2_xs_sub32(u_row, ib, uw, ud, ul0, ul1);
+                        for (int c = 0; c < chunk; ++c) {
+                            threadgroup const Qf4BlockQ8_1& sx = s_x[c * hb_stride + ib];
+                            float dx = float(sx.ds.x);
+                            int2 gp = qf4_dot_char4x4_pair_sram(gw, sx);
+                            int2 up = qf4_dot_char4x4_pair_sram(uw, sx);
+                            g_acc[c] += (gd * dx) * float((gp.x * gl0 + gp.y * gl1 + (gp.x + gp.y) / 2) / 4);
+                            u_acc[c] += (ud * dx) * float((up.x * ul0 + up.y * ul1 + (up.x + up.y) / 2) / 4);
+                        }
+                    }
+                } else {
+                    for (int ib = sub_lane; ib < n_blocks; ib += 16) {
+                        char4 gw[8], uw[8];
+                        float gsc, usc;
+                        if (EXP_T == QF4_TYPE_IQ3_XXS) {
+                            qf4_unpack_iq3_xxs_sub32(g_row, ib, gw, gsc);
+                            qf4_unpack_iq3_xxs_sub32(u_row, ib, uw, usc);
+                        } else {
+                            qf4_unpack_q8_0_sub32(g_row, ib, gw, gsc);
+                            qf4_unpack_q8_0_sub32(u_row, ib, uw, usc);
+                        }
+                        for (int c = 0; c < chunk; ++c) {
+                            threadgroup const Qf4BlockQ8_1& sx = s_x[c * hb_stride + ib];
+                            float dx = float(sx.ds.x);
+                            g_acc[c] += (gsc * dx) * float(qf4_dot_char4x8_sram(gw, sx));
+                            u_acc[c] += (usc * dx) * float(qf4_dot_char4x8_sram(uw, sx));
+                        }
+                    }
+                }
+            }
+
+            for (int c = 0; c < chunk; ++c) {
+                float gv = qf4_subwarp_sum<16>(g_acc[c]);
+                float uv = qf4_subwarp_sum<16>(u_acc[c]);
+                if (sub_lane == 0) {
+                    float sw = valid ? ((gv / (1.0f + exp(-gv))) * uv) : 0.0f;
+                    s_act[c_base + c][sub_id * 2 + r] = sw;
+                    if (valid && p.has_f32_interm != 0) {
+                        f32_interm_out[(ulong(t_id) * ulong(QF4_MTL_TILE_M) + ulong(c_base + c)) * ulong(p.interm_blocks * 32) + ulong(row)] = sw;
+                    }
+                }
+            }
+        }
+        if (c_base + 8 < cnt) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int c = int(warp); c < cnt; c += 8) {
+        qf4_write_q8_1_lane(
+            q8_interm_out + (ulong(t_id) * ulong(QF4_MTL_TILE_M) + ulong(c)) * ulong(p.interm_blocks) + ulong(b32),
+            s_act[c][lane], lane);
+    }
+}
+
+template <int EXP_T>
+inline void qf4_moe_tiles_down_spec_impl(
+    device const Qf4BlockQ8_1* q8_interm,
+    device const uchar* base_vram_exp,
+    device const Qf4GpuPtr* exp_blobs,
+    device const Qf4MoETileTaskMtl* tasks,
+    device const int* d_n_tiles_opt,
+    device atomic_float* sub_out,
+    constant Qf4MoeTileParams& p,
+    threadgroup Qf4BlockQ8_1* s_q8,
+    threadgroup Qf4MoETileTaskMtl& s_tk,
+    uint2 tgpig,
+    uint2 tid2)
+{
+    int t_id = int(tgpig.y);
+    if (p.has_n_tiles_opt != 0 && t_id >= *d_n_tiles_opt) return;
+
+    uint tid     = tid2.y * 32u + tid2.x; // 0..255 (32 subwarps of 8 lanes -> 32 rows/TG)
+    int sub_id   = int(tid >> 3);
+    int sub_lane = int(tid & 7u);
+    int row      = int(tgpig.x) * 32 + sub_id;
+
+    if (tid == 0) s_tk = tasks[t_id];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int cnt = min(s_tk.n_toks, QF4_MTL_TILE_M);
+    if (cnt <= 0) return;
+
+    device const uchar* blob = nullptr;
+    if (s_tk.blob_idx >= 0) {
+        blob = (p.has_exp_blobs != 0) ? exp_blobs[s_tk.blob_idx].p : nullptr;
+    } else {
+        int eid = -s_tk.blob_idx - 1;
+        if (p.has_base_vram != 0) blob = base_vram_exp + ulong(eid) * p.expert_blob_bytes;
+        else if (p.has_exp_blobs != 0) blob = exp_blobs[eid].p;
+    }
+    if (blob == nullptr) return;
+
+    int ib_stride = p.interm_blocks;
+    device const Qf4BlockQ8_1* tile_q8 = q8_interm + ulong(t_id) * ulong(QF4_MTL_TILE_M * ib_stride);
+    for (int c = 0; c < cnt; ++c) {
+        qf4_copy_q8_1_smem(s_q8 + c * ib_stride, tile_q8 + ulong(c * ib_stride), ib_stride, tid, 256);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uchar* d_row = (row < p.hidden_size) ? (blob + p.down_offset_bytes + ulong(row) * p.de_rb) : nullptr;
+    float d_acc[16];
+    for (int c = 0; c < cnt; ++c) d_acc[c] = 0.0f;
+
+    if (d_row != nullptr) {
+        int n_blocks = p.moe_inter >> 5;
+        if (EXP_T == QF4_TYPE_Q4_K) {
+            int n_sub64 = n_blocks >> 1;
+            for (int is = sub_lane; is < n_sub64; is += 8) {
+                char4 dw0[8], dw1[8];
+                float2 dm;
+                float sc0, sc1, m0, m1;
+                qf4_unpack_q4_k_sub64(d_row, is, dw0, dw1, dm, sc0, sc1, m0, m1);
+                for (int c = 0; c < cnt; ++c) {
+                    threadgroup const Qf4BlockQ8_1& sx0 = s_q8[c * ib_stride + is * 2 + 0];
+                    threadgroup const Qf4BlockQ8_1& sx1 = s_q8[c * ib_stride + is * 2 + 1];
+                    int dot0 = qf4_dot_char4x8_sram(dw0, sx0);
+                    int dot1 = qf4_dot_char4x8_sram(dw1, sx1);
+                    d_acc[c] += dm.x * (float(sx0.ds.x) * sc0 * float(dot0) + float(sx1.ds.x) * sc1 * float(dot1))
+                              - dm.y * (m0 * float(sx0.ds.y) + m1 * float(sx1.ds.y));
+                }
+            }
+        } else if (EXP_T == QF4_TYPE_IQ2_XS) {
+            for (int ib = sub_lane; ib < n_blocks; ib += 8) {
+                char4 dw[8]; float d_sc; int l0, l1;
+                qf4_unpack_iq2_xs_sub32(d_row, ib, dw, d_sc, l0, l1);
+                for (int c = 0; c < cnt; ++c) {
+                    threadgroup const Qf4BlockQ8_1& sx = s_q8[c * ib_stride + ib];
+                    int2 dp = qf4_dot_char4x4_pair_sram(dw, sx);
+                    d_acc[c] += (d_sc * float(sx.ds.x)) * float((dp.x * l0 + dp.y * l1 + (dp.x + dp.y) / 2) / 4);
+                }
+            }
+        } else {
+            for (int ib = sub_lane; ib < n_blocks; ib += 8) {
+                char4 dw[8]; float d_sc;
+                if (EXP_T == QF4_TYPE_IQ3_XXS) qf4_unpack_iq3_xxs_sub32(d_row, ib, dw, d_sc);
+                else                           qf4_unpack_q8_0_sub32(d_row, ib, dw, d_sc);
+                for (int c = 0; c < cnt; ++c) {
+                    threadgroup const Qf4BlockQ8_1& sx = s_q8[c * ib_stride + ib];
+                    d_acc[c] += (d_sc * float(sx.ds.x)) * float(qf4_dot_char4x8_sram(dw, sx));
+                }
+            }
+        }
+    }
+
+    for (int c = 0; c < cnt; ++c) {
+        float val = qf4_subwarp_sum<8>(d_acc[c]);
+        if (sub_lane == 0 && d_row != nullptr) {
+            atomic_fetch_add_explicit(
+                &sub_out[ulong(s_tk.tok_idx[c]) * ulong(p.hidden_size) + ulong(row)],
+                val * s_tk.tok_w[c],
+                memory_order_relaxed);
+        }
+    }
+}
+
+#define DEFINE_QF4_MOE_TILES_SPEC(SUFFIX, EXP_T) \
+kernel void qf4_moe_tiles_gate_up_##SUFFIX##_kernel( \
+    device const float* x_f32 [[buffer(0)]], \
+    device const Qf4BlockQ8_1* x_q8 [[buffer(1)]], \
+    device const uchar* base_vram_exp [[buffer(2)]], \
+    device const Qf4GpuPtr* exp_blobs [[buffer(3)]], \
+    device const Qf4MoETileTaskMtl* tasks [[buffer(4)]], \
+    device const int* d_n_tiles_opt [[buffer(5)]], \
+    device Qf4BlockQ8_1* q8_interm_out [[buffer(6)]], \
+    device float* f32_interm_out [[buffer(7)]], \
+    constant Qf4MoeTileParams& p [[buffer(8)]], \
+    threadgroup Qf4BlockQ8_1* s_x [[threadgroup(0)]], \
+    uint2 tgpig [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    (void)x_f32; \
+    threadgroup float s_act[16][32]; \
+    threadgroup Qf4MoETileTaskMtl s_tk; \
+    qf4_moe_tiles_gate_up_spec_impl<EXP_T>( \
+        x_q8, base_vram_exp, exp_blobs, tasks, d_n_tiles_opt, \
+        q8_interm_out, f32_interm_out, p, s_x, s_act, s_tk, tgpig, tid2); \
+} \
+kernel void qf4_moe_tiles_down_##SUFFIX##_kernel( \
+    device const Qf4BlockQ8_1* q8_interm [[buffer(0)]], \
+    device const float* f32_interm [[buffer(1)]], \
+    device const uchar* base_vram_exp [[buffer(2)]], \
+    device const Qf4GpuPtr* exp_blobs [[buffer(3)]], \
+    device const Qf4MoETileTaskMtl* tasks [[buffer(4)]], \
+    device const int* d_n_tiles_opt [[buffer(5)]], \
+    device atomic_float* sub_out [[buffer(6)]], \
+    constant Qf4MoeTileParams& p [[buffer(7)]], \
+    threadgroup Qf4BlockQ8_1* s_q8 [[threadgroup(0)]], \
+    uint2 tgpig [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    (void)f32_interm; \
+    threadgroup Qf4MoETileTaskMtl s_tk; \
+    qf4_moe_tiles_down_spec_impl<EXP_T>( \
+        q8_interm, base_vram_exp, exp_blobs, tasks, d_n_tiles_opt, \
+        sub_out, p, s_q8, s_tk, tgpig, tid2); \
+}
+
+DEFINE_QF4_MOE_TILES_SPEC(iq3_xxs, QF4_TYPE_IQ3_XXS)
+DEFINE_QF4_MOE_TILES_SPEC(iq2_xs,  QF4_TYPE_IQ2_XS)
+DEFINE_QF4_MOE_TILES_SPEC(q4_k,    QF4_TYPE_Q4_K)
+DEFINE_QF4_MOE_TILES_SPEC(q8_0,    QF4_TYPE_Q8_0)
+
 
 struct Qf4BuildTilesParams {
     int M;

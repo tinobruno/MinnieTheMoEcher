@@ -820,6 +820,140 @@ bool test_qf4_kernels() {
     cudaDeviceSynchronize();
     TEST_CHECK(d_ids[0] == 456 && d_ids[1] == 888, "qf4_masked_argmax_batchM failed");
 
+    // 13d. Verify Apple M6 Hardware MPP Prefill (M = 37, N = 96, K = 256) vs M = 1 Decode & Specialized IQ3_XXS MoE Tiles
+    {
+        const int Mp = 37, Np = 96, Kp = 256;
+        float *dxp = nullptr, *dyp_mpp = nullptr, *dyp_m1 = nullptr;
+        void  *dxp_q8 = nullptr, *dws = nullptr;
+        uint16_t *dw_bf = nullptr;
+        cudaMalloc((void**)&dxp, Mp * Kp * sizeof(float));
+        cudaMalloc(&dxp_q8, Mp * qf4_q8_1_bytes(Kp));
+        cudaMalloc((void**)&dw_bf, Np * Kp * sizeof(uint16_t));
+        cudaMalloc((void**)&dyp_mpp, Mp * Np * sizeof(float));
+        cudaMalloc((void**)&dyp_m1,  Mp * Np * sizeof(float));
+        cudaMalloc(&dws, 2 * 1024 * 1024);
+        qf4_bind_workspace_cuda(0, nullptr, dws, 2 * 1024 * 1024);
+
+        for (int i = 0; i < Mp * Kp; ++i) dxp[i] = 0.2f * std::cos(0.07f * float(i + 3));
+        qf4_quantize_q8_1_cuda(dxp, dxp_q8, Mp * Kp, 0);
+
+        for (int32_t qt : {30 /*BF16*/, 8 /*Q8_0*/, 18 /*IQ3_XXS*/, 12 /*Q4_K*/}) {
+            size_t rb = qf4_ggml_row_bytes(qt, Kp);
+            uint8_t* dwq = nullptr;
+            cudaMalloc((void**)&dwq, Np * rb);
+            if (qt == 30) {
+                for (int i = 0; i < Np * Kp; ++i) ((uint16_t*)dwq)[i] = __nv_bfloat16::from_float(0.05f * std::sin(0.11f * float(i))).__x;
+            } else {
+                int blk_sz = (qt == 8) ? 34 : (qt == 18 ? 98 : 144);
+                for (int r = 0; r < Np; ++r) {
+                    uint8_t* row = dwq + r * rb;
+                    for (size_t b = 0; b < rb; ++b) row[b] = uint8_t((r * 97 + b * 23 + 5) & 0x7F);
+                    for (size_t off = 0; off < rb; off += blk_sz) {
+                        uint16_t* h = (uint16_t*)(row + off);
+                        h[0] = 0x2E00;
+                        if (qt == 12) h[1] = 0x2600;
+                    }
+                }
+            }
+            // M = 37 MPP batched path
+            qf4_project_batchM_cuda(qt, dwq, dxp, dxp_q8, dyp_mpp, Mp, Np, Kp, 0);
+            // M = 1 sequential reference
+            const size_t q8_stride = qf4_q8_1_bytes(Kp);
+            for (int m = 0; m < Mp; ++m) {
+                qf4_project_batchM_cuda(qt, dwq, dxp + m * Kp, (const uint8_t*)dxp_q8 + m * q8_stride, dyp_m1 + m * Np, 1, Np, Kp, 0);
+            }
+            cudaDeviceSynchronize();
+
+            float max_d = 0.0f, max_m = 0.0f;
+            for (int i = 0; i < Mp * Np; ++i) {
+                max_m = std::max(max_m, std::fabs(dyp_m1[i]));
+                max_d = std::max(max_d, std::fabs(dyp_mpp[i] - dyp_m1[i]));
+            }
+            float rel = max_d / std::max(1.0f, max_m);
+            std::cout << "       MPP M=37 type=" << qf4_ggml_type_name(qt) << " max_diff=" << max_d << " rel_err=" << rel << std::endl;
+            TEST_CHECK(rel < 0.025f, "MPP M=37 vs M=1 mismatch");
+            cudaFree(dwq);
+        }
+
+        // Verify Specialized (IQ3_XXS, Q8_0) M=1 Decode vs Multi-Token Grouped Tiles (d.moe_inter = 256)
+        Qf4Dims dm{};
+        dm.hidden_size = 256; dm.hc_count = 4; dm.hc_lowrank = 32;
+        dm.n_experts = 4; dm.top_k = 2; dm.moe_inter = 256; dm.shared_inter = 256;
+        const size_t ge2 = dm.moe_inter * qf4_ggml_row_bytes(18, dm.hidden_size);
+        const size_t de2 = dm.hidden_size * qf4_ggml_row_bytes(18, dm.moe_inter);
+        const size_t blob2 = ge2 * 2 + de2;
+        uint8_t* dexp2 = nullptr; cudaMalloc((void**)&dexp2, dm.n_experts * blob2);
+        for (int e = 0; e < dm.n_experts; ++e) {
+            uint8_t* p = dexp2 + e * blob2;
+            for (size_t b = 0; b < blob2; ++b) p[b] = uint8_t((e * 41 + b * 13) & 0x3F);
+            for (size_t off = 0; off < blob2; off += 98) *(uint16_t*)(p + off) = 0x2C00;
+        }
+        size_t sh_gu_b = dm.shared_inter * qf4_ggml_row_bytes(8, dm.hidden_size);
+        size_t sh_dn_b = dm.hidden_size * qf4_ggml_row_bytes(8, dm.shared_inter);
+        uint8_t *dshg = nullptr, *dshu = nullptr, *dshd = nullptr;
+        cudaMalloc((void**)&dshg, sh_gu_b); cudaMalloc((void**)&dshu, sh_gu_b); cudaMalloc((void**)&dshd, sh_dn_b);
+        for (size_t b = 0; b < sh_gu_b; ++b) { dshg[b] = uint8_t((b * 7) & 0x1F); dshu[b] = uint8_t((b * 11) & 0x1F); }
+        for (size_t b = 0; b < sh_dn_b; ++b) { dshd[b] = uint8_t((b * 17) & 0x1F); }
+        for (size_t off = 0; off < sh_gu_b; off += 34) { *(uint16_t*)(dshg + off) = 0x2A00; *(uint16_t*)(dshu + off) = 0x2A00; }
+        for (size_t off = 0; off < sh_dn_b; off += 34) { *(uint16_t*)(dshd + off) = 0x2A00; }
+
+        int32_t* dti2 = nullptr; cudaMalloc((void**)&dti2, 3 * dm.top_k * sizeof(int32_t));
+        float*   dtw2 = nullptr; cudaMalloc((void**)&dtw2, 3 * dm.top_k * sizeof(float));
+        // 3 tokens sharing experts 1 and 2 so tiles have cnt = 3!
+        for (int m = 0; m < 3; ++m) {
+            dti2[m * 2 + 0] = 1; dti2[m * 2 + 1] = 2;
+            dtw2[m * 2 + 0] = 0.6f; dtw2[m * 2 + 1] = 0.4f;
+        }
+        float *d_R_m1 = nullptr, *d_R_tile = nullptr, *d_gates2 = nullptr, *d_sh_gate2 = nullptr, *d_sub2 = nullptr, *d_scr2 = nullptr, *d_dn2 = nullptr;
+        void *d_q8i2 = nullptr;
+        Qf4MoETileTask* d_tt2 = nullptr;
+        int32_t* d_nt2 = nullptr;
+        cudaMalloc((void**)&d_R_m1, 3 * dm.hc_total() * sizeof(float));
+        cudaMalloc((void**)&d_R_tile, 3 * dm.hc_total() * sizeof(float));
+        cudaMalloc((void**)&d_gates2, 3 * dm.hc_count * sizeof(float));
+        cudaMalloc((void**)&d_sh_gate2, 3 * sizeof(float));
+        cudaMalloc((void**)&d_sub2, 3 * dm.hidden_size * sizeof(float));
+        cudaMalloc((void**)&d_scr2, 64 * 1024 * sizeof(float));
+        cudaMalloc((void**)&d_dn2, (dm.top_k + 1) * dm.hidden_size * sizeof(float));
+        cudaMalloc(&d_q8i2, 512 * 1024);
+        cudaMalloc((void**)&d_tt2, 16 * sizeof(Qf4MoETileTask));
+        cudaMalloc((void**)&d_nt2, sizeof(int32_t));
+        cudaMemset(d_R_m1, 0, 3 * dm.hc_total() * sizeof(float));
+        cudaMemset(d_R_tile, 0, 3 * dm.hc_total() * sizeof(float));
+        for (int i = 0; i < 3 * dm.hc_count; ++i) d_gates2[i] = 0.5f;
+        for (int i = 0; i < 3; ++i) d_sh_gate2[i] = 0.7f;
+
+        for (int m = 0; m < 3; ++m) {
+            qf4_moe_shexp_and_l1_decode_cuda(
+                dm, dxp + m * Kp, (const uint8_t*)dxp_q8 + m * qf4_q8_1_bytes(Kp),
+                dshg, 8, dshu, 8, dshd, 8, dexp2, nullptr, ge2, ge2, blob2,
+                18, 18, 18, dti2 + m * 2, d_dn2, d_q8i2, 0);
+            qf4_moe_accum_hc_write_decode_cuda(
+                dm, d_R_m1 + m * dm.hc_total(), d_dn2, dtw2 + m * 2, d_sh_gate2 + m, d_gates2 + m * dm.hc_count, nullptr, 0);
+        }
+        qf4_moe_all_vram_smallM_cuda(
+            dm, d_R_tile, dxp, dxp_q8, d_gates2,
+            dshg, 8, dshu, 8, dshd, 8, d_sh_gate2,
+            dexp2, nullptr, ge2, ge2, blob2, 18, 18, 18,
+            dti2, dtw2, 3, d_tt2, d_nt2, d_sub2, d_scr2, d_q8i2, 0);
+        cudaDeviceSynchronize();
+
+        float max_moe_d = 0.0f, max_moe_m = 0.0f;
+        for (int i = 0; i < 3 * dm.hc_total(); ++i) {
+            max_moe_m = std::max(max_moe_m, std::fabs(d_R_m1[i]));
+            max_moe_d = std::max(max_moe_d, std::fabs(d_R_m1[i] - d_R_tile[i]));
+        }
+        std::cout << "       Specialized IQ3_XXS+Q8_0 Decode vs Multi-Token Tile diff=" << max_moe_d << " max_mag=" << max_moe_m << std::endl;
+        TEST_CHECK(max_moe_m > 1e-4f && (max_moe_d / std::max(1.0f, max_moe_m)) < 1e-4f, "Specialized IQ3_XXS Decode vs Tile mismatch");
+
+        qf4_bind_workspace_cuda(0, nullptr, nullptr, 0);
+        cudaFree(dexp2); cudaFree(dshg); cudaFree(dshu); cudaFree(dshd);
+        cudaFree(dti2); cudaFree(dtw2); cudaFree(d_R_m1); cudaFree(d_R_tile);
+        cudaFree(d_gates2); cudaFree(d_sh_gate2); cudaFree(d_sub2); cudaFree(d_scr2);
+        cudaFree(d_dn2); cudaFree(d_q8i2); cudaFree(d_tt2); cudaFree(d_nt2);
+        cudaFree(dxp); cudaFree(dxp_q8); cudaFree(dw_bf); cudaFree(dyp_mpp); cudaFree(dyp_m1); cudaFree(dws);
+    }
+
     for (int e = 0; e < d.n_experts; ++e) cudaFree(d_sep_exp[e]);
     cudaFree(d_contig_exp); cudaFree(d_exp_table);
     cudaFree(d_sh_g); cudaFree(d_sh_u); cudaFree(d_sh_d);
@@ -872,6 +1006,36 @@ bool test_nemotron_kernels() {
         }
         std::cout << "       NVFP4 GEMM vs Dequant max_err=" << max_err << " relu2_rel_err=" << max_r2_err << std::endl;
         TEST_CHECK(max_err < 0.05f && max_r2_err < 0.03f, "NVFP4 GEMM / ReLU2 mismatch");
+        cudaFree(d_A); cudaFree(d_w); cudaFree(d_sfp8); cudaFree(d_deq); cudaFree(d_out); cudaFree(d_out_r2);
+
+        // Also test Apple M6 MPP matmul2d path at M=19, N=72, K=64 (non-multiple of 32/64 tiles!)
+        const int M_mpp = 19, N_mpp = 72, K_mpp = 64;
+        cudaMalloc((void**)&d_A, M_mpp * K_mpp * sizeof(__nv_bfloat16));
+        cudaMalloc((void**)&d_w, N_mpp * (K_mpp / 2));
+        cudaMalloc((void**)&d_sfp8, N_mpp * (K_mpp / 16));
+        cudaMalloc((void**)&d_deq, N_mpp * K_mpp * sizeof(__nv_bfloat16));
+        cudaMalloc((void**)&d_out, M_mpp * N_mpp * sizeof(__nv_bfloat16));
+        cudaMalloc((void**)&d_out_r2, M_mpp * N_mpp * sizeof(__nv_bfloat16));
+        for (int i = 0; i < M_mpp * K_mpp; ++i) d_A[i] = __nv_bfloat16::from_float(0.2f * std::sin(0.13f * float(i + 1)));
+        for (int i = 0; i < N_mpp * (K_mpp / 2); ++i) d_w[i] = uint8_t((i * 73 + 19) & 0xFF);
+        for (int i = 0; i < N_mpp * (K_mpp / 16); ++i) d_sfp8[i] = fp8_vals[i & 3];
+        nvfp4_dequant_cuda(d_deq, d_w, d_sfp8, scale_2, N_mpp, K_mpp, 0);
+        gemm_nvfp4_batch_cuda(d_out, d_A, d_w, d_sfp8, scale_2, M_mpp, N_mpp, K_mpp, 0);
+        gemm_nvfp4_relu2_batch_cuda(d_out_r2, d_A, d_w, d_sfp8, scale_2, M_mpp, N_mpp, K_mpp, 0);
+        cudaDeviceSynchronize();
+
+        float mpp_err = 0.0f, mpp_r2_err = 0.0f;
+        for (int m = 0; m < M_mpp; ++m) {
+            for (int n = 0; n < N_mpp; ++n) {
+                float ref = 0.0f;
+                for (int k = 0; k < K_mpp; ++k) ref += d_A[m * K_mpp + k].to_float() * d_deq[n * K_mpp + k].to_float();
+                float ref_r2 = (ref > 0.0f) ? (ref * ref) : 0.0f;
+                mpp_err = std::max(mpp_err, std::fabs(d_out[m * N_mpp + n].to_float() - ref));
+                mpp_r2_err = std::max(mpp_r2_err, std::fabs(d_out_r2[m * N_mpp + n].to_float() - ref_r2) / std::max(1.0f, ref_r2));
+            }
+        }
+        std::cout << "       NVFP4 MPP GEMM (M=19,N=72,K=64) max_err=" << mpp_err << " relu2_rel_err=" << mpp_r2_err << std::endl;
+        TEST_CHECK(mpp_err < 0.06f && mpp_r2_err < 0.04f, "NVFP4 MPP GEMM / ReLU2 mismatch");
         cudaFree(d_A); cudaFree(d_w); cudaFree(d_sfp8); cudaFree(d_deq); cudaFree(d_out); cudaFree(d_out_r2);
     }
 
@@ -1173,6 +1337,58 @@ bool test_deepseek_v41_kernels() {
         }
         std::cout << "       Stream BF16 cublasGemmEx max_err=" << max_err << std::endl;
         TEST_CHECK(max_err < 0.03f, "BF16 cublasGemmEx mismatch");
+
+        // Test Apple M6 MPP matmul2d BF16 cublasGemmEx (M=19 >= 8, N=72 >= 8) + FP8 E8M0 MPP & 8-token tiles!
+        {
+            const int M2 = 19, N2 = 72, K2 = 64;
+            __nv_bfloat16 *dA2 = nullptr, *dW2 = nullptr, *dC2 = nullptr;
+            cudaMalloc((void**)&dA2, M2 * K2 * sizeof(__nv_bfloat16));
+            cudaMalloc((void**)&dW2, N2 * K2 * sizeof(__nv_bfloat16));
+            cudaMalloc((void**)&dC2, M2 * N2 * sizeof(__nv_bfloat16));
+            for (int i = 0; i < M2 * K2; ++i) dA2[i] = __nv_bfloat16::from_float(0.2f * std::sin(0.09f * float(i)));
+            for (int i = 0; i < N2 * K2; ++i) dW2[i] = __nv_bfloat16::from_float(0.2f * std::cos(0.11f * float(i)));
+            for (int i = 0; i < M2 * N2; ++i) dC2[i] = __nv_bfloat16::from_float(0.5f);
+
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N2, M2, K2,
+                         &alpha, dW2, CUDA_R_16BF, K2, dA2, CUDA_R_16BF, K2,
+                         &beta, dC2, CUDA_R_16BF, N2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cudaStreamSynchronize(st);
+
+            float mpp_cb_err = 0.0f;
+            for (int m = 0; m < M2; ++m) {
+                for (int n = 0; n < N2; ++n) {
+                    float ref = 0.5f * 0.5f;
+                    for (int k = 0; k < K2; ++k) ref += dA2[m * K2 + k].to_float() * dW2[n * K2 + k].to_float();
+                    mpp_cb_err = std::max(mpp_cb_err, std::fabs(dC2[m * N2 + n].to_float() - ref));
+                }
+            }
+            std::cout << "       MPP BF16 cublasGemmEx (M=19,N=72,K=64) max_err=" << mpp_cb_err << std::endl;
+            TEST_CHECK(mpp_cb_err < 0.04f, "MPP BF16 cublasGemmEx mismatch");
+
+            // FP8 E8M0 MPP (groups=1, M=19, N=72, K=64, block_size=32) vs sequential M=1
+            uint8_t *d_fp8_w = nullptr, *d_fp8_s = nullptr;
+            __nv_bfloat16 *d_fp8_mpp = nullptr, *d_fp8_ref = nullptr;
+            cudaMalloc((void**)&d_fp8_w, N2 * K2);
+            cudaMalloc((void**)&d_fp8_s, ((N2 + 31) / 32) * ((K2 + 31) / 32));
+            cudaMalloc((void**)&d_fp8_mpp, M2 * N2 * sizeof(__nv_bfloat16));
+            cudaMalloc((void**)&d_fp8_ref, M2 * N2 * sizeof(__nv_bfloat16));
+            const uint8_t fp8_test_bytes[4] = {0x30, 0x34, 0x38, 0xB4};
+            for (int i = 0; i < N2 * K2; ++i) d_fp8_w[i] = fp8_test_bytes[(i * 7 + 3) & 3];
+            for (int i = 0; i < ((N2 + 31) / 32) * ((K2 + 31) / 32); ++i) d_fp8_s[i] = 126; // 2^-1 = 0.5
+            gemv_fp8_grouped_batch_cuda(d_fp8_mpp, dA2, d_fp8_w, d_fp8_s, M2, N2, K2, 1, 32, 0);
+            for (int m = 0; m < M2; ++m) {
+                gemv_fp8_cuda(d_fp8_ref + m * N2, dA2 + m * K2, d_fp8_w, d_fp8_s, N2, K2, 32, 0);
+            }
+            cudaDeviceSynchronize();
+            float fp8_mpp_diff = 0.0f;
+            for (int i = 0; i < M2 * N2; ++i) fp8_mpp_diff = std::max(fp8_mpp_diff, std::fabs(d_fp8_mpp[i].to_float() - d_fp8_ref[i].to_float()));
+            std::cout << "       FP8 E8M0 MPP (M=19,N=72,K=64) vs M=1 max_diff=" << fp8_mpp_diff << std::endl;
+            TEST_CHECK(fp8_mpp_diff < 0.04f, "FP8 E8M0 MPP mismatch");
+
+            cudaFree(d_fp8_w); cudaFree(d_fp8_s); cudaFree(d_fp8_mpp); cudaFree(d_fp8_ref);
+            cudaFree(dA2); cudaFree(dW2); cudaFree(dC2);
+        }
+
         cublasDestroy(handle);
         cudaStreamDestroy(st);
         cudaFree(d_A); cudaFree(d_W); cudaFree(d_C);

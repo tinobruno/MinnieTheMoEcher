@@ -658,4 +658,6 @@ inline cublasStatus_t cublasLtMatmul(
     return CUBLAS_STATUS_NOT_SUPPORTED;
 }
 
+void metal_prewarm_pipelines(const char* arch_prefix);
+
 #endif // __APPLE__

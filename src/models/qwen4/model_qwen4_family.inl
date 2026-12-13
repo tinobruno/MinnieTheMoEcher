@@ -1022,7 +1022,19 @@ bool load_qwen4_family(
                          warm_s);
             }
         }
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__APPLE__)
+        size_t uma_free = 0, uma_tot = 0;
+        cudaMemGetInfo(&uma_free, &uma_tot);
+        const size_t reserve_uma = 3ULL * 1024 * 1024 * 1024;
+        if (uma_free > st.ple_mmap.size() + reserve_uma) {
+            (void)madvise(const_cast<uint8_t*>(st.mmap_ple_base), st.ple_mmap.size(), MADV_WILLNEED);
+            st.ple_fully_warm = true;
+        } else {
+            // Avoid bulk-faulting 10.73 GiB into Unified Memory when wired GPU weights already occupy most of RAM;
+            // stage_ple_rows_qwen4_family issues targeted per-page MADV_WILLNEED scatter prefetches instead.
+            (void)madvise(const_cast<uint8_t*>(st.mmap_ple_base), st.ple_mmap.size(), MADV_RANDOM);
+        }
+#elif defined(__linux__)
         (void)madvise(const_cast<uint8_t*>(st.mmap_ple_base), st.ple_mmap.size(), MADV_WILLNEED);
 #endif
     }
@@ -1253,6 +1265,17 @@ void stage_ple_rows_qwen4_family(int hist_start_idx, int M) {
 #if defined(_WIN32) || defined(_WIN64)
     if (do_scatter_prefetch) {
         (void)PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)(M * n_heads), s_mre, 0);
+    }
+#elif defined(__APPLE__)
+    if (!st.ple_fully_warm && M >= 2) {
+        static const size_t pg_sz = (size_t)getpagesize();
+        const uintptr_t pg_mask = ~(uintptr_t)(pg_sz - 1);
+        const int tot_r = M * n_heads;
+        for (int i = 0; i < tot_r; ++i) {
+            uintptr_t p0 = ((uintptr_t)s_row_ptrs[i]) & pg_mask;
+            uintptr_t p1 = ((uintptr_t)(s_row_ptrs[i] + rb - 1)) & pg_mask;
+            (void)madvise((void*)p0, (p1 > p0) ? (2 * pg_sz) : pg_sz, MADV_WILLNEED);
+        }
     }
 #endif
 

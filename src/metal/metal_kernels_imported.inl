@@ -1814,8 +1814,6 @@ void gemv_fp8_grouped_batch_cuda(
     @autoreleasepool {
         auto& ctx = MetalContext::instance();
         MetalStreamObj* s = imp_get_stream(stream);
-        id<MTLComputePipelineState> pso = ctx.get_pipeline("imp_gemv_fp8_grouped_batch_kernel");
-        if (!pso) return;
 
         ImpQuantGemmParamsH p{};
         p.M          = M;
@@ -1826,6 +1824,27 @@ void gemv_fp8_grouped_batch_cuda(
         p.scale_2    = 1.0f;
         p.alpha      = 1.0f;
 
+        if (groups == 1 && M >= 8 && N >= 32 && (K & 31) == 0 && (block_size % 16) == 0) {
+            id<MTLComputePipelineState> pso_mpp = ctx.get_pipeline("imp_gemm_fp8_e8m0_mpp_kernel");
+            if (pso_mpp) {
+                id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                [enc setComputePipelineState:pso_mpp];
+                imp_bind_buf(ctx, enc, out, 0);
+                imp_bind_buf(ctx, enc, vec, 1);
+                imp_bind_buf(ctx, enc, weight, 2);
+                imp_bind_buf(ctx, enc, scale, 3);
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc setThreadgroupMemoryLength:4096 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((M + 31) / 32), (NSUInteger)((N + 63) / 64), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                s->end_encoder_and_maybe_commit();
+                return;
+            }
+        }
+
+        id<MTLComputePipelineState> pso = ctx.get_pipeline("imp_gemv_fp8_grouped_batch_kernel");
+        if (!pso) return;
+
         id<MTLComputeCommandEncoder> enc = s->get_encoder();
         [enc setComputePipelineState:pso];
         imp_bind_buf(ctx, enc, out, 0);
@@ -1833,7 +1852,7 @@ void gemv_fp8_grouped_batch_cuda(
         imp_bind_buf(ctx, enc, weight, 2);
         imp_bind_buf(ctx, enc, scale, 3);
         [enc setBytes:&p length:sizeof(p) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N + 7) / 8, (NSUInteger)groups, (NSUInteger)M)
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N + 7) / 8, (NSUInteger)groups, (NSUInteger)((M + 7) / 8))
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         s->end_encoder_and_maybe_commit();
     }
@@ -1886,7 +1905,7 @@ void gemv_int4_grouped_batch_cuda(
         imp_bind_buf(ctx, enc, weight, 2);
         imp_bind_buf(ctx, enc, scale, 3);
         [enc setBytes:&p length:sizeof(p) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N + 7) / 8, (NSUInteger)groups, (NSUInteger)M)
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N + 7) / 8, (NSUInteger)groups, (NSUInteger)((M + 7) / 8))
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         s->end_encoder_and_maybe_commit();
     }
@@ -2154,8 +2173,6 @@ static void imp_launch_gemm_nvfp4(
     @autoreleasepool {
         auto& ctx = MetalContext::instance();
         MetalStreamObj* s = imp_get_stream(stream);
-        id<MTLComputePipelineState> pso = ctx.get_pipeline("imp_gemm_nvfp4_batch_kernel");
-        if (!pso) return;
 
         ImpQuantGemmParamsH p{};
         p.M          = M;
@@ -2167,6 +2184,27 @@ static void imp_launch_gemm_nvfp4(
         p.relu2      = relu2;
         p.scale_2    = scale_2;
         p.alpha      = alpha;
+
+        if (M >= 8 && N >= 32 && (K & 31) == 0) {
+            id<MTLComputePipelineState> pso_mpp = ctx.get_pipeline("imp_gemm_nvfp4_mpp_kernel");
+            if (pso_mpp) {
+                id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                [enc setComputePipelineState:pso_mpp];
+                imp_bind_buf(ctx, enc, out, 0);
+                imp_bind_buf(ctx, enc, mat, 1);
+                imp_bind_buf(ctx, enc, weight, 2);
+                imp_bind_buf(ctx, enc, scale_fp8, 3);
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc setThreadgroupMemoryLength:4096 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((M + 31) / 32), (NSUInteger)((N + 63) / 64), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                s->end_encoder_and_maybe_commit();
+                return;
+            }
+        }
+
+        id<MTLComputePipelineState> pso = ctx.get_pipeline("imp_gemm_nvfp4_batch_kernel");
+        if (!pso) return;
 
         id<MTLComputeCommandEncoder> enc = s->get_encoder();
         [enc setComputePipelineState:pso];

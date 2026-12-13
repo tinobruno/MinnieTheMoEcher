@@ -970,8 +970,7 @@ kernel void q4e_qsa_indexer_select_topk_kernel(
     threadgroup float s_min[8];
     threadgroup float s_max[8];
     threadgroup int   s_cnt[2][8];
-    threadgroup float s_lo;
-    threadgroup float s_hi;
+    threadgroup float s_lohi[2];
     threadgroup atomic_int s_written;
 
     int n_kv     = (p.has_pos_ptr != 0) ? (*d_pos_ptr + 1) : p.n_kv_arg;
@@ -1031,14 +1030,14 @@ kernel void q4e_qsa_indexer_select_topk_kernel(
         l_min = simd_min(l_min);
         l_max = simd_max(l_max);
         if (lane == 0) {
-            s_lo = l_min;
-            s_hi = l_max + 1e-4f;
+            s_lohi[0] = l_min;
+            s_lohi[1] = l_max + 1e-4f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float lo = s_lo;
-    float hi = s_hi;
+    float lo = s_lohi[0];
+    float hi = s_lohi[1];
     for (int iter = 0; iter < 16; ++iter) {
         float mid = 0.5f * (lo + hi);
         int c = 0;
@@ -1685,11 +1684,49 @@ kernel void q4e_moe_tiles_gate_up_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int t = 0; t < sub_toks; ++t) {
-            float g = qf4_subwarp_sum<8>(qf4_subwarp_row_dot_partial<8>(p.gate_type, wg_row, s_x[t], Q4E_N_EMBD, sub_lane));
-            float u = qf4_subwarp_sum<8>(qf4_subwarp_row_dot_partial<8>(p.up_type,   wu_row, s_x[t], Q4E_N_EMBD, sub_lane));
-            if (sub_lane == 0) {
-                s_up[t_off + t][sub_id] = (g / (1.0f + exp(-g))) * u;
+        if (p.gate_type == QF4_TYPE_IQ3_XXS && p.up_type == QF4_TYPE_IQ3_XXS) {
+            float g_acc[8] = {0,0,0,0,0,0,0,0}, u_acc[8] = {0,0,0,0,0,0,0,0};
+            for (int ib = sub_lane; ib < (Q4E_N_EMBD >> 5); ib += 8) {
+                char4 gw[8], uw[8]; float gs, us;
+                qf4_unpack_iq3_xxs_sub32(wg_row, ib, gw, gs);
+                qf4_unpack_iq3_xxs_sub32(wu_row, ib, uw, us);
+                for (int t = 0; t < sub_toks; ++t) {
+                    float dx = float(s_x[t][ib].ds.x);
+                    g_acc[t] += (gs * dx) * float(qf4_dot_char4x8_sram(gw, s_x[t][ib]));
+                    u_acc[t] += (us * dx) * float(qf4_dot_char4x8_sram(uw, s_x[t][ib]));
+                }
+            }
+            for (int t = 0; t < sub_toks; ++t) {
+                float g = qf4_subwarp_sum<8>(g_acc[t]);
+                float u = qf4_subwarp_sum<8>(u_acc[t]);
+                if (sub_lane == 0) s_up[t_off + t][sub_id] = (g / (1.0f + exp(-g))) * u;
+            }
+        } else if (p.gate_type == QF4_TYPE_IQ2_XS && p.up_type == QF4_TYPE_IQ2_XS) {
+            float g_acc[8] = {0,0,0,0,0,0,0,0}, u_acc[8] = {0,0,0,0,0,0,0,0};
+            for (int ib = sub_lane; ib < (Q4E_N_EMBD >> 5); ib += 8) {
+                char4 gw[8], uw[8]; float gd, ud; int gl0, gl1, ul0, ul1;
+                qf4_unpack_iq2_xs_sub32(wg_row, ib, gw, gd, gl0, gl1);
+                qf4_unpack_iq2_xs_sub32(wu_row, ib, uw, ud, ul0, ul1);
+                for (int t = 0; t < sub_toks; ++t) {
+                    float dx = float(s_x[t][ib].ds.x);
+                    int2 gp = qf4_dot_char4x4_pair_sram(gw, s_x[t][ib]);
+                    int2 up = qf4_dot_char4x4_pair_sram(uw, s_x[t][ib]);
+                    g_acc[t] += (gd * dx) * float((gp.x * gl0 + gp.y * gl1 + (gp.x + gp.y) / 2) / 4);
+                    u_acc[t] += (ud * dx) * float((up.x * ul0 + up.y * ul1 + (up.x + up.y) / 2) / 4);
+                }
+            }
+            for (int t = 0; t < sub_toks; ++t) {
+                float g = qf4_subwarp_sum<8>(g_acc[t]);
+                float u = qf4_subwarp_sum<8>(u_acc[t]);
+                if (sub_lane == 0) s_up[t_off + t][sub_id] = (g / (1.0f + exp(-g))) * u;
+            }
+        } else {
+            for (int t = 0; t < sub_toks; ++t) {
+                float g = qf4_subwarp_sum<8>(qf4_subwarp_row_dot_partial<8>(p.gate_type, wg_row, s_x[t], Q4E_N_EMBD, sub_lane));
+                float u = qf4_subwarp_sum<8>(qf4_subwarp_row_dot_partial<8>(p.up_type,   wu_row, s_x[t], Q4E_N_EMBD, sub_lane));
+                if (sub_lane == 0) {
+                    s_up[t_off + t][sub_id] = (g / (1.0f + exp(-g))) * u;
+                }
             }
         }
     }
@@ -1746,12 +1783,48 @@ kernel void q4e_moe_tiles_down_atomic_kernel(
     if (row >= Q4E_N_EMBD) return;
 
     device const uchar* wr = wd_exp + ulong(row) * p.dn_rb;
-    for (int t = 0; t < n_toks; ++t) {
-        float s = qf4_subwarp_sum<8>(qf4_subwarp_row_dot_partial<8>(p.down_type, wr, s_x[t], Q4E_MOE_FF_DIM, sub_lane));
-        if (sub_lane == 0) {
-            float w = s_task.tok_w[t];
-            ulong dst_idx = ulong(s_task.tok_idx[t]) * Q4E_N_EMBD + ulong(row);
-            atomic_fetch_add_explicit(&y_moe[dst_idx], s * w, memory_order_relaxed);
+    if (p.down_type == QF4_TYPE_IQ3_XXS || p.down_type == QF4_TYPE_Q8_0) {
+        float d_acc[Q4E_MOE_TILE_M];
+        for (int t = 0; t < n_toks; ++t) d_acc[t] = 0.0f;
+        for (int ib = sub_lane; ib < (Q4E_MOE_FF_DIM >> 5); ib += 8) {
+            char4 dw[8]; float ds;
+            if (p.down_type == QF4_TYPE_IQ3_XXS) qf4_unpack_iq3_xxs_sub32(wr, ib, dw, ds);
+            else                                 qf4_unpack_q8_0_sub32(wr, ib, dw, ds);
+            for (int t = 0; t < n_toks; ++t) {
+                d_acc[t] += (ds * float(s_x[t][ib].ds.x)) * float(qf4_dot_char4x8_sram(dw, s_x[t][ib]));
+            }
+        }
+        for (int t = 0; t < n_toks; ++t) {
+            float s = qf4_subwarp_sum<8>(d_acc[t]);
+            if (sub_lane == 0) {
+                atomic_fetch_add_explicit(&y_moe[ulong(s_task.tok_idx[t]) * Q4E_N_EMBD + ulong(row)], s * s_task.tok_w[t], memory_order_relaxed);
+            }
+        }
+    } else if (p.down_type == QF4_TYPE_IQ2_XS) {
+        float d_acc[Q4E_MOE_TILE_M];
+        for (int t = 0; t < n_toks; ++t) d_acc[t] = 0.0f;
+        for (int ib = sub_lane; ib < (Q4E_MOE_FF_DIM >> 5); ib += 8) {
+            char4 dw[8]; float ds; int l0, l1;
+            qf4_unpack_iq2_xs_sub32(wr, ib, dw, ds, l0, l1);
+            for (int t = 0; t < n_toks; ++t) {
+                int2 dp = qf4_dot_char4x4_pair_sram(dw, s_x[t][ib]);
+                d_acc[t] += (ds * float(s_x[t][ib].ds.x)) * float((dp.x * l0 + dp.y * l1 + (dp.x + dp.y) / 2) / 4);
+            }
+        }
+        for (int t = 0; t < n_toks; ++t) {
+            float s = qf4_subwarp_sum<8>(d_acc[t]);
+            if (sub_lane == 0) {
+                atomic_fetch_add_explicit(&y_moe[ulong(s_task.tok_idx[t]) * Q4E_N_EMBD + ulong(row)], s * s_task.tok_w[t], memory_order_relaxed);
+            }
+        }
+    } else {
+        for (int t = 0; t < n_toks; ++t) {
+            float s = qf4_subwarp_sum<8>(qf4_subwarp_row_dot_partial<8>(p.down_type, wr, s_x[t], Q4E_MOE_FF_DIM, sub_lane));
+            if (sub_lane == 0) {
+                float w = s_task.tok_w[t];
+                ulong dst_idx = ulong(s_task.tok_idx[t]) * Q4E_N_EMBD + ulong(row);
+                atomic_fetch_add_explicit(&y_moe[dst_idx], s * w, memory_order_relaxed);
+            }
         }
     }
 }

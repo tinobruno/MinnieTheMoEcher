@@ -2442,3 +2442,74 @@ kernel void deltanet_in_proj_ab_batch_kernel(
         out_b[(size_t)m * N + n] = bfloat(sum_b);
     }
 }
+
+// ════════════════════════════════════════════════════════════════════════════════
+//  Inline Compute Stream Copy / Fill Helpers (Eliminates Blit Encoder Transitions)
+// ════════════════════════════════════════════════════════════════════════════════
+
+kernel void metal_copy_h2d_u32_kernel(
+    device uint* dst [[buffer(0)]],
+    constant uint* src [[buffer(1)]],
+    constant uint& n_u32 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n_u32) {
+        dst[gid] = src[gid];
+    }
+}
+
+kernel void metal_copy_h2d_u8_kernel(
+    device uchar* dst [[buffer(0)]],
+    constant uchar* src [[buffer(1)]],
+    constant uint& n_bytes [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n_bytes) {
+        dst[gid] = src[gid];
+    }
+}
+
+kernel void metal_copy_d2d_u32_kernel(
+    device uint* dst [[buffer(0)]],
+    device const uint* src [[buffer(1)]],
+    constant uint& n_u32 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n_u32) {
+        dst[gid] = src[gid];
+    }
+}
+
+kernel void metal_copy_d2d_u8_kernel(
+    device uchar* dst [[buffer(0)]],
+    device const uchar* src [[buffer(1)]],
+    constant uint& n_bytes [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n_bytes) {
+        dst[gid] = src[gid];
+    }
+}
+
+kernel void metal_fill_u32_kernel(
+    device uint* dst [[buffer(0)]],
+    constant uint& val32 [[buffer(1)]],
+    constant uint& n_u32 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n_u32) {
+        dst[gid] = val32;
+    }
+}
+
+kernel void metal_fill_u8_kernel(
+    device uchar* dst [[buffer(0)]],
+    constant uchar& val8 [[buffer(1)]],
+    constant uint& n_bytes [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n_bytes) {
+        dst[gid] = val8;
+    }
+}
+

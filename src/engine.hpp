@@ -1816,7 +1816,13 @@ public:
                  (int)gpu_caps_.is_blackwell_or_newer, (int)gpu_caps_.supports_fp8,
                  (int)gpu_caps_.supports_fp4, (int)gpu_caps_.is_vram_constrained);
         if (mtp_k_ <= 0) {
+#if defined(__APPLE__)
+            // On Apple Silicon Unified Memory, Qwen4's 1-layer NextN drafter + m=0 Trunk snapshot
+            // achieves peak throughput at mtp_k=1 (~2x faster than mtp_k=4, zero partial-accept Trunk re-advance).
+            mtp_k_ = (gpu_caps_.is_vram_constrained || cfg_.is_qwen4()) ? 1 : 4;
+#else
             mtp_k_ = gpu_caps_.is_vram_constrained ? 1 : 4;
+#endif
             default_mtp_k_ = mtp_k_;
             LOG_INFO("MTP draft depth auto-configured: mtp_k=%d (VRAM-Constrained=%d)",
                      mtp_k_, (int)gpu_caps_.is_vram_constrained);
@@ -1939,6 +1945,9 @@ public:
             expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
             expert_token_counts_.resize(cfg_.num_hidden_layers);
             for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
+#if defined(__APPLE__)
+            metal_prewarm_pipelines("q4e_");
+#endif
             return true;
         }
 
@@ -1950,10 +1959,12 @@ public:
             default_enable_tree_mtp_ = false;
             if (!load_qwen4_family(manifest, base_dir, max_vram_gb, dram_cache_gb)) return false;
             const bool mtp_avail = (qwen4_family_state_ && qwen4_family_state_->has_mtp);
-            enable_mtp_ = mtp_avail;
-            default_enable_mtp_ = mtp_avail;
-            enable_spec_ = mtp_avail;
-            default_enable_spec_ = mtp_avail;
+            const bool want_mtp = enable_mtp_ && mtp_avail;
+            const bool want_spec = enable_spec_ && want_mtp;
+            enable_mtp_ = want_mtp;
+            default_enable_mtp_ = want_mtp;
+            enable_spec_ = want_spec;
+            default_enable_spec_ = want_spec;
             if (qwen4_family_all_vram()) {
                 enable_cpu_experts_ = false;
                 default_enable_cpu_experts_ = false;
@@ -1987,6 +1998,9 @@ public:
             expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
             expert_token_counts_.resize(cfg_.num_hidden_layers);
             for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
+#if defined(__APPLE__)
+            metal_prewarm_pipelines("qf4_");
+#endif
             return true;
         }
 
@@ -2500,6 +2514,9 @@ public:
         }
         if (num_gpus_ > 1) set_active_pp_device(0);
         init_cuda_graph();
+#if defined(__APPLE__)
+        metal_prewarm_pipelines("imp_");
+#endif
 
         LOG_INFO("Model loaded successfully");
         return true;

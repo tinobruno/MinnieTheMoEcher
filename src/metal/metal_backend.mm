@@ -17,7 +17,9 @@
 #include <unordered_set>
 #include <map>
 #include <mutex>
+#include <atomic>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
@@ -41,14 +43,17 @@ struct MetalStreamObj {
     id<MTLComputeCommandEncoder> current_encoder;
     id<MTLCommandBuffer> last_submitted_cmd_buf;
     int encoder_count;
+    int dispatch_count;
 
     MetalStreamObj(id<MTLCommandQueue> q)
-        : queue(q), current_cmd_buf(nil), current_encoder(nil), last_submitted_cmd_buf(nil), encoder_count(0) {}
+        : queue(q), current_cmd_buf(nil), current_encoder(nil), last_submitted_cmd_buf(nil),
+          encoder_count(0), dispatch_count(0) {}
 
     id<MTLComputeCommandEncoder> get_encoder() {
         if (!current_cmd_buf) {
             current_cmd_buf = [queue commandBuffer];
             encoder_count = 0;
+            dispatch_count = 0;
         }
         if (!current_encoder) {
             current_encoder = [current_cmd_buf computeCommandEncoder];
@@ -71,12 +76,17 @@ struct MetalStreamObj {
             last_submitted_cmd_buf = current_cmd_buf;
             current_cmd_buf = nil;
             encoder_count = 0;
+            dispatch_count = 0;
         }
     }
 
-    void end_encoder_and_maybe_commit(int batch_limit = 32) {
-        end_encoder();
-        if (encoder_count >= batch_limit) {
+    // Keep the serial MTLComputeCommandEncoder open across consecutive dispatches!
+    // Metal's default serial compute encoder guarantees strict sequential execution and full
+    // device/SLC buffer coherence between dispatches without tearing down the hardware encoder.
+    void end_encoder_and_maybe_commit(int batch_limit = 256) {
+        dispatch_count++;
+        int eff_limit = (batch_limit == 32) ? 256 : batch_limit;
+        if (dispatch_count >= eff_limit) {
             commit_async();
         }
     }
@@ -85,6 +95,7 @@ struct MetalStreamObj {
         if (!current_cmd_buf) {
             current_cmd_buf = [queue commandBuffer];
             encoder_count = 0;
+            dispatch_count = 0;
         }
         end_encoder();
         return current_cmd_buf;
@@ -122,6 +133,13 @@ public:
     std::mutex buf_mutex;
     std::mutex pipe_mutex;
     std::mutex stream_mutex;
+    std::atomic<uint64_t> buf_epoch{1};
+    std::atomic<uint64_t> pending_gpu_writes{0};
+
+    id<MTLBinaryArchive> binary_archive = nil;
+    NSURL* binary_archive_url = nil;
+    std::atomic<bool> archive_dirty{false};
+    std::mutex archive_mutex;
 
     id<MTLBuffer> dummy_buf = nil;
     id<MTLBuffer> mps_scratch_w_fp16 = nil;
@@ -186,6 +204,29 @@ public:
                 }
             }
             if (source) {
+                uint64_t h64 = 14695981039346656037ULL;
+                const char* s_ptr = [source UTF8String];
+                if (s_ptr) {
+                    while (*s_ptr) { h64 = (h64 ^ (uint8_t)(*s_ptr++)) * 1099511628211ULL; }
+                }
+                const char* d_ptr = [[device name] UTF8String];
+                if (d_ptr) {
+                    while (*d_ptr) { h64 = (h64 ^ (uint8_t)(*d_ptr++)) * 1099511628211ULL; }
+                }
+                NSString* cachePath = [NSTemporaryDirectory() stringByAppendingFormat:@"moecher_pso_%016llx.bin", (unsigned long long)h64];
+                binary_archive_url = [NSURL fileURLWithPath:cachePath];
+                MTLBinaryArchiveDescriptor* archDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:cachePath]) {
+                    archDesc.url = binary_archive_url;
+                }
+                NSError* archErr = nil;
+                binary_archive = [device newBinaryArchiveWithDescriptor:archDesc error:&archErr];
+                if (!binary_archive) {
+                    archDesc.url = nil;
+                    archErr = nil;
+                    binary_archive = [device newBinaryArchiveWithDescriptor:archDesc error:&archErr];
+                }
+
                 MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
                 // opts.languageVersion = MTLLanguageVersion3_1; // Allow default for MetalPerformancePrimitives
                 library = [device newLibraryWithSource:source options:opts error:&err];
@@ -198,31 +239,179 @@ public:
         }
     }
 
-    id<MTLComputePipelineState> get_pipeline(const std::string& name) {
-        std::lock_guard<std::mutex> lock(pipe_mutex);
-        auto it = pipelines.find(name);
-        if (it != pipelines.end()) return it->second;
-
-        if (!library) return nil;
-        NSString* fnName = [NSString stringWithUTF8String:name.c_str()];
-        id<MTLFunction> fn = [library newFunctionWithName:fnName];
-        if (!fn) {
-            std::cerr << "[Metal] Function not found in library: " << name << "\n";
-            return nil;
+    void flush_binary_archive() {
+        if (!binary_archive || !binary_archive_url) return;
+        if (!archive_dirty.exchange(false, std::memory_order_acq_rel)) return;
+        @autoreleasepool {
+            std::lock_guard<std::mutex> alock(archive_mutex);
+            NSError* err = nil;
+            [binary_archive serializeToURL:binary_archive_url error:&err];
         }
-        NSError* err = nil;
-        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-        if (err || !pso) {
-            std::cerr << "[Metal] Failed to create pipeline for " << name << ": " << [[err localizedDescription] UTF8String] << "\n";
-            return nil;
-        }
-        pipelines[name] = pso;
-        return pso;
     }
 
+    ~MetalContext() {
+        flush_binary_archive();
+    }
+
+    id<MTLComputePipelineState> get_pipeline_slow(const char* name) {
+        if (!name) return nil;
+        std::string key(name);
+        {
+            std::lock_guard<std::mutex> lock(pipe_mutex);
+            auto it = pipelines.find(key);
+            if (it != pipelines.end()) return it->second;
+        }
+
+        if (!library) return nil;
+        @autoreleasepool {
+            NSString* fnName = [NSString stringWithUTF8String:name];
+            id<MTLFunction> fn = [library newFunctionWithName:fnName];
+            if (!fn) {
+                std::cerr << "[Metal] Function not found in library: " << name << "\n";
+                return nil;
+            }
+
+            MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+            pdesc.computeFunction = fn;
+            id<MTLComputePipelineState> pso = nil;
+            NSError* err = nil;
+
+            if (binary_archive) {
+                pdesc.binaryArchives = @[binary_archive];
+                pso = [device newComputePipelineStateWithDescriptor:pdesc
+                                                            options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                         reflection:nil
+                                                              error:&err];
+            }
+            if (!pso) {
+                err = nil;
+                pdesc.binaryArchives = nil;
+                pso = [device newComputePipelineStateWithDescriptor:pdesc
+                                                            options:MTLPipelineOptionNone
+                                                         reflection:nil
+                                                              error:&err];
+                if (err || !pso) {
+                    std::cerr << "[Metal] Failed to create pipeline for " << name << ": " << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
+                    return nil;
+                }
+                if (binary_archive) {
+                    std::lock_guard<std::mutex> alock(archive_mutex);
+                    NSError* addErr = nil;
+                    if ([binary_archive addComputePipelineFunctionsWithDescriptor:pdesc error:&addErr]) {
+                        archive_dirty.store(true, std::memory_order_release);
+                    }
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(pipe_mutex);
+            auto [it, inserted] = pipelines.emplace(std::move(key), pso);
+            return it->second;
+        }
+    }
+
+    void prewarm_pipelines(const char* arch_prefix) {
+        if (!library) return;
+        std::vector<std::string> targets;
+        @autoreleasepool {
+            NSArray<NSString*>* fnNames = [library functionNames];
+            const size_t pfx_len = (arch_prefix && arch_prefix[0]) ? std::strlen(arch_prefix) : 0;
+            std::lock_guard<std::mutex> lock(pipe_mutex);
+            for (NSString* ns in fnNames) {
+                const char* cs = [ns UTF8String];
+                if (!cs) continue;
+                const bool match_core = (std::strncmp(cs, "metal_", 6) == 0);
+                const bool match_arch = (pfx_len == 0) || (std::strncmp(cs, arch_prefix, pfx_len) == 0);
+                if ((match_core || match_arch) && pipelines.find(cs) == pipelines.end()) {
+                    targets.emplace_back(cs);
+                }
+            }
+        }
+        if (!targets.empty()) {
+            dispatch_apply(targets.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+                get_pipeline_slow(targets[idx].c_str());
+            });
+        }
+        flush_binary_archive();
+    }
+
+    // Lock-free, zero-allocation thread_local PSO cache (eliminates ~750 std::string + mutex locks per token)
+    id<MTLComputePipelineState> get_pipeline(const char* name) {
+        if (!name) return nil;
+        struct TlsPipeSlot {
+            char key[80];
+            __unsafe_unretained id<MTLComputePipelineState> pso;
+            bool valid;
+        };
+        static constexpr uint32_t TLS_PIPE_SLOTS = 128; // power of 2
+        thread_local TlsPipeSlot tls_pipes[TLS_PIPE_SLOTS] = {};
+
+        uint32_t h = 2166136261u;
+        const char* p = name;
+        size_t len = 0;
+        while (*p) {
+            h = (h ^ (uint8_t)(*p++)) * 16777619u;
+            ++len;
+        }
+        if (len < sizeof(tls_pipes[0].key)) {
+            TlsPipeSlot& slot = tls_pipes[h & (TLS_PIPE_SLOTS - 1)];
+            if (slot.valid && std::memcmp(slot.key, name, len + 1) == 0) {
+                return slot.pso;
+            }
+            id<MTLComputePipelineState> pso = get_pipeline_slow(name);
+            if (pso) {
+                std::memcpy(slot.key, name, len + 1);
+                slot.pso = pso;
+                slot.valid = true;
+            }
+            return pso;
+        }
+        return get_pipeline_slow(name);
+    }
+
+    id<MTLComputePipelineState> get_pipeline(const std::string& name) {
+        return get_pipeline(name.c_str());
+    }
+
+    // Lock-free 16-entry MRU thread_local MTLBuffer range cache (eliminates ~3,500 mutex + RB-tree walks per token)
     id<MTLBuffer> get_buffer(const void* ptr, size_t& offset) {
         if (!ptr) return nil;
         uintptr_t addr = (uintptr_t)ptr;
+
+        struct TlsBufEntry {
+            uintptr_t base;
+            size_t size;
+            __unsafe_unretained id<MTLBuffer> buf;
+        };
+        struct TlsBufCache {
+            uint64_t epoch = 0;
+            uint32_t mru = 0;
+            uint32_t next = 0;
+            TlsBufEntry slots[16] = {};
+        };
+        thread_local TlsBufCache tls;
+
+        const uint64_t cur_ep = buf_epoch.load(std::memory_order_acquire);
+        if (tls.epoch == cur_ep) {
+            const TlsBufEntry& m = tls.slots[tls.mru];
+            if (m.buf && addr >= m.base && addr < m.base + m.size) {
+                offset = addr - m.base;
+                return m.buf;
+            }
+            for (uint32_t i = 0; i < 16; ++i) {
+                const TlsBufEntry& e = tls.slots[i];
+                if (e.buf && addr >= e.base && addr < e.base + e.size) {
+                    tls.mru = i;
+                    offset = addr - e.base;
+                    return e.buf;
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < 16; ++i) tls.slots[i] = {0, 0, nil};
+            tls.epoch = cur_ep;
+            tls.mru = 0;
+            tls.next = 0;
+        }
+
         std::lock_guard<std::mutex> lock(buf_mutex);
         if (buffers.empty()) return nil;
 
@@ -232,8 +421,12 @@ public:
             uintptr_t base = it->first;
             size_t size = it->second.size;
             if (addr >= base && addr < base + size) {
+                id<MTLBuffer> b = it->second.buffer;
+                uint32_t slot = tls.next++ & 15u;
+                tls.slots[slot] = {base, size, b};
+                tls.mru = slot;
                 offset = addr - base;
-                return it->second.buffer;
+                return b;
             }
         }
         return nil;
@@ -247,6 +440,7 @@ public:
             void* ptr = [buf contents];
             std::lock_guard<std::mutex> lock(buf_mutex);
             buffers[(uintptr_t)ptr] = {buf, bytes, false};
+            buf_epoch.fetch_add(1, std::memory_order_release);
             return ptr;
         }
     }
@@ -260,14 +454,17 @@ public:
         if (it != buffers.begin()) {
             --it;
             if (addr >= it->first && addr < it->first + it->second.size) {
-                it->second.has_pending_gpu_write = true;
+                if (!it->second.has_pending_gpu_write) {
+                    it->second.has_pending_gpu_write = true;
+                    pending_gpu_writes.fetch_add(1, std::memory_order_release);
+                }
                 it->second.pending_stream = s;
             }
         }
     }
 
     bool consume_pending_gpu_write(const void* ptr, MetalStreamObj** out_stream = nullptr) {
-        if (!ptr) return false;
+        if (!ptr || pending_gpu_writes.load(std::memory_order_acquire) == 0) return false;
         uintptr_t addr = (uintptr_t)ptr;
         std::lock_guard<std::mutex> lock(buf_mutex);
         if (buffers.empty()) return false;
@@ -277,7 +474,10 @@ public:
             if (addr >= it->first && addr < it->first + it->second.size) {
                 bool was = it->second.has_pending_gpu_write;
                 if (out_stream) *out_stream = it->second.pending_stream;
-                it->second.has_pending_gpu_write = false;
+                if (was) {
+                    it->second.has_pending_gpu_write = false;
+                    pending_gpu_writes.fetch_sub(1, std::memory_order_release);
+                }
                 it->second.pending_stream = nullptr;
                 return was;
             }
@@ -290,7 +490,11 @@ public:
         std::lock_guard<std::mutex> lock(buf_mutex);
         auto it = buffers.find((uintptr_t)ptr);
         if (it != buffers.end()) {
+            if (it->second.has_pending_gpu_write) {
+                pending_gpu_writes.fetch_sub(1, std::memory_order_release);
+            }
             buffers.erase(it);
+            buf_epoch.fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -385,9 +589,41 @@ void metal_memcpy_async(void* dst, const void* src, size_t bytes, cudaMemcpyKind
 
     size_t dst_off = 0, src_off = 0;
     id<MTLBuffer> b_dst = ctx.get_buffer(dst, dst_off);
-    id<MTLBuffer> b_src = (kind == cudaMemcpyDeviceToDevice) ? ctx.get_buffer(src, src_off) : nil;
+    id<MTLBuffer> b_src = (kind == cudaMemcpyDeviceToDevice || kind == cudaMemcpyDefault) ? ctx.get_buffer(src, src_off) : nil;
 
     if (b_dst && b_src) {
+        // Stay inside the open compute encoder for small/medium D2D copies (zero blit encoder break!)
+        if (bytes <= 512 * 1024) {
+            if (((dst_off | src_off | bytes) & 3u) == 0u) {
+                id<MTLComputePipelineState> pso = ctx.get_pipeline("metal_copy_d2d_u32_kernel");
+                if (pso) {
+                    uint32_t n_u32 = (uint32_t)(bytes >> 2);
+                    id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:b_dst offset:dst_off atIndex:0];
+                    [enc setBuffer:b_src offset:src_off atIndex:1];
+                    [enc setBytes:&n_u32 length:sizeof(n_u32) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_u32 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ctx.mark_pending_gpu_write(dst, s);
+                    s->end_encoder_and_maybe_commit();
+                    return;
+                }
+            } else {
+                id<MTLComputePipelineState> pso = ctx.get_pipeline("metal_copy_d2d_u8_kernel");
+                if (pso) {
+                    uint32_t n_b = (uint32_t)bytes;
+                    id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:b_dst offset:dst_off atIndex:0];
+                    [enc setBuffer:b_src offset:src_off atIndex:1];
+                    [enc setBytes:&n_b length:sizeof(n_b) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_b + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ctx.mark_pending_gpu_write(dst, s);
+                    s->end_encoder_and_maybe_commit();
+                    return;
+                }
+            }
+        }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = s->get_command_buffer();
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -395,9 +631,43 @@ void metal_memcpy_async(void* dst, const void* src, size_t bytes, cudaMemcpyKind
             [blit endEncoding];
             ctx.mark_pending_gpu_write(dst, s);
             s->encoder_count++;
-            if (s->encoder_count >= 64) s->commit_async();
+            s->dispatch_count += 4;
+            if (s->encoder_count >= 64 || s->dispatch_count >= 256) s->commit_async();
         }
         return;
+    }
+
+    // Inline setBytes H2D copy for <= 4 KB (snapshots CPU bytes immediately with zero MTLBuffer alloc & zero encoder break!)
+    if (b_dst && bytes <= 4096) {
+        if (((dst_off | bytes) & 3u) == 0u) {
+            id<MTLComputePipelineState> pso = ctx.get_pipeline("metal_copy_h2d_u32_kernel");
+            if (pso) {
+                uint32_t n_u32 = (uint32_t)(bytes >> 2);
+                id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:b_dst offset:dst_off atIndex:0];
+                [enc setBytes:src length:bytes atIndex:1];
+                [enc setBytes:&n_u32 length:sizeof(n_u32) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((n_u32 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.mark_pending_gpu_write(dst, s);
+                s->end_encoder_and_maybe_commit();
+                return;
+            }
+        } else {
+            id<MTLComputePipelineState> pso = ctx.get_pipeline("metal_copy_h2d_u8_kernel");
+            if (pso) {
+                uint32_t n_b = (uint32_t)bytes;
+                id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:b_dst offset:dst_off atIndex:0];
+                [enc setBytes:src length:bytes atIndex:1];
+                [enc setBytes:&n_b length:sizeof(n_b) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((n_b + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.mark_pending_gpu_write(dst, s);
+                s->end_encoder_and_maybe_commit();
+                return;
+            }
+        }
     }
 
     if (b_dst && bytes <= 4 * 1024 * 1024) {
@@ -410,7 +680,8 @@ void metal_memcpy_async(void* dst, const void* src, size_t bytes, cudaMemcpyKind
                 [blit endEncoding];
                 ctx.mark_pending_gpu_write(dst, s);
                 s->encoder_count++;
-                if (s->encoder_count >= 64) s->commit_async();
+                s->dispatch_count += 4;
+                if (s->encoder_count >= 64 || s->dispatch_count >= 256) s->commit_async();
                 return;
             }
         }
@@ -440,13 +711,46 @@ void metal_memset_async(void* ptr, int value, size_t bytes, cudaStream_t stream)
     size_t off = 0;
     id<MTLBuffer> b = ctx.get_buffer(ptr, off);
     if (b) {
+        // Stay inside the open compute encoder for small/medium fills (zero blit encoder break!)
+        if (bytes <= 512 * 1024) {
+            uint8_t v8 = (uint8_t)value;
+            if (((off | bytes) & 3u) == 0u) {
+                id<MTLComputePipelineState> pso = ctx.get_pipeline("metal_fill_u32_kernel");
+                if (pso) {
+                    uint32_t v32 = (uint32_t)v8 | ((uint32_t)v8 << 8) | ((uint32_t)v8 << 16) | ((uint32_t)v8 << 24);
+                    uint32_t n_u32 = (uint32_t)(bytes >> 2);
+                    id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:b offset:off atIndex:0];
+                    [enc setBytes:&v32 length:sizeof(v32) atIndex:1];
+                    [enc setBytes:&n_u32 length:sizeof(n_u32) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_u32 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    s->end_encoder_and_maybe_commit();
+                    return;
+                }
+            } else {
+                id<MTLComputePipelineState> pso = ctx.get_pipeline("metal_fill_u8_kernel");
+                if (pso) {
+                    uint32_t n_b = (uint32_t)bytes;
+                    id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:b offset:off atIndex:0];
+                    [enc setBytes:&v8 length:sizeof(v8) atIndex:1];
+                    [enc setBytes:&n_b length:sizeof(n_b) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_b + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    s->end_encoder_and_maybe_commit();
+                    return;
+                }
+            }
+        }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = s->get_command_buffer();
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             [blit fillBuffer:b range:NSMakeRange(off, bytes) value:(uint8_t)value];
             [blit endEncoding];
             s->encoder_count++;
-            if (s->encoder_count >= 64) s->commit_async();
+            s->dispatch_count += 4;
+            if (s->encoder_count >= 64 || s->dispatch_count >= 256) s->commit_async();
         }
         return;
     }
@@ -639,8 +943,8 @@ cublasStatus_t metal_gemm_ex(
         id<MTLBuffer> b_a = ctx.get_buffer(A, a_off);
         id<MTLBuffer> b_b = ctx.get_buffer(B, b_off);
         id<MTLBuffer> b_c = ctx.get_buffer(C, c_off);
-        id<MTLComputePipelineState> pso = (b_a && b_b && b_c) ? ctx.get_pipeline("imp_cublas_gemm_kernel") : nil;
-        if (pso) {
+
+        if (b_a && b_b && b_c) {
             ImpCublasGemmParamsH p{};
             p.m = m; p.n = n; p.k = k;
             p.lda = lda; p.ldb = ldb; p.ldc = ldc;
@@ -652,16 +956,39 @@ cublasStatus_t metal_gemm_ex(
             p.alpha = alpha_f;
             p.beta = beta_f;
 
-            id<MTLComputeCommandEncoder> enc = s->get_encoder();
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:b_a offset:a_off atIndex:0];
-            [enc setBuffer:b_b offset:b_off atIndex:1];
-            [enc setBuffer:b_c offset:c_off atIndex:2];
-            [enc setBytes:&p length:sizeof(p) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 7) / 8), (NSUInteger)n, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            s->end_encoder_and_maybe_commit();
-            return CUBLAS_STATUS_SUCCESS;
+            // Apple M6 Hardware MetalPerformancePrimitives (matmul2d) fast path for BF16 x BF16 GEMMs!
+            if (Atype == CUDA_R_16BF && Btype == CUDA_R_16BF && m >= 8 && n >= 8) {
+                const char* mpp_name = (p.transa == 0)
+                    ? ((p.transb == 0) ? "imp_cublas_mpp_bf16_nn_kernel" : "imp_cublas_mpp_bf16_nt_kernel")
+                    : ((p.transb == 0) ? "imp_cublas_mpp_bf16_tn_kernel" : "imp_cublas_mpp_bf16_tt_kernel");
+                id<MTLComputePipelineState> pso_mpp = ctx.get_pipeline(mpp_name);
+                if (pso_mpp) {
+                    id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                    [enc setComputePipelineState:pso_mpp];
+                    [enc setBuffer:b_a offset:a_off atIndex:0];
+                    [enc setBuffer:b_b offset:b_off atIndex:1];
+                    [enc setBuffer:b_c offset:c_off atIndex:2];
+                    [enc setBytes:&p length:sizeof(p) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 31) / 32), (NSUInteger)((m + 63) / 64), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    s->end_encoder_and_maybe_commit();
+                    return CUBLAS_STATUS_SUCCESS;
+                }
+            }
+
+            id<MTLComputePipelineState> pso = ctx.get_pipeline("imp_cublas_gemm_kernel");
+            if (pso) {
+                id<MTLComputeCommandEncoder> enc = s->get_encoder();
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:b_a offset:a_off atIndex:0];
+                [enc setBuffer:b_b offset:b_off atIndex:1];
+                [enc setBuffer:b_c offset:c_off atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 7) / 8), (NSUInteger)n, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                s->end_encoder_and_maybe_commit();
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
     }
 
@@ -3725,6 +4052,10 @@ void qwen_gqa_decode_tree_fp8_batch_cuda(
         out, q_and_gate, k, v, q_norm_w, k_norm_w,
         k_cache, v_cache, n_q_heads, n_kv_heads, head_dim,
         d_pos, pos_base, M, max_seq_len, rope_theta, eps, stream);
+}
+
+void metal_prewarm_pipelines(const char* arch_prefix) {
+    MetalContext::instance().prewarm_pipelines(arch_prefix);
 }
 
 #include "metal_kernels_imported.inl"
