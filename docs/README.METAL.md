@@ -58,7 +58,13 @@ cmake --build build -j
 ```
 This builds two primary executables:
 - `build/moecher`: The high-performance inference engine and server.
-- `build/test_metal`: The comprehensive 12-stage Metal kernel unit test suite.
+- `build/test_metal`: The comprehensive 16-stage Metal kernel unit test suite.
+
+### 2b. Build a Drag-and-Drop macOS `.app` & `.dmg` Installer (Optional)
+To package a standalone `MinnieTheMoEcher.app` (native Cocoa `WKWebView` workbench + menu-bar status item + 1-click Hugging Face model downloader) and a compressed drag-and-drop `.dmg` in `dist/`:
+```bash
+bash installer/build_macos_dmg.sh
+```
 
 ### 3. Verify Metal Hardware Tests
 Run the Metal test suite to verify kernel numerical accuracy and device detection:

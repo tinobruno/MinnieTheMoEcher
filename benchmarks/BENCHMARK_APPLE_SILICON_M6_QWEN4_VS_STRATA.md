@@ -197,3 +197,4 @@ In real-world agentic coding and multi-step reasoning, we already see precision 
 Our engineering plan in [`ROADMAP.md`](../ROADMAP.md) therefore enforces a strict two-stage gate:
 1. **Stage 1 (`16g_fast v2` Accuracy Audit):** Build a teacher-forced **KL-divergence / perplexity / coding accuracy harness** against `BF16` / `Q8_0`, audit `ffn_down_exps` and boundary-layer sensitivity, upgrade `imatrix` calibration + Hadamard/Hessian error compensation + `expert_freq.bin` hot-expert mixed precision, and raise `16g_fast` quality first.
 2. **Stage 2 (`12g_compact` for 12 GB / 8 GB GPUs):** Only ship a `~7.75 GiB` compact expert profile once frequency-weighted mixed precision / VQ passes hard KL and coding-accuracy thresholds.
+
