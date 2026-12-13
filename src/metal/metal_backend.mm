@@ -9,6 +9,8 @@
 #include "metal_backend.h"
 #include "activations.cuh"
 #include "vision_kernels.cuh"
+#include "qwen4_kernels.cuh"
+#include "embedded_metal.hpp"
 
 #include <iostream>
 #include <unordered_map>
@@ -148,6 +150,13 @@ public:
                 // Try relative to binary or current directory
                 kernelPath = @"kernels.metal";
                 source = [NSString stringWithContentsOfFile:kernelPath encoding:NSUTF8StringEncoding error:&err];
+            }
+            if (!source) {
+                // Fallback to embedded Metal shaders compiled directly into the binary
+                std::string_view emb = moecher::embedded_metal::KERNELS_METAL();
+                if (!emb.empty()) {
+                    source = [[NSString alloc] initWithBytes:emb.data() length:emb.size() encoding:NSUTF8StringEncoding];
+                }
             }
             if (source) {
                 MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
@@ -4182,3 +4191,63 @@ void qwen_gqa_decode_tree_fp8_batch_cuda(
 }
 
 #include "metal_kernels_imported.inl"
+// ════════════════════════════════════════════════════════════════════════════════
+//  Link-Time Compilation Stubs for Unported CUDA-Only Model Families on Metal
+//  (Keeps macOS target 100% buildable while Qwen4-35B Metal kernels are ported)
+// ════════════════════════════════════════════════════════════════════════════════
+
+static void metal_unported_warn_once(const char* family) {
+    static std::mutex m;
+    static std::unordered_set<std::string> seen;
+    std::lock_guard<std::mutex> lk(m);
+    if (seen.insert(family).second) {
+        std::cerr << "[Metal] Error: Model family '" << family << "' GPU kernels are not yet ported to Apple Metal in this build.\n";
+    }
+}
+
+// ── qwen4_kernels.cuh (Qwen3.8-Flash-Next / qwen4exp) ────────────────────────
+size_t qwen4_ggml_row_bytes(int32_t, int64_t) { return 0; }
+const char* qwen4_ggml_type_name(int32_t) { return "unported_metal"; }
+size_t qwen4_q8_1_bytes(int64_t) { return 0; }
+void qwen4_quantize_q8_1_cuda(const float*, void*, int, cudaStream_t) { metal_unported_warn_once("qwen4exp"); }
+void qwen4_mmvq_cuda(int32_t, const void*, const void*, float*, int, int, cudaStream_t) {}
+void qwen4_bf16_gemv_cuda(const uint16_t*, const float*, float*, int, int, cudaStream_t) {}
+void qwen4_project_cuda(int32_t, const void*, const float*, const void*, float*, int, int, cudaStream_t) {}
+void qwen4_embed_to_hc_cuda(int32_t, const void*, int, float*, int, int, cudaStream_t) {}
+void qwen4_vec_to_hc_cuda(const float*, float*, int, int, cudaStream_t) {}
+void qwen4_bind_device_workspace_cuda(int, void*, void*, size_t) {}
+void qwen4_gr_read_cuda(float*, const float*, const uint16_t*, const uint16_t*, float*, float*, float, cudaStream_t, const uint16_t*, void*, const float*, bool, void*, bool) {}
+void qwen4_gr_write_cuda(float*, const float*, const uint16_t*, const float*, float*, float, cudaStream_t, bool) {}
+void qwen4_ple_iq4nl_dequant_cuda(const void*, float*, cudaStream_t, void*) {}
+void qwen4_ple_forward_cuda(float*, const float*, const float*, const float*, const void*, int32_t, const void*, int32_t, const uint16_t*, const float*, float*, float*, void*, float, cudaStream_t) {}
+void qwen4_gdn_decode_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*, const float*, const void*, int32_t, float*, float*, float*, float*, void*, float, cudaStream_t) {}
+void qwen4_qsa_decode_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const float*, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, uint16_t*, uint16_t*, float*, float*, float*, int, int, float*, float*, int32_t*, void*, float, cudaStream_t, const int32_t*, int) {}
+void qwen4_router_top10_cuda(const uint16_t*, const float*, float*, int32_t*, float*, cudaStream_t, const uint16_t*, int32_t*, float*) {}
+void qwen4_shared_expert_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint16_t*, float*, float*, void*, cudaStream_t) {}
+void qwen4_moe_decode_shexp_and_l1_cuda(const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint8_t*, const uint8_t* const*, size_t, size_t, size_t, int32_t, int32_t, int32_t, const int32_t*, float*, void*, cudaStream_t, const uint8_t* const*, uint8_t*, size_t) {}
+void qwen4_moe_decode_misses_cuda(const void*, const Qwen4ActiveExpertPtrs*, int, int32_t, int32_t, int32_t, float*, void*, cudaStream_t, uint8_t**) {}
+void qwen4_moe_accum_gr_write_cuda(float*, const float*, const float*, const float*, const float*, cudaStream_t, const float*, float*, float) {}
+void qwen4_routed_experts_range_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const Qwen4ActiveExpertPtrs*, const int32_t*, const float*, int, int, bool, float*, float*, void*, cudaStream_t, const float*) {}
+void qwen4_routed_experts_batch10_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const Qwen4ActiveExpertPtrs*, const int32_t*, const float*, float*, float*, void*, cudaStream_t) {}
+void qwen4_quantize_q8_1_batchM_cuda(const float*, void*, int, int, cudaStream_t) {}
+void qwen4_project_batchM_cuda(int32_t, const void*, const float*, const void*, float*, int, int, int, cudaStream_t, bool) {}
+void qwen4_embed_to_hc_batchM_cuda(int32_t, const void*, const int32_t*, int, float*, int, int, cudaStream_t) {}
+void qwen4_ple_forward_batchM_cuda(float*, const float*, const float*, const float*, const void*, int32_t, const void*, int32_t, const uint16_t*, const void*, float*, float*, int, float*, void*, float, cudaStream_t, float*, float*) {}
+void qwen4_gr_read_batchM_cuda(float*, const float*, const uint16_t*, const uint16_t*, float*, int, float*, float, cudaStream_t, const uint16_t*, void*, const float*, bool) {}
+void qwen4_gr_write_batchM_cuda(float*, const float*, int, cudaStream_t) {}
+void qwen4_gdn_prefill_batchM_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*, const float*, const void*, int32_t, float*, float*, int, float*, float*, void*, float, cudaStream_t, float*, float*, float*, float*, float*, float*) {}
+void qwen4_qsa_prefill_batchM_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const float*, const float*, const void*, int32_t, const uint16_t*, const uint16_t*, const float*, const float*, uint16_t*, uint16_t*, float*, float*, float*, int, int, int, float*, float*, int32_t*, void*, float, cudaStream_t, float*, float*) {}
+void qwen4_router_top10_batchM_cuda(const uint16_t*, const float*, int, float*, int32_t*, float*, cudaStream_t, int32_t*, float*, const void*, void*) {}
+void qwen4_shared_expert_batchM_cuda(const float*, const void*, const void*, int32_t, const void*, int32_t, const void*, int32_t, const uint16_t*, int, float*, float*, void*, cudaStream_t) {}
+void qwen4_routed_experts_resident_batchM_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const int32_t*, const float*, int, float*, float*, void*, cudaStream_t) {}
+void qwen4_routed_experts_l1_hits_batchM_cuda(const void*, const uint8_t* const*, size_t, size_t, int32_t, int32_t, int32_t, const int32_t*, const float*, int, float*, float*, cudaStream_t, const uint8_t* const*, int, int, uint8_t*, size_t, size_t) {}
+void qwen4_routed_experts_tasks_cuda(const void*, const void*, size_t, int32_t, const void*, size_t, int32_t, const void*, size_t, int32_t, const void* const*, const void* const*, const void* const*, const Qwen4MoETileTask*, const int32_t*, int, float*, void*, cudaStream_t, int) {}
+void qwen4_argmax_f32_cuda(const float*, int, int, int, int32_t*, cudaStream_t, int) {}
+void qwen4_capture_dflash_tap_cuda(const float*, uint16_t*, int, int, cudaStream_t) {}
+void qwen4_rollback_spec_state_cuda(bool, float*, const float*, const float*, float* const*, const float*, const float*, float* const*, const float*, const float*, const float*, const float*, float* const*, const float*, const float*, int, int, cudaStream_t) {}
+void qwen4_spec_topk64_lse_batchM_cuda(const float*, int, int, int, int, int, int, float*, float*, int32_t*, float*, float*, float, cudaStream_t) {}
+void qwen4_dflash2_append_kv_cuda(const uint16_t*, int, int, const void*, const float*, const Qwen4DFlash2LayerDevice*, float*, void*, float, cudaStream_t) {}
+void qwen4_add_mapped_batchM_cuda(float*, const float*, int, cudaStream_t) {}
+void qwen4_dflash2_propose_block_cuda(int32_t, const void*, const void*, int, int, const Qwen4DFlash2LayerDevice*, const float*, int32_t, const void*, int, const void*, const void*, const void*, float, float, float, float, int, bool, const float*, float*, float*, void*, int32_t*, int32_t*, int32_t*, float*, float, cudaStream_t) {}
+
+// ── activations.cuh (Nemotron NVFP4/Mamba2 & DeepSeek-V4.1 CUDA-only ops) ─────

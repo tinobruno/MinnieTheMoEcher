@@ -1,0 +1,272 @@
+name: Release Multi-Platform Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Version label for manual test build (e.g. v2.10)'
+        required: false
+        default: 'v2.10'
+
+permissions:
+  contents: write
+
+jobs:
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 1. Windows x64 — NVIDIA CUDA (GUI Installer + Portable ZIP)
+  # ═══════════════════════════════════════════════════════════════════════════
+  windows-cuda:
+    name: Windows x64 (NVIDIA CUDA)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install CUDA Toolkit 12.9 (Ampere + Ada + Hopper + Blackwell sm_120a)
+        uses: Jimver/cuda-toolkit@v0.2.27
+        with:
+          cuda: '12.9.0'
+          sub-packages: '["nvcc_12.9", "cudart_12.9", "cublas_12.9", "cublas_dev_12.9", "nvprune_12.9", "visual_studio_integration_12.9"]'
+
+      - name: Set up MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Embed Web UI & Build moecher.exe (CUDA)
+        shell: pwsh
+        run: |
+          python scripts/embed_web.py
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DUSE_AMD=OFF `
+            -DPORTABLE_RELEASE=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120a"
+          cmake --build build --config Release --target moecher
+          Copy-Item build/moecher.exe moecher.exe -Force
+
+      - name: Package Portable ZIP & Inno Setup GUI Installer
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "${{ inputs.version_label || 'v2.10' }}" }
+          New-Item -ItemType Directory -Force -Path release_out, stage_win_cuda | Out-Null
+
+          # Build Inno Setup GUI Installer (also stages cublas DLLs into build/cuda_redist)
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/build_installer.ps1
+          Copy-Item dist/Moecher-Setup.exe "release_out/Moecher-Setup-$ver-win-x64-cuda.exe" -Force
+
+          # Build Portable ZIP
+          Copy-Item moecher.exe stage_win_cuda/
+          if (Test-Path "build/cuda_redist/*.dll") {
+            Copy-Item build/cuda_redist/*.dll stage_win_cuda/
+          }
+          Copy-Item installer/start_*.bat, installer/download_model.ps1, README.md, LICENSE.txt stage_win_cuda/ -ErrorAction SilentlyContinue
+          Compress-Archive -Path "stage_win_cuda/*" -DestinationPath "release_out/moecher-$ver-win-x64-cuda.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-cuda
+          path: release_out/*
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 2. Windows x64 — AMD Radeon RDNA3 / RDNA4 (Standalone HIP+WMMA Binary)
+  # ═══════════════════════════════════════════════════════════════════════════
+  windows-amd:
+    name: Windows x64 (AMD RDNA3/RDNA4 HIP)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build & Package moecher.exe (AMD HIP)
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "${{ inputs.version_label || 'v2.10' }}" }
+          python scripts/embed_web.py
+          cmake -B build_amd -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_AMD=ON -DPORTABLE_RELEASE=ON
+          cmake --build build_amd --config Release --target moecher
+
+          New-Item -ItemType Directory -Force -Path release_out, stage_win_amd | Out-Null
+          Copy-Item build_amd/moecher.exe stage_win_amd/moecher.exe
+          Copy-Item installer/start_*.bat, installer/download_model.ps1, README.md, LICENSE.txt stage_win_amd/ -ErrorAction SilentlyContinue
+          Compress-Archive -Path "stage_win_amd/*" -DestinationPath "release_out/moecher-$ver-win-x64-amd.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-amd
+          path: release_out/*
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 3. Linux x64 — NVIDIA CUDA (Ubuntu 22.04 glibc 2.35 Portable Archive)
+  # ═══════════════════════════════════════════════════════════════════════════
+  linux-cuda:
+    name: Linux x64 (NVIDIA CUDA)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja & Python
+        run: sudo apt-get update && sudo apt-get install -y ninja-build python3
+
+      - name: Install CUDA Toolkit 12.9
+        uses: Jimver/cuda-toolkit@v0.2.27
+        with:
+          cuda: '12.9.0'
+          sub-packages: '["cuda-nvcc-12-9", "cuda-cudart-dev-12-9", "libcublas-dev-12-9"]'
+
+      - name: Build & Package moecher (Linux CUDA)
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [[ "$VER" != v* ]]; then VER="${{ inputs.version_label || 'v2.10' }}"; fi
+
+          python3 scripts/embed_web.py
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_AMD=OFF \
+            -DPORTABLE_RELEASE=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120a"
+          cmake --build build --config Release --target moecher
+
+          STAGE="moecher-${VER}-linux-x64-cuda"
+          mkdir -p "release_out" "${STAGE}/scripts" "${STAGE}/lib"
+          cp build/moecher "${STAGE}/moecher"
+          strip "${STAGE}/moecher" || true
+          chmod +x "${STAGE}/moecher"
+          for so in /usr/local/cuda/lib64/libcublas.so.* /usr/local/cuda/lib64/libcublasLt.so.*; do
+            [ -e "$so" ] && cp -P "$so" "${STAGE}/lib/"
+          done
+          cp scripts/download_model.py "${STAGE}/scripts/"
+          cp README.md LICENSE.txt "${STAGE}/" 2>/dev/null || true
+
+          tar -czf "release_out/${STAGE}.tar.gz" "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-cuda
+          path: release_out/*
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 4. Linux x64 — AMD ROCm / HIP (RDNA3 / RDNA4 / CDNA Zero-SDK Binary)
+  # ═══════════════════════════════════════════════════════════════════════════
+  linux-amd:
+    name: Linux x64 (AMD RDNA3/RDNA4/CDNA HIP)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja & Python
+        run: sudo apt-get update && sudo apt-get install -y ninja-build python3
+
+      - name: Build & Package moecher (Linux AMD HIP)
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [[ "$VER" != v* ]]; then VER="${{ inputs.version_label || 'v2.10' }}"; fi
+
+          python3 scripts/embed_web.py
+          cmake -B build_amd -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_AMD=ON -DPORTABLE_RELEASE=ON
+          cmake --build build_amd --config Release --target moecher
+
+          STAGE="moecher-${VER}-linux-x64-amd"
+          mkdir -p "release_out" "${STAGE}/scripts"
+          cp build_amd/moecher "${STAGE}/moecher"
+          strip "${STAGE}/moecher" || true
+          chmod +x "${STAGE}/moecher"
+          cp scripts/download_model.py "${STAGE}/scripts/"
+          cp README.md LICENSE.txt "${STAGE}/" 2>/dev/null || true
+
+          tar -czf "release_out/${STAGE}.tar.gz" "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-amd
+          path: release_out/*
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 5. macOS arm64 — Apple Silicon Metal (Single Zero-Dependency Binary)
+  # ═══════════════════════════════════════════════════════════════════════════
+  macos-metal:
+    name: macOS arm64 (Apple Silicon Metal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Build & Ad-Hoc Sign moecher (Apple Silicon Metal)
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [[ "$VER" != v* ]]; then VER="${{ inputs.version_label || 'v2.10' }}"; fi
+
+          python3 scripts/embed_web.py
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --target moecher
+          codesign --force --sign - build/moecher
+
+          STAGE="moecher-${VER}-macos-arm64-metal"
+          mkdir -p "release_out" "${STAGE}/scripts"
+          cp build/moecher "${STAGE}/moecher"
+          chmod +x "${STAGE}/moecher"
+          cp scripts/download_model.py "${STAGE}/scripts/"
+          cp README.md LICENSE.txt "${STAGE}/" 2>/dev/null || true
+
+          tar -czf "release_out/${STAGE}.tar.gz" "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-metal
+          path: release_out/*
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 6. Publish Official GitHub Release + SHA256SUMS.txt on v* Tags
+  # ═══════════════════════════════════════════════════════════════════════════
+  publish:
+    name: Publish GitHub Release
+    needs: [windows-cuda, windows-amd, linux-cuda, linux-amd, macos-metal]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          body: |
+            ## 📦 Prebuilt Zero-Dependency Binaries (${{ github.ref_name }})
+
+            | Platform & Accelerator | Download | Notes |
+            | :--- | :--- | :--- |
+            | **Windows x64 — NVIDIA CUDA (Installer)** | `Moecher-Setup-${{ github.ref_name }}-win-x64-cuda.exe` | 1-click GUI setup wizard + interactive Hugging Face model downloader (RTX 30/40/50 & Ampere/Hopper) |
+            | **Windows x64 — NVIDIA CUDA (Portable)** | `moecher-${{ github.ref_name }}-win-x64-cuda.zip` | Portable `moecher.exe` + bundled cuBLAS DLLs (only standard NVIDIA GPU driver required) |
+            | **Windows x64 — AMD Radeon HIP (Portable)** | `moecher-${{ github.ref_name }}-win-x64-amd.zip` | Standalone RDNA 3 / RDNA 4 (`gfx1100` / `gfx1201`) HIP+WMMA binary (standard AMD Adrenalin driver) |
+            | **Linux x64 — NVIDIA CUDA** | `moecher-${{ github.ref_name }}-linux-x64-cuda.tar.gz` | Portable `glibc 2.35+` x86_64 binary (`sm_80;86;89;90;120a`) + runtime AVX-512 VNNI / AVX2 dispatch |
+            | **Linux x64 — AMD ROCm / HIP** | `moecher-${{ github.ref_name }}-linux-x64-amd.tar.gz` | Standalone RDNA 3 / RDNA 4 / CDNA HIP binary + Zen 4/5 AVX-512 VNNI CPU MoE pool |
+            | **macOS arm64 — Apple Silicon Metal** | `moecher-${{ github.ref_name }}-macos-arm64-metal.tar.gz` | Single-file M-series Metal + Accelerate binary (embedded Web UI & Metal shaders) |
+

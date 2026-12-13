@@ -26,18 +26,47 @@ if (-not $IsccExe) {
 
 Write-Host "Found Inno Setup Compiler: $IsccExe" -ForegroundColor Green
 
-# Ensure build\Release\moecher.exe exists
-if (-not (Test-Path "build\Release\moecher.exe") -and (Test-Path "build\moecher.exe")) {
-    New-Item -ItemType Directory -Path "build\Release" -Force | Out-Null
+# Stage latest moecher.exe into build\Release\moecher.exe (prefers fresh build\moecher.exe even if root moecher.exe is locked)
+New-Item -ItemType Directory -Path "build\Release" -Force | Out-Null
+if (Test-Path "build\moecher.exe") {
     Copy-Item "build\moecher.exe" "build\Release\moecher.exe" -Force
+    try { Copy-Item "build\moecher.exe" "moecher.exe" -Force -ErrorAction Stop } catch {
+        Write-Host "Note: root moecher.exe is currently in use; packaging fresh build\moecher.exe via build\Release\moecher.exe" -ForegroundColor Yellow
+    }
+} elseif (Test-Path "moecher.exe") {
+    Copy-Item "moecher.exe" "build\Release\moecher.exe" -Force
 }
-if (-not (Test-Path "moecher.exe") -and (Test-Path "build\moecher.exe")) {
-    Copy-Item "build\moecher.exe" "moecher.exe" -Force
+
+# Stage CUDA cuBLAS redistributable DLLs dynamically across CUDA 12.x (bin\) and CUDA 13.x (bin\x64\)
+$CudaRedistDir = "build\cuda_redist"
+New-Item -ItemType Directory -Path $CudaRedistDir -Force | Out-Null
+Remove-Item "$CudaRedistDir\*.dll" -Force -ErrorAction SilentlyContinue
+$CudaSearchDirs = @()
+if ($env:CUDA_PATH) {
+    $CudaSearchDirs += "$env:CUDA_PATH\bin\x64"
+    $CudaSearchDirs += "$env:CUDA_PATH\bin"
+}
+$InstalledToolkits = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory -Filter "v*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+foreach ($tk in $InstalledToolkits) {
+    $CudaSearchDirs += "$($tk.FullName)\bin\x64"
+    $CudaSearchDirs += "$($tk.FullName)\bin"
+}
+foreach ($cdir in $CudaSearchDirs) {
+    if (Test-Path $cdir) {
+        $dlls = Get-ChildItem -Path $cdir -Filter "cublas*64_*.dll" -ErrorAction SilentlyContinue
+        if ($dlls -and $dlls.Count -ge 2) {
+            foreach ($d in $dlls) {
+                Copy-Item $d.FullName "$CudaRedistDir\$($d.Name)" -Force
+            }
+            Write-Host "Staged cuBLAS DLLs from: $cdir ($($dlls.Name -join ', '))" -ForegroundColor Green
+            break
+        }
+    }
 }
 
 # 2. Verify all prerequisite files
 $RequiredFiles = @(
-    "moecher.exe",
+    "build\Release\moecher.exe",
     "installer\Moecher_Setup.iss",
     "installer\start_qwen4_16g_server.bat",
     "installer\start_qwen4_q4_server.bat",

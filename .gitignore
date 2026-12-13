@@ -1,6 +1,7 @@
 # Build directory & CMake artifacts
 build/
 build_baseline/
+build_amd/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
