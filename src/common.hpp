@@ -12,7 +12,9 @@
 #include <nlohmann/json.hpp>
 #include "version.hpp"
 
-#if defined(__APPLE__)
+#if defined(USE_CPU)
+#include "cpu/cpu_backend.h"
+#elif defined(__APPLE__)
 #include "metal/metal_backend.h"
 #else
 #include <cuda_runtime.h>
@@ -391,7 +393,7 @@ struct GpuCapabilities {
 
 static inline GpuCapabilities detect_gpu_capabilities(int device_id = 0) {
     GpuCapabilities caps;
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(USE_CPU)
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
         caps.major = prop.major;
@@ -487,7 +489,7 @@ struct GPUTensor {
     }
     void alloc_host(size_t bytes) {
         if (data) free();
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(USE_CPU)
         cudaError_t err = cudaMallocHost(&data, bytes);
         if (err == cudaSuccess) {
             is_pinned = true;
@@ -506,7 +508,7 @@ struct GPUTensor {
     void free() {
         if (data) {
             if (is_host) {
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(USE_CPU)
                 if (is_pinned) cudaFreeHost(data);
                 else ::free(data);
 #else

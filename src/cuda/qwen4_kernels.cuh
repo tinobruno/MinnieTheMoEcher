@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <cstddef>
-#if defined(__APPLE__)
+#if defined(USE_CPU)
+#include "../cpu/cpu_backend.h"
+#elif defined(__APPLE__)
 #include "../metal/metal_backend.h"
 #else
 #include <cuda_runtime.h>

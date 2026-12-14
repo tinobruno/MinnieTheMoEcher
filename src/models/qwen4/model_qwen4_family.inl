@@ -112,7 +112,7 @@ struct Qwen4FamilyLayerWeights {
 };
 
 struct Qwen4FamilyRuntimeState {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
     static constexpr int MAX_PREFILL_CHUNK = 1024;
 #else
     static constexpr int MAX_PREFILL_CHUNK = 512;
@@ -644,6 +644,7 @@ bool load_qwen4_family(
     const int max_M = Qwen4FamilyRuntimeState::MAX_PREFILL_CHUNK;
     const size_t scratch_floats = std::max<size_t>({
         (size_t)max_M * (2 * st.dims.hc_total() + qc.hc_lowrank + qc.hidden_size),
+        (size_t)max_M * (3 * st.dims.hc_total() + qc.hidden_size),
         (size_t)max_M * (2 * st.dims.gdn_qkv_dim() + 2 * st.dims.gdn_v_dim() + 4 * qc.gdn_v_heads),
         (size_t)max_M * (5 * st.dims.qsa_q_dim() + 2 * st.dims.qsa_kv_dim() + (qc.indexer_q_heads + 1) * qc.indexer_head_dim) + (size_t)max_blocks + 1024,
         (size_t)max_M * (qc.n_routed_experts + 3 * qc.shared_inter_size + 16)
@@ -809,7 +810,7 @@ bool load_qwen4_family(
 
     // Host RAM budgets for Tier 2 Pinned + Tier 2.5 Unpinned
     // (On Apple Silicon Unified Memory, VRAM and System RAM share one physical pool already budgeted in l1_budget_dev)
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
     const size_t default_pinned_budget   = 0;
     const size_t default_unpinned_budget = 0;
 #else
@@ -1067,7 +1068,7 @@ bool load_qwen4_family(
                      (m1_need_dev[0] + m1_need_dev[1]) / (1024.0 * 1024.0));
         }
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         if (st.output_type == 8 && st.d_output_dev[out_dev] != nullptr && (qc.hidden_size & 31) == 0) {
             const size_t spare_out = spare_vram_on_dev(out_dev);
             const size_t q40_bytes = (size_t)qc.vocab_size * moecher::qwen4::qf4_ggml_row_bytes(2, qc.hidden_size);
@@ -1141,7 +1142,7 @@ bool load_qwen4_family(
                          warm_s);
             }
         }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || (defined(__linux__) && defined(USE_CPU))
         size_t uma_free = 0, uma_tot = 0;
         cudaMemGetInfo(&uma_free, &uma_tot);
         const size_t reserve_uma = 3ULL * 1024 * 1024 * 1024;
@@ -1200,6 +1201,8 @@ void reset_state_qwen4_family() {
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
     }
     if (st.num_gpus > 1) set_active_pp_device(0);
+    live_context_tokens_.store(0, std::memory_order_relaxed);
+    argmax_cache_valid_ = false;
 }
 
 void snapshot_kv_qwen4_family(KVSnapshot& snap, const std::vector<int>& tokens) {
@@ -1326,6 +1329,9 @@ void restore_kv_qwen4_family(const KVSnapshot& snap) {
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
     }
     if (st.num_gpus > 1) set_active_pp_device(0);
+    cached_tokens_ = snap.tokens;
+    live_context_tokens_.store(snap.tokens.size(), std::memory_order_relaxed);
+    argmax_cache_valid_ = false;
 }
 
 // Exact official PLE 2/3-gram hash (`modeling_qwen4_moe.py:830-908`):
@@ -1385,9 +1391,9 @@ void stage_ple_rows_qwen4_family(int hist_start_idx, int M) {
     if (do_scatter_prefetch) {
         (void)PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)(M * n_heads), s_mre, 0);
     }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || (defined(__linux__) && defined(USE_CPU))
     if (!st.ple_fully_warm && M >= 2) {
-        static const size_t pg_sz = (size_t)getpagesize();
+        static const size_t pg_sz = (size_t)sysconf(_SC_PAGESIZE);
         const uintptr_t pg_mask = ~(uintptr_t)(pg_sz - 1);
         const int tot_r = M * n_heads;
         for (int i = 0; i < tot_r; ++i) {

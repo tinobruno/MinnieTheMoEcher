@@ -1117,41 +1117,69 @@ json resolve_canonical_tools(const json& tools_input) {
         {"record_ruled_out", moecher::audit::get_Canonical_record_ruled_out_schema()}
     };
 
+    auto is_tool_permitted_on_server = [](const std::string& name) -> bool {
+        if (name == "execute_command") {
+#ifdef ENABLE_UNSAFE_HOST_EXEC
+            return g_server_exec;
+#else
+            return false;
+#endif
+        }
+        if (name == "write_file" || name == "edit_file" || name == "inspect_live_preview") {
+            return g_allow_file_write;
+        }
+        return true;
+    };
+
     if (tools_input.is_string()) {
         std::string s = tools_input.get<std::string>();
         if (s == "default" || s == "all") {
             json arr = json::array();
-            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "browser_action", "search_past_chats", "invoke_agent", "send_notification", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"};
+            // Match Web UI canonical tool ordering & omit duplicate google_search when web_search is active
+            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "fetch_url", "browser_action", "search_past_chats", "invoke_agent", "send_notification", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"};
             for (const auto& name : default_order) {
-                if (name == "execute_command" && (!g_server_exec
-#ifndef ENABLE_UNSAFE_HOST_EXEC
-                    || true
-#endif
-                )) {
-                    continue;
-                }
-                if ((name == "write_file" || name == "edit_file" || name == "inspect_live_preview") && !g_allow_file_write) {
+                if (!is_tool_permitted_on_server(name)) {
                     continue;
                 }
                 if (CANONICAL_TOOLS.count(name)) arr.push_back(CANONICAL_TOOLS.at(name));
             }
             return arr;
         }
-        if (CANONICAL_TOOLS.count(s)) {
+        if (is_tool_permitted_on_server(s) && CANONICAL_TOOLS.count(s)) {
             return json::array({CANONICAL_TOOLS.at(s)});
         }
         return json::array();
     }
 
     if (tools_input.is_array()) {
+        bool has_web_search = false;
+        for (const auto& item : tools_input) {
+            std::string tname;
+            if (item.is_string()) tname = item.get<std::string>();
+            else if (item.is_object() && item.contains("function")) tname = item["function"].value("name", "");
+            else if (item.is_object()) tname = item.value("name", "");
+            if (tname == "web_search") { has_web_search = true; break; }
+        }
         json arr = json::array();
+        std::vector<std::string> seen_names;
         for (const auto& item : tools_input) {
             if (item.is_string()) {
                 std::string name = item.get<std::string>();
+                if (name == "google_search" && has_web_search) continue;
+                if (!is_tool_permitted_on_server(name)) continue;
+                if (std::find(seen_names.begin(), seen_names.end(), name) != seen_names.end()) continue;
                 if (CANONICAL_TOOLS.count(name)) {
+                    seen_names.push_back(name);
                     arr.push_back(CANONICAL_TOOLS.at(name));
                 }
             } else if (item.is_object()) {
+                std::string name = item.contains("function") ? item["function"].value("name", "") : item.value("name", "");
+                if (name == "google_search" && has_web_search) continue;
+                if (!name.empty() && !is_tool_permitted_on_server(name)) continue;
+                if (!name.empty()) {
+                    if (std::find(seen_names.begin(), seen_names.end(), name) != seen_names.end()) continue;
+                    seen_names.push_back(name);
+                }
                 arr.push_back(item);
             }
         }

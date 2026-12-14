@@ -8,6 +8,9 @@
 #include "multimodal.hpp"
 #include "mcp_client.hpp"
 #include "tool_exec.hpp"
+#if defined(USE_CPU)
+#include "cpu/igpu/x86_igpu.hpp"
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -17,6 +20,8 @@
 #include <windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+#else
+#include <csignal>
 #endif
 
 namespace {
@@ -196,6 +201,20 @@ static std::vector<DiscoveredModel> discover_available_models(const char* argv0)
             add_root(hp / "Models");
         }
     }
+#elif defined(__linux__)
+    if (const char* xdg_data = std::getenv("XDG_DATA_HOME")) {
+        if (xdg_data[0]) {
+            add_root(std::filesystem::path(xdg_data) / "MinnieTheMoEcher" / "models");
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0]) {
+            std::filesystem::path hp(home);
+            add_root(hp / ".local" / "share" / "MinnieTheMoEcher" / "models");
+            add_root(hp / "Moecher" / "models");
+            add_root(hp / "Models");
+        }
+    }
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -273,6 +292,9 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     timeBeginPeriod(1); // 1ms high-resolution timer period on Windows
+#else
+    // Prevent SIGPIPE (signal 13) termination when an HTTP/SSE client disconnects or a parent pipe closes
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
     std::string manifest_path = "moecher_manifest.json";
     int port = 8001;
@@ -285,7 +307,7 @@ int main(int argc, char** argv) {
     std::string imatrix_dataset = "";
     std::string imatrix_out = "";
     int imatrix_max_tokens = -1;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
     bool enable_pld = true;
     int pld_draft_tokens = 4;
     bool enable_mtp = true;
@@ -315,6 +337,8 @@ int main(int argc, char** argv) {
     bool enable_anti_loop = false;
     bool enable_cpu_experts = true;
     bool enable_ssd_tail_pruning = false;
+    std::string igpu_cli_mode = "";
+    float igpu_cli_ratio = -1.0f;
     int max_gpus = 0; // 0 = auto (up to 2 GPUs if available), 1 = single GPU, 2 = dual GPU
     bool enable_vision = true;
     bool g_prewarm = true;
@@ -363,6 +387,9 @@ int main(int argc, char** argv) {
             printf("  --no-cpu-experts            Disable Hybrid CPU MoE expert evaluation (DMA all misses to GPU)\n");
             printf("  --ssd-tail-pruning          Enable high-confidence Cold SSD tail expert pruning (default: disabled)\n");
             printf("  --no-ssd-tail-pruning       Disable Cold SSD tail expert pruning (default)\n");
+            printf("  --igpu, --intel-uhd         Enable x86 Intel UHD integrated GPU OpenCL co-execution (USE_CPU builds)\n");
+            printf("  --no-igpu                   Disable x86 integrated GPU co-execution (pure CPU mode)\n");
+            printf("  --igpu-ratio <auto|0..1>    Fraction of projection rows offloaded to Intel UHD iGPU (default: auto)\n");
             printf("  --max-tool-rounds <n>       Max sequential tool execution rounds per turn (default: %d)\n", g_max_tool_rounds);
             printf("  --mode <chat|agentic>       Operational mode: 'chat' (dynamic intent gating) or 'agentic' (unrestricted tools, default: chat)\n");
             printf("  --chat-mode                 Enable chat mode with dynamic intent gating (outputs code in chat by default)\n");
@@ -489,6 +516,28 @@ int main(int argc, char** argv) {
             enable_ssd_tail_pruning = true;
         } else if (std::string(argv[i]) == "--no-ssd-tail-pruning" || std::string(argv[i]) == "--disable-ssd-tail-pruning") {
             enable_ssd_tail_pruning = false;
+        } else if (std::string(argv[i]) == "--igpu" || std::string(argv[i]) == "--enable-igpu" ||
+                   std::string(argv[i]) == "--intel-uhd" || std::string(argv[i]) == "--igpu=auto") {
+            igpu_cli_mode = "auto";
+        } else if (std::string(argv[i]) == "--igpu=force" || std::string(argv[i]) == "--igpu-force") {
+            igpu_cli_mode = "force";
+        } else if (std::string(argv[i]) == "--no-igpu" || std::string(argv[i]) == "--disable-igpu" || std::string(argv[i]) == "--igpu=off") {
+            igpu_cli_mode = "off";
+        } else if ((std::string(argv[i]) == "--igpu-ratio" || std::string(argv[i]) == "--igpu-split") && i + 1 < argc) {
+            std::string rstr = argv[++i];
+            if (rstr == "auto") {
+                igpu_cli_ratio = -1.0f;
+                if (igpu_cli_mode.empty()) igpu_cli_mode = "auto";
+            } else {
+                try {
+                    float rv = std::stof(rstr);
+                    if (rv > 1.0f && rv <= 100.0f) rv *= 0.01f;
+                    igpu_cli_ratio = std::clamp(rv, 0.0f, 1.0f);
+                    if (igpu_cli_mode.empty() && igpu_cli_ratio > 0.0f) igpu_cli_mode = "auto";
+                } catch (...) {
+                    igpu_cli_ratio = -1.0f;
+                }
+            }
         } else if ((std::string(argv[i]) == "--pld-tokens" || std::string(argv[i]) == "--pld-draft-tokens") && i + 1 < argc) {
             pld_draft_tokens = std::stoi(argv[++i]);
             spec_explicit = true;
@@ -584,6 +633,20 @@ int main(int argc, char** argv) {
     }
 
     // Initialize CSRF token & enforce API key on non-loopback binds unless --lan-no-auth is set
+#if defined(USE_CPU)
+    if (!igpu_cli_mode.empty() || igpu_cli_ratio >= 0.0f) {
+        using moecher::x86_igpu::X86IgpuMode;
+        X86IgpuMode m = X86IgpuMode::AUTO;
+        if (igpu_cli_mode == "off")        m = X86IgpuMode::OFF;
+        else if (igpu_cli_mode == "force") m = X86IgpuMode::FORCE;
+        auto& igpu = moecher::x86_igpu::X86IntegratedGpu::instance();
+        igpu.configure(m, igpu_cli_ratio);
+        (void)igpu.init();
+    }
+#else
+    (void)igpu_cli_mode;
+    (void)igpu_cli_ratio;
+#endif
     moecher::tooling::get_or_init_csrf_token();
     {
         const std::string& bh = moecher::tooling::g_server_bind_host;
@@ -949,21 +1012,10 @@ int main(int argc, char** argv) {
         g_base_system_prompt += "\nCurrent date: " + std::string(date_buf);
     }
 
-    // Pre-warm default system prompt and tooling into KV Cache for 0ms initial prefill latency
-    if (g_prewarm) {
-        if (g_enable_tools) {
-            json default_tools = resolve_canonical_tools("default");
-            json mcp_tools = mcp_mgr.get_openai_tools_schema();
-            for (const auto& mt : mcp_tools) {
-                default_tools.push_back(mt);
-            }
-            rebuild_system_prefix(engine, g_base_system_prompt, default_tools);
-        } else {
-            rebuild_system_prefix(engine, g_base_system_prompt, json::array());
-        }
-    }
-
-    moecher::server::run_server(engine, port, default_thinking_budget, proxy_port, enable_forward_proxy, enable_system_proxy);
+    // Note: Startup KV Cache pre-warming now executes at the start of run_server() right after
+    // server_config.json and mode-specific reasoning/sampling profiles are finalized, ensuring the
+    // pinned System KV snapshot matches the active Chat/Agentic profile 1-for-1.
+    moecher::server::run_server(engine, port, default_thinking_budget, proxy_port, enable_forward_proxy, enable_system_proxy, g_prewarm);
 
     // Save expert frequency & specialization profile on shutdown
     if (g_track_experts && !engine.expert_freq_counts_.empty()) {

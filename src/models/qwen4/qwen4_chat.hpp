@@ -358,22 +358,30 @@ inline MultimodalPrompt format_chat_prompt_qwen4_family(
         }
     }
 
-    // Inject default system prompt if caller supplied no system message and g_base_system_prompt is set
+    nlohmann::json tools_norm = normalize_qwen4_tools(tools);
+    const bool has_tools = !tools_norm.empty();
+
+    // Inject default system prompt (+ dynamic tool workflow instructions when tools are active)
+    // if caller supplied no system message, matching rebuild_system_prefix() 1-for-1
     bool caller_has_system = false;
     for (const auto& m : msgs) {
         if (m.value("role", "") == "system") { caller_has_system = true; break; }
     }
-    if (!caller_has_system && !moecher::agentic::g_base_system_prompt.empty()) {
-        msgs.insert(msgs.begin(), nlohmann::json{{"role", "system"}, {"content", moecher::agentic::g_base_system_prompt}});
+    if (!caller_has_system) {
+        std::string default_sys = moecher::agentic::g_base_system_prompt;
+        if (has_tools) {
+            default_sys += moecher::agentic::build_dynamic_tools_prompt(tools_norm, /*is_qwen=*/false, /*emit_schema_block=*/false);
+        }
+        default_sys = trim_outer_ws(default_sys);
+        if (!default_sys.empty()) {
+            msgs.insert(msgs.begin(), nlohmann::json{{"role", "system"}, {"content", default_sys}});
+        }
     }
 
     // Qwen4ChatEncoder.encode (encoding_qwen4.py L276-288):
     // Prepend leading reasoning-effort system turn -> becomes msgs[0], and tools attach to msgs[0]
     const std::string effort_instruction = "Reasoning effort is set to " + eff_level + ".";
     msgs.insert(msgs.begin(), nlohmann::json{{"role", "system"}, {"content", effort_instruction}});
-
-    nlohmann::json tools_norm = normalize_qwen4_tools(tools);
-    const bool has_tools = !tools_norm.empty();
 
     std::vector<Qwen4Segment> segs;
     segs.reserve(msgs.size() * 6 + 8);

@@ -20,7 +20,8 @@ void run_server(
     int default_thinking_budget = 0,
     int proxy_port = 8002,
     bool enable_forward_proxy = true,
-    bool enable_system_proxy = false
+    bool enable_system_proxy = false,
+    bool prewarm_kv = true
 );
 
 } // namespace moecher::server

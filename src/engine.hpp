@@ -1816,7 +1816,7 @@ public:
                  (int)gpu_caps_.is_blackwell_or_newer, (int)gpu_caps_.supports_fp8,
                  (int)gpu_caps_.supports_fp4, (int)gpu_caps_.is_vram_constrained);
         if (mtp_k_ <= 0) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
             // Qwen4's 1-layer NextN drafter (blk.40) is trained for single-step k=0 (+1 token) prediction;
             // mtp_k=1 paired with the fast Q4_0 draft head maximizes tok/s (while m=1 snapshots accelerate explicit --mtp-k 2+).
             mtp_k_ = (gpu_caps_.is_vram_constrained || cfg_.is_qwen4()) ? 1 : 4;
@@ -1945,7 +1945,7 @@ public:
             expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
             expert_token_counts_.resize(cfg_.num_hidden_layers);
             for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(USE_CPU)
             metal_prewarm_pipelines("q4e_");
 #endif
             return true;
@@ -1998,7 +1998,7 @@ public:
             expert_freq_counts_.assign((size_t)cfg_.num_hidden_layers * cfg_.n_routed_experts, 0);
             expert_token_counts_.resize(cfg_.num_hidden_layers);
             for (int l = 0; l < cfg_.num_hidden_layers; l++) expert_token_counts_[l].resize(cfg_.n_routed_experts);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(USE_CPU)
             metal_prewarm_pipelines("qf4_");
 #endif
             return true;
@@ -2083,7 +2083,7 @@ public:
         size_t vram_free_after_dense;
         CUDA_CHECK(cudaMemGetInfo(&vram_free_after_dense, &vram_total));
         size_t total_experts_bytes = (size_t)expert_n_layers * expert_n_experts * expert_block_size;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         size_t vram_reserve = cfg_.is_nemotron()
             ? (1200ULL * 1024 * 1024)
             : ((total_experts_bytes > vram_free_after_dense) ? (2560ULL * 1024 * 1024) : (2ULL * 1024 * 1024 * 1024));
@@ -2123,10 +2123,10 @@ public:
         if (dram_cache_gb < 0.0f) {
             dram_cache_budget = 0;
             LOG_INFO("[Memory] DRAM L2 cache disabled (--no-dram-cache): 0.0 GB DRAM offloading (Direct NVMe SSD Streaming mode)");
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         } else if (dram_cache_budget == 0) {
             dram_cache_budget = 0;
-            LOG_INFO("[Memory] Apple Silicon Unified Memory: DRAM L2 duplicate cache set to 0.0 GB (VRAM L1 shares physical RAM)");
+            LOG_INFO("[Memory] Unified / CPU System Memory: DRAM L2 duplicate cache set to 0.0 GB (L1 pool shares physical RAM)");
 #else
         } else if (dram_cache_budget == 0) {
             size_t avail = 0;
@@ -2514,7 +2514,7 @@ public:
         }
         if (num_gpus_ > 1) set_active_pp_device(0);
         init_cuda_graph();
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(USE_CPU)
         metal_prewarm_pipelines("imp_");
 #endif
 
@@ -2631,7 +2631,7 @@ public:
     }
 
     void init_cuda_graph() {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         graph_captured_ = false;
         return;
 #endif
@@ -2876,7 +2876,7 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(buf_input_token_.i32(), h_single_tok_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         CUDA_CHECK(cudaMemcpyAsync(buf_input_pos_.i32(), h_single_pos_ + ring_slot, sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         forward_token_device_body(token_id, position, do_compute_logits);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 #endif
         if (track_expert_freq_ && step_topk_host_ && d_step_topk_.data) {
@@ -3123,7 +3123,8 @@ public:
     KVSnapshot system_kv_snapshot_;
     KVSnapshot system_kv_snapshot_nothink_;
     KVSnapshot turn_kv_snapshot_;
-    KVSnapshot pre_think_kv_snapshot_; // Host-RAM pre-<think> prompt state for zero-VRAM post-</think> KV reclamation
+    KVSnapshot pre_think_kv_snapshot_; // Host-RAM pre-<think> prompt state for zero-VRAM post-</think> KV reclamation & multi-turn think-stripped reuse
+    bool pre_think_kv_has_visual_ = false;
 
     void snapshot_kv(KVSnapshot& snap, const std::vector<int>& tokens) {
         if (tokens.empty()) return;
@@ -3442,7 +3443,7 @@ public:
         auto prefill_start_time = std::chrono::steady_clock::now();
 
         if (cfg_.is_qwen()) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
             for (size_t i = 0; i < prefix_tokens.size(); i++) {
                 forward_token_eager(prefix_tokens[i], (int)i, /*compute_logits_flag=*/false);
             }
@@ -3653,7 +3654,7 @@ public:
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
             if (cfg_.is_qwen()) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
                 for (size_t curr = prefix_len; curr < prompt.size(); curr++) {
                     bool need_logits = (curr == prompt.size() - 1);
                     forward_token_eager(prompt[curr], (int)curr, need_logits);
@@ -4272,6 +4273,9 @@ public:
             cached_tokens_.clear();
             turn_kv_snapshot_.valid = false;
             turn_kv_snapshot_.tokens.clear();
+            pre_think_kv_snapshot_.valid = false;
+            pre_think_kv_snapshot_.tokens.clear();
+            pre_think_kv_has_visual_ = false;
             LOG_INFO("[KV CACHE] Bypass prefix cache requested: forcing cold full prefill of %zu tokens", prompt.size());
         } else {
             while (prefix_len < prompt.size() && prefix_len < cached_tokens_.size() &&
@@ -4317,6 +4321,22 @@ public:
                 }
             } else {
                 LOG_INFO("Turn KV snapshot skipped: prompt size %zu < snapshot size %zu", prompt.size(), turn_len);
+            }
+        }
+
+        // On Qwen4 / Qwen4-Exp, starting a new user turn strips prior turns' <think>...</think> down to <think></think>,
+        // so turn_kv_snapshot_ mismatches right after the prior turn's opening <think> token.
+        // pre_think_kv_snapshot_ already holds the exact KV+GDN+PLE state up to that opening <think> token!
+        if (!bypass_prefix_cache && !active_visual_embeddings_ && !can_reuse_prefix &&
+            !pre_think_kv_has_visual_ && pre_think_kv_snapshot_.valid && !pre_think_kv_snapshot_.tokens.empty()) {
+            size_t pre_len = pre_think_kv_snapshot_.tokens.size();
+            if (prompt.size() >= pre_len &&
+                std::equal(pre_think_kv_snapshot_.tokens.begin(), pre_think_kv_snapshot_.tokens.end(), prompt.begin())) {
+                restore_kv(pre_think_kv_snapshot_);
+                prefix_len = pre_len;
+                can_reuse_prefix = true;
+                LOG_INFO("Restored pre-think Turn KV Cache snapshot of %zu tokens (<0.1ms). Skipping system + prior turns prefill 0..%zu, evaluating %zu..%zu",
+                         pre_len, pre_len > 0 ? pre_len - 1 : 0, pre_len, prompt.size() - 1);
             }
         }
 
@@ -4407,7 +4427,7 @@ public:
             bool draft_model_active = (!mtp_drafter_.loaded_ && qwen_draft_.loaded_);
 
             if (cfg_.is_qwen()) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
                 for (size_t curr = start_idx; curr < seq.size(); curr++) {
                     bool need_logits = (curr == seq.size() - 1);
                     forward_token_eager(seq[curr], (int)curr, need_logits);
@@ -4546,8 +4566,10 @@ public:
         // Snapshot pre-generation prompt state in Host RAM (0 B extra VRAM) on Qwen4/Qwen4-Exp so post-</think>
         // reclamation & rolling mid-file KV compaction can restore `prompt` in <0.5ms if output nears max_seq_len!
         pre_think_kv_snapshot_.valid = false;
+        pre_think_kv_has_visual_ = false;
         if ((!had_multimodal || cfg_.is_qwen4()) && (cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && !prompt.empty()) {
             snapshot_kv(pre_think_kv_snapshot_, prompt);
+            pre_think_kv_has_visual_ = active_visual_embeddings_;
         }
 
         // Token generation loop
@@ -6509,6 +6531,9 @@ public:
         reset_all_kv_caches();
         turn_kv_snapshot_.valid = false;
         turn_kv_snapshot_.tokens.clear();
+        pre_think_kv_snapshot_.valid = false;
+        pre_think_kv_snapshot_.tokens.clear();
+        pre_think_kv_has_visual_ = false;
 
         std::string perception = generate(
             prompt,

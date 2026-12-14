@@ -10,6 +10,11 @@ on:
         description: 'Version label for manual test build (e.g. v2.10)'
         required: false
         default: 'v2.10'
+      publish_apt:
+        description: 'Publish Linux .deb packages (minnie, minniemoe, minnie-the-moecher) to GitHub Pages APT repo'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -205,7 +210,45 @@ jobs:
           path: release_out/*
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # 5. macOS arm64 — Apple Silicon Metal (Single Zero-Dependency Binary)
+  # 5. Linux x86_64 — Pure CPU + Native GTK3/WebKit2GTK Launcher (.deb + .tar.gz)
+  # ═══════════════════════════════════════════════════════════════════════════
+  linux-cpu:
+    name: Linux x64 (Pure CPU + Native Launcher .deb)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK3, WebKit2GTK 4.1 & Packaging Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build build-essential pkg-config python3 dpkg-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Build Pure-CPU Engine, Native Launcher, .deb & .tar.gz
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [[ "$VER" != v* ]]; then VER="${{ inputs.version_label || 'v2.10' }}"; fi
+
+          mkdir -p release_out
+          chmod +x installer/build_linux_package.sh
+          bash installer/build_linux_package.sh \
+            --backend cpu \
+            --portable \
+            --version "${VER}" \
+            --out-dir release_out
+
+          # Validate pure-CPU quantization & kernel suite in CI
+          cmake --build build_linux_cpu --config Release --target test_cpu -j "$(nproc)"
+          ./build_linux_cpu/test_cpu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-cpu
+          path: release_out/*
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 6. macOS arm64 — Apple Silicon Metal (Single Zero-Dependency Binary)
   # ═══════════════════════════════════════════════════════════════════════════
   macos-metal:
     name: macOS arm64 (Apple Silicon Metal)
@@ -252,11 +295,11 @@ jobs:
           path: release_out/*
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # 6. Publish Official GitHub Release + SHA256SUMS.txt on v* Tags
+  # 7. Publish Official GitHub Release + SHA256SUMS.txt on v* Tags
   # ═══════════════════════════════════════════════════════════════════════════
   publish:
     name: Publish GitHub Release
-    needs: [windows-cuda, windows-amd, linux-cuda, linux-amd, macos-metal]
+    needs: [windows-cuda, windows-amd, linux-cuda, linux-amd, linux-cpu, macos-metal]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -285,8 +328,104 @@ jobs:
             | **Windows x64 — NVIDIA CUDA (Installer)** | `Moecher-Setup-${{ github.ref_name }}-win-x64-cuda.exe` | 1-click GUI setup + `Minnie.exe` Desktop UI/System Tray + `moecher.exe` CUDA Runtime (RTX 30/40/50 & Ampere/Hopper) |
             | **Windows x64 — NVIDIA CUDA (Portable)** | `moecher-${{ github.ref_name }}-win-x64-cuda.zip` | Portable `Minnie.exe` Desktop UI + `moecher.exe` CUDA Runtime + bundled cuBLAS DLLs (only NVIDIA driver required) |
             | **Windows x64 — AMD Radeon HIP (Portable)** | `moecher-${{ github.ref_name }}-win-x64-amd.zip` | Portable `Minnie.exe` Desktop UI + standalone RDNA 3 / RDNA 4 (`gfx1100` / `gfx1201`) HIP+WMMA `moecher.exe` Runtime |
+            | **Linux x64 — Pure CPU Desktop & APT (`.deb`)** | `MinnieTheMoEcher-${{ github.ref_name }}-linux-amd64.deb` | Ubuntu 22.04 / 24.x & Debian 12/13 native GTK3+WebKit2GTK launcher + runtime AVX-512 VNNI / AVX-VNNI / AVX2 pure-CPU + Intel iGPU engine |
+            | **Linux x64 — Pure CPU Portable (`.tar.gz`)** | `MinnieTheMoEcher-${{ github.ref_name }}-linux-x86_64.tar.gz` | Portable `glibc 2.35+` x86_64 pure-CPU desktop launcher + `moecher` CLI/server |
             | **Linux x64 — NVIDIA CUDA** | `moecher-${{ github.ref_name }}-linux-x64-cuda.tar.gz` | Portable `glibc 2.35+` x86_64 `moecher` Runtime (`sm_80;86;89;90;120a`) + embedded Minnie Web UI |
             | **Linux x64 — AMD ROCm / HIP** | `moecher-${{ github.ref_name }}-linux-x64-amd.tar.gz` | Standalone RDNA 3 / RDNA 4 / CDNA HIP `moecher` Runtime + Zen 4/5 AVX-512 VNNI CPU MoE pool + embedded Minnie Web UI |
             | **macOS arm64 — Apple Silicon Metal (Desktop DMG)** | `Minnie-${{ github.ref_name }}-macos-arm64.dmg` | Drag-and-drop native `Minnie.app` UI (`WKWebView` workbench + menu bar + 1-click HF downloader + bundled `moecher` Runtime) |
             | **macOS arm64 — Apple Silicon Metal (CLI Tarball)** | `moecher-${{ github.ref_name }}-macos-arm64-metal.tar.gz` | Single-file M-series Metal + Accelerate `moecher` CLI/server Runtime (embedded Minnie Web UI & Metal shaders) |
+
+            ### 🐧 Ubuntu / Debian `apt-get` Install
+            ```bash
+            curl -fsSL https://${{ github.repository_owner }}.github.io/MinnieTheMoEcher/apt/install.sh | sudo bash
+            sudo apt-get install -y minnie      # or: minniemoe / minnie-the-moecher
+            ```
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 8. Publish Debian/Ubuntu APT Repository to GitHub Pages (gh-pages)
+  #    Enables: sudo apt-get install minnie | minniemoe | minnie-the-moecher
+  # ═══════════════════════════════════════════════════════════════════════════
+  publish-apt:
+    name: Publish APT Repository (GitHub Pages)
+    needs: [linux-cpu]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_apt == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux-cpu
+          path: deb_artifacts
+
+      - name: Install APT repository indexing tools
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils gnupg
+
+      - name: Build & Push APT Repository to gh-pages
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          REPO_OWNER_LC="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PAGES_BASE="https://${REPO_OWNER_LC}.github.io/${REPO_NAME}"
+          APT_URL="${PAGES_BASE}/apt"
+
+          # Preserve previously published versions from gh-pages if the branch already exists
+          mkdir -p gh_pages_out/apt
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages --depth=1
+            git archive origin/gh-pages | tar -x -C gh_pages_out || true
+          fi
+
+          chmod +x installer/publish_apt_repo.sh
+          bash installer/publish_apt_repo.sh \
+            --deb-dir deb_artifacts \
+            --out-dir gh_pages_out/apt \
+            --repo-url "${APT_URL}"
+
+          touch gh_pages_out/.nojekyll
+          cat > gh_pages_out/index.html <<HTML
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Minnie (MinnieTheMoEcher) — Ubuntu / Debian APT Repository</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #e6edf3; max-width: 760px; margin: 48px auto; padding: 0 20px; line-height: 1.6; }
+              pre { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px 16px; overflow-x: auto; color: #79c0ff; }
+              code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+              h1 { color: #f0f6fc; }
+              .muted { color: #8b949e; }
+            </style>
+          </head>
+          <body>
+            <h1>Minnie (MinnieTheMoEcher) — APT Repository</h1>
+            <p class="muted">Official Ubuntu 22.04 / 24.x &amp; Debian 12 / 13 APT repository (pure-CPU x86_64 AVX-512 VNNI / AVX-VNNI / AVX2 + native GTK3/WebKit2GTK launcher).</p>
+            <h3>1. Add the APT Repository</h3>
+            <pre><code>curl -fsSL ${APT_URL}/install.sh | sudo bash</code></pre>
+            <h3>2. Install Minnie</h3>
+            <pre><code>sudo apt-get install -y minnie</code></pre>
+            <p class="muted">(Or equivalently: <code>sudo apt-get install -y minniemoe</code> / <code>sudo apt-get install -y minnie-the-moecher</code>)</p>
+            <h3>3. Launch</h3>
+            <pre><code>minnie</code></pre>
+            <p class="muted">(CLI aliases: <code>minnie</code>, <code>minniemoe</code>, <code>minnie-the-moecher</code>, and headless engine <code>moecher</code>)</p>
+          </body>
+          </html>
+          HTML
+
+          EXTRAHEADER="$(git config --local --get http.https://github.com/.extraheader || true)"
+          pushd gh_pages_out >/dev/null
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [[ -n "${EXTRAHEADER}" ]]; then
+            git config --local http.https://github.com/.extraheader "${EXTRAHEADER}"
+          fi
+          git add -A
+          git commit -m "chore(apt): publish APT repository (${GITHUB_REF_NAME})"
+          git push --force "https://github.com/${GITHUB_REPOSITORY}.git" gh-pages:gh-pages
+          popd >/dev/null
 

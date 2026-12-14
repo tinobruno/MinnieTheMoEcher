@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MinnieTheMoEcher
+GenericName=Local AI Runtime & Agentic Workbench
+Comment=Native Linux Local LLM Server, Model Hub & Agentic Workbench
+Exec=@EXEC_PATH@
+Icon=@ICON_PATH@
+Terminal=false
+Categories=Development;Science;ArtificialIntelligence;Utility;
+Keywords=AI;LLM;Qwen;DeepSeek;Nemotron;MoE;Local;Chat;Coding;
+StartupNotify=true
+StartupWMClass=minnie-the-moecher
