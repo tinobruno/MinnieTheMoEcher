@@ -644,6 +644,7 @@ bool load_qwen4_family(
     const int max_M = Qwen4FamilyRuntimeState::MAX_PREFILL_CHUNK;
     const size_t scratch_floats = std::max<size_t>({
         (size_t)max_M * (2 * st.dims.hc_total() + qc.hc_lowrank + qc.hidden_size),
+        (size_t)max_M * (3 * st.dims.hc_total() + qc.hidden_size),
         (size_t)max_M * (2 * st.dims.gdn_qkv_dim() + 2 * st.dims.gdn_v_dim() + 4 * qc.gdn_v_heads),
         (size_t)max_M * (5 * st.dims.qsa_q_dim() + 2 * st.dims.qsa_kv_dim() + (qc.indexer_q_heads + 1) * qc.indexer_head_dim) + (size_t)max_blocks + 1024,
         (size_t)max_M * (qc.n_routed_experts + 3 * qc.shared_inter_size + 16)
@@ -1200,6 +1201,8 @@ void reset_state_qwen4_family() {
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
     }
     if (st.num_gpus > 1) set_active_pp_device(0);
+    live_context_tokens_.store(0, std::memory_order_relaxed);
+    argmax_cache_valid_ = false;
 }
 
 void snapshot_kv_qwen4_family(KVSnapshot& snap, const std::vector<int>& tokens) {
@@ -1326,6 +1329,9 @@ void restore_kv_qwen4_family(const KVSnapshot& snap) {
         CUDA_CHECK(cudaStreamSynchronize(main_stream_));
     }
     if (st.num_gpus > 1) set_active_pp_device(0);
+    cached_tokens_ = snap.tokens;
+    live_context_tokens_.store(snap.tokens.size(), std::memory_order_relaxed);
+    argmax_cache_valid_ = false;
 }
 
 // Exact official PLE 2/3-gram hash (`modeling_qwen4_moe.py:830-908`):

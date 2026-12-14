@@ -962,21 +962,10 @@ int main(int argc, char** argv) {
         g_base_system_prompt += "\nCurrent date: " + std::string(date_buf);
     }
 
-    // Pre-warm default system prompt and tooling into KV Cache for 0ms initial prefill latency
-    if (g_prewarm) {
-        if (g_enable_tools) {
-            json default_tools = resolve_canonical_tools("default");
-            json mcp_tools = mcp_mgr.get_openai_tools_schema();
-            for (const auto& mt : mcp_tools) {
-                default_tools.push_back(mt);
-            }
-            rebuild_system_prefix(engine, g_base_system_prompt, default_tools);
-        } else {
-            rebuild_system_prefix(engine, g_base_system_prompt, json::array());
-        }
-    }
-
-    moecher::server::run_server(engine, port, default_thinking_budget, proxy_port, enable_forward_proxy, enable_system_proxy);
+    // Note: Startup KV Cache pre-warming now executes at the start of run_server() right after
+    // server_config.json and mode-specific reasoning/sampling profiles are finalized, ensuring the
+    // pinned System KV snapshot matches the active Chat/Agentic profile 1-for-1.
+    moecher::server::run_server(engine, port, default_thinking_budget, proxy_port, enable_forward_proxy, enable_system_proxy, g_prewarm);
 
     // Save expert frequency & specialization profile on shutdown
     if (g_track_experts && !engine.expert_freq_counts_.empty()) {

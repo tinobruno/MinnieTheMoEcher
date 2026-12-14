@@ -6444,6 +6444,12 @@ function getActiveToolsPayload() {
         if (name === 'youtube_search' && agenticSettings.fastMediaSearch === false) {
             return false;
         }
+        if ((name === 'write_file' || name === 'edit_file' || name === 'inspect_live_preview') && window.serverAllowFileWrite === false) {
+            return false;
+        }
+        if (name === 'execute_command' && window.serverAllowHostExec === false) {
+            return false;
+        }
         return agenticSettings.tools[name] !== false;
     });
 
@@ -6478,6 +6484,21 @@ let isSyncingSystemPrompt = false;
 let systemPromptDebounceTimer = null;
 let toolSyncDebounceTimer = null;
 let lastServerInstanceId = null;
+let syncedEngineSystemPrompt = null;
+let serverActiveToolNames = null;
+
+function extractCanonicalToolNames(arr) {
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    for (const item of arr) {
+        const n = typeof item === 'string'
+            ? item
+            : (item && item.function && item.function.name ? item.function.name : (item && item.name ? item.name : ''));
+        if (!n || n.startsWith('mcp__') || n.startsWith('tinobruno-')) continue;
+        out.push(n);
+    }
+    return out;
+}
 
 function renderServerRestartNotice() {
     if (document.getElementById('server-reboot-notice')) return;
@@ -6577,6 +6598,15 @@ async function fetchBackendSystemPrompt() {
         } else if (data && data.tools_enabled === true) {
             window.serverToolsDisabled = false;
         }
+        if (data && typeof data.allow_file_write === 'boolean') {
+            window.serverAllowFileWrite = data.allow_file_write;
+        }
+        if (data && typeof data.allow_host_exec === 'boolean') {
+            window.serverAllowHostExec = data.allow_host_exec;
+        }
+        if (data && Array.isArray(data.active_tools)) {
+            serverActiveToolNames = extractCanonicalToolNames(data.active_tools);
+        }
         if (data && (data.operational_mode || data.intent_gating !== undefined)) {
             const serverMode = data.operational_mode || (data.intent_gating ? 'chat' : 'agentic');
             setOperationalMode(serverMode, true);
@@ -6619,8 +6649,9 @@ async function fetchBackendSystemPrompt() {
         }
         applyModeSamplingProfileToUI(currentOperationalMode);
         if (data && data.system_prompt !== undefined) {
+            syncedEngineSystemPrompt = String(data.system_prompt);
             if (systemPromptInput) {
-                systemPromptInput.value = data.system_prompt;
+                systemPromptInput.value = syncedEngineSystemPrompt;
             }
             const count = (data.tokens_count !== undefined) ? data.tokens_count : data.num_tokens;
             const tokStr = count ? ` (${count} tokens)` : '';
@@ -6659,9 +6690,13 @@ function syncToolSettingsWithBackend() {
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (data && Array.isArray(data.active_tools)) {
+                serverActiveToolNames = extractCanonicalToolNames(data.active_tools);
+            }
             if (data && data.system_prompt !== undefined) {
+                syncedEngineSystemPrompt = String(data.system_prompt);
                 if (systemPromptInput) {
-                    systemPromptInput.value = data.system_prompt;
+                    systemPromptInput.value = syncedEngineSystemPrompt;
                 }
             }
             const count = (data.tokens_count !== undefined) ? data.tokens_count : data.num_tokens;
@@ -6696,6 +6731,12 @@ function handleSystemPromptInput() {
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (data && Array.isArray(data.active_tools)) {
+                serverActiveToolNames = extractCanonicalToolNames(data.active_tools);
+            }
+            if (data && data.system_prompt !== undefined) {
+                syncedEngineSystemPrompt = String(data.system_prompt);
+            }
             const count = (data.tokens_count !== undefined) ? data.tokens_count : data.num_tokens;
             const tokStr = count ? ` (${count} tokens)` : '';
             setSystemPromptSyncStatus('synced', `Synced with engine${tokStr}`);
@@ -6714,9 +6755,10 @@ async function initSystemPromptSync() {
 
     if (!window.serverToolsDisabled) {
         const activeTools = getActiveToolsPayload();
-        const allTools = ['web_search', 'youtube_search', 'google_search', 'fetch_url', 'create_3d_model', 'minnie_express', 'read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'inspect_live_preview', 'execute_command'];
-        const hasCustomToolConfig = (activeTools.length !== allTools.length);
-        if (hasCustomToolConfig) {
+        const matchesBackend = Array.isArray(serverActiveToolNames) &&
+            activeTools.length === serverActiveToolNames.length &&
+            activeTools.every((t, idx) => t === serverActiveToolNames[idx]);
+        if (!matchesBackend) {
             syncToolSettingsWithBackend();
         }
     }
@@ -6994,52 +7036,64 @@ function buildOptimizedMessagesPayload() {
             messagesToSend.push({ role: 'system', content: fullSys.trim() });
         }
     } else {
-        // Strip any stale # Tools or <tools> block if activeTools has changed or youtube_search was disabled
-        if (baseSys && (baseSys.includes('# Tools') || baseSys.includes('<tools>'))) {
-            const hasYt = activeTools.includes('youtube_search');
-            if (activeTools.length === 0 || (!hasYt && baseSys.includes('youtube_search'))) {
-                let toolsIdx = baseSys.indexOf('\n\n# Tools');
-                if (toolsIdx === -1) toolsIdx = baseSys.indexOf('# Tools');
-                if (toolsIdx === -1) toolsIdx = baseSys.indexOf('<tools>');
-                if (toolsIdx !== -1) {
-                    baseSys = baseSys.substring(0, toolsIdx).trim();
+        const isUnmodifiedEnginePrompt = (
+            syncedEngineSystemPrompt !== null &&
+            !window.lastUserPromptWas3D &&
+            sysPrompt === syncedEngineSystemPrompt.trim()
+        );
+        if (isUnmodifiedEnginePrompt) {
+            if (syncedEngineSystemPrompt.length > 0) {
+                messagesToSend.push({ role: 'system', content: syncedEngineSystemPrompt });
+            }
+        } else {
+            // Strip any stale # Tools or <tools> block if activeTools has changed or youtube_search was disabled
+            if (baseSys && (baseSys.includes('# Tools') || baseSys.includes('<tools>'))) {
+                const hasYt = activeTools.includes('youtube_search');
+                if (activeTools.length === 0 || (!hasYt && baseSys.includes('youtube_search'))) {
+                    let toolsIdx = baseSys.indexOf('\n\n# Tools');
+                    if (toolsIdx === -1) toolsIdx = baseSys.indexOf('# Tools');
+                    if (toolsIdx === -1) toolsIdx = baseSys.indexOf('<tools>');
+                    if (toolsIdx !== -1) {
+                        baseSys = baseSys.substring(0, toolsIdx).trim();
+                    }
                 }
             }
-        }
-        if (window.lastUserPromptWas3D && baseSys !== undefined) {
-            // Strip any short/stale 3D instructions from base system prompt
-            let basicIdx = baseSys.indexOf('\n\n# 3D Modeling Instructions');
-            if (basicIdx === -1) basicIdx = baseSys.indexOf('# 3D Modeling Instructions');
-            if (basicIdx === -1) basicIdx = baseSys.indexOf('\n\n## 3D Modeling Instructions');
-            if (basicIdx === -1) basicIdx = baseSys.indexOf('## 3D Modeling Instructions');
-            if (basicIdx !== -1) {
-                baseSys = baseSys.substring(0, basicIdx).trim();
+            if (window.lastUserPromptWas3D && baseSys !== undefined) {
+                // Strip any short/stale 3D instructions from base system prompt
+                let basicIdx = baseSys.indexOf('\n\n# 3D Modeling Instructions');
+                if (basicIdx === -1) basicIdx = baseSys.indexOf('# 3D Modeling Instructions');
+                if (basicIdx === -1) basicIdx = baseSys.indexOf('\n\n## 3D Modeling Instructions');
+                if (basicIdx === -1) basicIdx = baseSys.indexOf('## 3D Modeling Instructions');
+                if (basicIdx !== -1) {
+                    baseSys = baseSys.substring(0, basicIdx).trim();
+                }
+                if (baseSys) baseSys += "\n\n";
+                baseSys += "# High-Fidelity Analytic 3D Modeling Instructions\n" +
+                    "When asked to create, model, or reconstruct in 3D (or reconstruct an object from an image), always output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }` inside a ```javascript code block (never output a full HTML file), adding all meshes to `scene`.\n\n" +
+                    "CRITICAL RULES FOR ANALYTIC MODELING, PART-SPECIFIC TEXTURING & UV MAPPING:\n" +
+                    "1. SEMANTIC & GEOMETRIC PART DECOMPOSITION:\n" +
+                    "   - Deconstruct every subject into distinct structural/anatomical parts (e.g. body, stem, tip/leaf, lid, knob, handle, spout, wheels) as separate named `THREE.Mesh` instances (`helpers.createPart(name, geometry, material, scene)`).\n" +
+                    "   - Do NOT add flat backdrop/wall planes behind reconstructed objects unless explicitly requested.\n\n" +
+                    "2. PART-SPECIFIC TEXTURES & ROBUST COLOR SAMPLING:\n" +
+                    "   - NEVER stretch the entire input photo onto a whole model.\n" +
+                    "   - For surface-textured parts: use `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax, options)` (normalized 0..1).\n" +
+                    "   - For solid parts: use `helpers.sampleRegionColor(inputImage, uMin, vMin, uMax, vMax)` or `helpers.sampleColor(inputImage, u, v)`. NEVER sample `(0.5, 0.5)` for a surface/board (that hits the foreground object — use `helpers.sampleBackgroundColor(inputImage)` or corners `(0.04, 0.04)`). For thin/tiny parts (<5% of image width such as stems, tips, trims, wires) where guessed `(u, v)` coordinates risk hitting background pixels, assign realistic physical PBR hex colors directly.\n\n" +
+                    "3. ACCURATE UV MAPPING:\n" +
+                    "   - Revolved / lathe / swept parts: `helpers.applyCylindricalUV(geometry)` or built-in Lathe/Sweep UVs with `wrapS: THREE.RepeatWrapping`.\n" +
+                    "   - Flat / extruded parts: `helpers.applyPlanarUV(geometry, 'z')`. Multi-sided parts: `helpers.applyBoxUV(geometry)`.\n\n" +
+                    "4. WATERTIGHT GEOMETRY, ORGANIC TAPERING & ZERO DOUBLE-TRANSLATION:\n" +
+                    "   - Revolved profiles must start and end at x=0 (`helpers.createWatertightLathe` or `helpers.createHollowVessel`).\n" +
+                    "   - Curved/tapered organic shapes (fruits, bananas, horns, limbs, handles): use `helpers.createCappedSweep(pts, { radialSegments: 48 })` where `pts = [{ x, y, z, r }, ...]` tapers smoothly down to `r -> 0.025` at tips/necks (never leave blunt thick cylinder cuts), or `helpers.createCappedTube`.\n" +
+                    "   - CRITICAL POSITIONING RULE (NO FLOATING / DOUBLE-OFFSET PARTS): Geometries built from world-space curve points (`TubeGeometry`, `ExtrudeGeometry`, `helpers.createCappedTube(points, ...)`, `helpers.createCappedSweep(points, ...)`) ALREADY bake those coordinates into their vertices — keep `mesh.position.set(0, 0, 0)` on them (NEVER also set `mesh.position` to the curve endpoint, which doubles the offset and launches parts into mid-air!). Origin-centered primitives (`SphereGeometry`, `CylinderGeometry`, `CapsuleGeometry`, `BoxGeometry`) MUST be placed at the exact spine endpoint `pts[0]` / `pts[pts.length - 1]`, embedded 5-10% into the parent mesh.";
             }
-            if (baseSys) baseSys += "\n\n";
-            baseSys += "# High-Fidelity Analytic 3D Modeling Instructions\n" +
-                "When asked to create, model, or reconstruct in 3D (or reconstruct an object from an image), always output Three.js representation code defining `function createModel(scene, THREE, inputImage, helpers) { ... }` inside a ```javascript code block (never output a full HTML file), adding all meshes to `scene`.\n\n" +
-                "CRITICAL RULES FOR ANALYTIC MODELING, PART-SPECIFIC TEXTURING & UV MAPPING:\n" +
-                "1. SEMANTIC & GEOMETRIC PART DECOMPOSITION:\n" +
-                "   - Deconstruct every subject into distinct structural/anatomical parts (e.g. body, stem, tip/leaf, lid, knob, handle, spout, wheels) as separate named `THREE.Mesh` instances (`helpers.createPart(name, geometry, material, scene)`).\n" +
-                "   - Do NOT add flat backdrop/wall planes behind reconstructed objects unless explicitly requested.\n\n" +
-                "2. PART-SPECIFIC TEXTURES & ROBUST COLOR SAMPLING:\n" +
-                "   - NEVER stretch the entire input photo onto a whole model.\n" +
-                "   - For surface-textured parts: use `helpers.cropTexture(inputImage, uMin, vMin, uMax, vMax, options)` (normalized 0..1).\n" +
-                "   - For solid parts: use `helpers.sampleRegionColor(inputImage, uMin, vMin, uMax, vMax)` or `helpers.sampleColor(inputImage, u, v)`. NEVER sample `(0.5, 0.5)` for a surface/board (that hits the foreground object — use `helpers.sampleBackgroundColor(inputImage)` or corners `(0.04, 0.04)`). For thin/tiny parts (<5% of image width such as stems, tips, trims, wires) where guessed `(u, v)` coordinates risk hitting background pixels, assign realistic physical PBR hex colors directly.\n\n" +
-                "3. ACCURATE UV MAPPING:\n" +
-                "   - Revolved / lathe / swept parts: `helpers.applyCylindricalUV(geometry)` or built-in Lathe/Sweep UVs with `wrapS: THREE.RepeatWrapping`.\n" +
-                "   - Flat / extruded parts: `helpers.applyPlanarUV(geometry, 'z')`. Multi-sided parts: `helpers.applyBoxUV(geometry)`.\n\n" +
-                "4. WATERTIGHT GEOMETRY, ORGANIC TAPERING & ZERO DOUBLE-TRANSLATION:\n" +
-                "   - Revolved profiles must start and end at x=0 (`helpers.createWatertightLathe` or `helpers.createHollowVessel`).\n" +
-                "   - Curved/tapered organic shapes (fruits, bananas, horns, limbs, handles): use `helpers.createCappedSweep(pts, { radialSegments: 48 })` where `pts = [{ x, y, z, r }, ...]` tapers smoothly down to `r -> 0.025` at tips/necks (never leave blunt thick cylinder cuts), or `helpers.createCappedTube`.\n" +
-                "   - CRITICAL POSITIONING RULE (NO FLOATING / DOUBLE-OFFSET PARTS): Geometries built from world-space curve points (`TubeGeometry`, `ExtrudeGeometry`, `helpers.createCappedTube(points, ...)`, `helpers.createCappedSweep(points, ...)`) ALREADY bake those coordinates into their vertices — keep `mesh.position.set(0, 0, 0)` on them (NEVER also set `mesh.position` to the curve endpoint, which doubles the offset and launches parts into mid-air!). Origin-centered primitives (`SphereGeometry`, `CylinderGeometry`, `CapsuleGeometry`, `BoxGeometry`) MUST be placed at the exact spine endpoint `pts[0]` / `pts[pts.length - 1]`, embedded 5-10% into the parent mesh.";
-        }
-        let fullSys = applyMinnieInlineSysPrompt(baseSys);
-        if (fullSys && !fullSys.includes('Current date:') && (!currentModelId || !currentModelId.includes('deepseek'))) {
-            fullSys += `\nCurrent date: ${dateStr}`;
-        }
-        if (fullSys && fullSys.trim().length > 0) {
-            messagesToSend.push({ role: 'system', content: fullSys.trim() });
+            let fullSys = applyMinnieInlineSysPrompt(baseSys);
+            const isQwen4 = !!(currentModelId && currentModelId.toLowerCase().includes('qwen4'));
+            if (fullSys && !fullSys.includes('Current date:') && !isQwen4 && (!currentModelId || !currentModelId.includes('deepseek'))) {
+                fullSys += `\nCurrent date: ${dateStr}`;
+            }
+            if (fullSys && fullSys.trim().length > 0) {
+                messagesToSend.push({ role: 'system', content: fullSys.trim() });
+            }
         }
     }
 
@@ -15260,7 +15314,7 @@ async function initModelSelector() {
                             dropdownVisionBadge.title = 'Text-only model profile';
                         }
                     }
-                    if (systemPromptInput && (!systemPromptInput.value || systemPromptInput.value === "You are a helpful assistant." || systemPromptInput.value.trim() === "")) {
+                    if (syncedEngineSystemPrompt === null && systemPromptInput && (!systemPromptInput.value || systemPromptInput.value === "You are a helpful assistant." || systemPromptInput.value.trim() === "")) {
                         systemPromptInput.value = (localEntry.default_system_prompt !== undefined) ? localEntry.default_system_prompt : "";
                     }
                 }

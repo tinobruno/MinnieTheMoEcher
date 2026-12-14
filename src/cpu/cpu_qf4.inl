@@ -385,7 +385,7 @@ void qf4_ple_forward_batchM_cuda(
     float* key_buf = scratch;
     float* val_buf = key_buf + (size_t)M * hc_tot;
     float* gated   = val_buf + (size_t)M * d.hidden_size;
-    float* normd   = gated   + (size_t)M * hc_tot;
+    float* normd   = key_buf; // Safe alias: key_buf[t_off..+hidden] is fully consumed before normd[t_off..+hidden] is written
 
     qf4_project_batchM_cuda(ple_key_type, ple_key_w, emb_flat_f32, emb_flat_q8_1, key_buf, M, hc_tot,        d.ple_embed_dim, stream);
     qf4_project_batchM_cuda(ple_val_type, ple_val_w, emb_flat_f32, emb_flat_q8_1, val_buf, M, d.hidden_size, d.ple_embed_dim, stream);

@@ -140,7 +140,7 @@ struct ServerConfigState {
     ModeSamplingProfile agentic_profile;
 
     std::vector<std::string> active_tools = {
-        "web_search", "youtube_search", "google_search", "fetch_url",
+        "web_search", "youtube_search", "fetch_url",
         "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"
     };
 
@@ -301,6 +301,14 @@ static void save_server_config(const std::string& path = "server_config.json") {
     }
 }
 
+static inline bool server_allows_host_exec() {
+#ifdef ENABLE_UNSAFE_HOST_EXEC
+    return g_server_exec;
+#else
+    return false;
+#endif
+}
+
 void rebuild_system_prefix(
     MoecherEngine& engine,
     const std::string& base_prompt,
@@ -322,6 +330,14 @@ void rebuild_system_prefix(
             full_prompt_text = base_prompt;
         }
     }
+    // Normalize outer whitespace so UI textarea round-trips and API requests match token-for-token
+    {
+        size_t b = 0;
+        while (b < full_prompt_text.size() && (full_prompt_text[b] == ' ' || full_prompt_text[b] == '\t' || full_prompt_text[b] == '\n' || full_prompt_text[b] == '\r')) ++b;
+        size_t e = full_prompt_text.size();
+        while (e > b && (full_prompt_text[e - 1] == ' ' || full_prompt_text[e - 1] == '\t' || full_prompt_text[e - 1] == '\n' || full_prompt_text[e - 1] == '\r')) --e;
+        full_prompt_text = full_prompt_text.substr(b, e - b);
+    }
 
     // If no system prompt and no active tools are configured, clear snapshot
     if (full_prompt_text.empty() && resolved_tools.empty()) {
@@ -329,6 +345,8 @@ void rebuild_system_prefix(
         engine.system_kv_snapshot_.valid = false;
         engine.system_kv_snapshot_nothink_.valid = false;
         engine.turn_kv_snapshot_.valid = false;
+        engine.pre_think_kv_snapshot_.valid = false;
+        engine.pre_think_kv_snapshot_.tokens.clear();
         s_last_conv_messages.clear();
         g_base_system_prompt.clear();
         g_current_system_prompt.clear();
@@ -338,8 +356,12 @@ void rebuild_system_prefix(
     }
 
     static std::string s_current_system_effort = "high";
-    std::string active_effort = g_server_config.reasoning_effort;
-    if (active_effort.empty() || active_effort == "none" || active_effort == "off") {
+    const bool active_thinking_enabled = g_server_config.thinking_enabled &&
+        g_server_config.reasoning_effort != "none" &&
+        g_server_config.reasoning_effort != "off" &&
+        g_server_config.reasoning_effort != "disabled";
+    std::string active_effort = active_thinking_enabled ? g_server_config.reasoning_effort : "off";
+    if (active_thinking_enabled && active_effort.empty()) {
         active_effort = "high";
     }
 
@@ -356,6 +378,8 @@ void rebuild_system_prefix(
 
     // Invalidate conversation-level continuation snapshot so next query doesn't reuse stale prompt
     engine.turn_kv_snapshot_.valid = false;
+    engine.pre_think_kv_snapshot_.valid = false;
+    engine.pre_think_kv_snapshot_.tokens.clear();
     s_last_conv_messages.clear();
 
     g_base_system_prompt = base_prompt;
@@ -363,12 +387,13 @@ void rebuild_system_prefix(
     g_current_active_tools = resolved_tools;
     s_current_system_effort = active_effort;
 
-    json default_messages = json::array({
-        {{"role", "system"}, {"content", full_prompt_text}},
-        {{"role", "user"}, {"content", ""}}
-    });
+    json default_messages = json::array();
+    if (!full_prompt_text.empty()) {
+        default_messages.push_back({{"role", "system"}, {"content", full_prompt_text}});
+    }
+    default_messages.push_back({{"role", "user"}, {"content", ""}});
 
-    std::vector<int> prompt = engine.apply_chat_template(default_messages, true, active_effort, resolved_tools);
+    std::vector<int> prompt = engine.apply_chat_template(default_messages, active_thinking_enabled, active_thinking_enabled ? active_effort : "none", resolved_tools);
 
     bool is_chatml = (engine.cfg_.architecture == ModelArch::QWEN || engine.cfg_.architecture == ModelArch::QWEN2 || engine.cfg_.is_qwen4_exp() || engine.cfg_.is_qwen4() || engine.cfg_.architecture == ModelArch::NEMOTRON_35);
     int user_start = is_chatml
@@ -377,9 +402,18 @@ void rebuild_system_prefix(
     if (user_start < 0) {
         user_start = is_chatml ? 151644 : 128803;
     }
+    const std::vector<int> chatml_user_hdr = is_chatml ? engine.tokenizer_.encode_ordinary("user\n") : std::vector<int>{};
+    auto is_user_turn_boundary = [&](const std::vector<int>& seq, size_t idx) -> bool {
+        if (seq[idx] != user_start) return false;
+        if (!chatml_user_hdr.empty()) {
+            if (idx + 1 + chatml_user_hdr.size() > seq.size()) return false;
+            return std::equal(chatml_user_hdr.begin(), chatml_user_hdr.end(), seq.begin() + idx + 1);
+        }
+        return true;
+    };
     size_t sys_len = prompt.size();
     for (size_t i = 1; i < prompt.size(); i++) {
-        if (prompt[i] == user_start) {
+        if (is_user_turn_boundary(prompt, i)) {
             sys_len = i;
             break;
         }
@@ -394,21 +428,31 @@ void rebuild_system_prefix(
         LOG_INFO("System KV Cache snapshot pinned successfully (%zu tokens).", sys_tokens.size());
 
         // Also build & pin the Non-Thinking System KV Cache snapshot (for intent-gated short prompts)
-        std::vector<int> prompt_nt = engine.apply_chat_template(default_messages, false, "none", resolved_tools);
-        size_t sys_nt_len = prompt_nt.size();
-        for (size_t i = 1; i < prompt_nt.size(); i++) {
-            if (prompt_nt[i] == user_start) {
-                sys_nt_len = i;
-                break;
+        // On pure CPU in Agentic mode with thinking active, skip the secondary ~2K-token pre-warm to halve launch time.
+#if defined(USE_CPU)
+        const bool build_secondary_nothink = active_thinking_enabled && g_intent_gating;
+#else
+        const bool build_secondary_nothink = active_thinking_enabled;
+#endif
+        if (build_secondary_nothink) {
+            std::vector<int> prompt_nt = engine.apply_chat_template(default_messages, false, "none", resolved_tools);
+            size_t sys_nt_len = prompt_nt.size();
+            for (size_t i = 1; i < prompt_nt.size(); i++) {
+                if (is_user_turn_boundary(prompt_nt, i)) {
+                    sys_nt_len = i;
+                    break;
+                }
             }
-        }
-        if (sys_nt_len > 0 && (sys_nt_len != sys_len || !std::equal(prompt_nt.begin(), prompt_nt.begin() + sys_nt_len, prompt.begin()))) {
-            std::vector<int> sys_tokens_nt(prompt_nt.begin(), prompt_nt.begin() + sys_nt_len);
-            LOG_INFO("Rebuilding Non-Thinking System KV Cache snapshot (%zu tokens)...", sys_tokens_nt.size());
-            engine.reset_all_kv_caches();
-            engine.prefill_prefix(sys_tokens_nt, /*is_nothink=*/true);
-            engine.restore_system_kv();
-            LOG_INFO("Non-Thinking System KV Cache snapshot pinned successfully (%zu tokens).", sys_tokens_nt.size());
+            if (sys_nt_len > 0 && (sys_nt_len != sys_len || !std::equal(prompt_nt.begin(), prompt_nt.begin() + sys_nt_len, prompt.begin()))) {
+                std::vector<int> sys_tokens_nt(prompt_nt.begin(), prompt_nt.begin() + sys_nt_len);
+                LOG_INFO("Rebuilding Non-Thinking System KV Cache snapshot (%zu tokens)...", sys_tokens_nt.size());
+                engine.reset_all_kv_caches();
+                engine.prefill_prefix(sys_tokens_nt, /*is_nothink=*/true);
+                engine.restore_system_kv();
+                LOG_INFO("Non-Thinking System KV Cache snapshot pinned successfully (%zu tokens).", sys_tokens_nt.size());
+            } else {
+                engine.system_kv_snapshot_nothink_.valid = false;
+            }
         } else {
             engine.system_kv_snapshot_nothink_.valid = false;
         }
@@ -416,6 +460,8 @@ void rebuild_system_prefix(
         engine.reset_all_kv_caches();
         engine.system_kv_snapshot_.valid = false;
         engine.system_kv_snapshot_nothink_.valid = false;
+        engine.pre_think_kv_snapshot_.valid = false;
+        engine.pre_think_kv_snapshot_.tokens.clear();
         LOG_INFO("System KV Cache snapshot cleared.");
     }
 }
@@ -2393,7 +2439,7 @@ static std::string salvage_truncated_write_tool_call_to_markdown(const std::stri
     return convert_write_tool_call_to_markdown(dummy_tc);
 }
 
-void run_server(MoecherEngine& engine, int port, int default_thinking_budget, int proxy_port, bool enable_forward_proxy, bool enable_system_proxy) {
+void run_server(MoecherEngine& engine, int port, int default_thinking_budget, int proxy_port, bool enable_forward_proxy, bool enable_system_proxy, bool prewarm_kv) {
     load_server_config("server_config.json");
     // Whenever the server is started, initialize dedicated Chat and Agentic sampling profiles from model recommendations
     const float fb_temp = engine.cfg_.default_temperature >= 0.0f ? engine.cfg_.default_temperature : 0.6f;
@@ -2420,6 +2466,20 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
              g_server_config.agentic_profile.temperature, g_server_config.agentic_profile.repetition_penalty, g_server_config.agentic_profile.reasoning_effort.c_str(),
              g_server_config.thinking_budget,
              model_anti_loop ? "enabled" : "disabled");
+
+    // Pre-warm default system prompt & permitted tools AFTER mode profiles are finalized so the pinned System KV snapshot matches 1-for-1
+    if (prewarm_kv) {
+        if (g_enable_tools) {
+            json default_tools = resolve_canonical_tools("default");
+            json mcp_tools = moecher::mcp::MCPManager::instance().get_openai_tools_schema();
+            for (const auto& mt : mcp_tools) {
+                default_tools.push_back(mt);
+            }
+            rebuild_system_prefix(engine, g_base_system_prompt, default_tools);
+        } else {
+            rebuild_system_prefix(engine, g_base_system_prompt, json::array());
+        }
+    }
     httplib::Server svr;
     svr.new_task_queue = [] { return new httplib::ThreadPool(32); };
     svr.set_tcp_nodelay(true);
@@ -2602,6 +2662,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             std::lock_guard<std::mutex> lock(g_engine_mutex);
             s_last_conv_messages.clear();
             engine.turn_kv_snapshot_.valid = false;
+            engine.pre_think_kv_snapshot_.valid = false;
+            engine.pre_think_kv_snapshot_.tokens.clear();
             if (engine.system_kv_snapshot_.valid) {
                 engine.restore_system_kv();
                 restored = true;
@@ -2629,6 +2691,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             std::lock_guard<std::mutex> lock(g_engine_mutex);
             s_last_conv_messages.clear();
             engine.turn_kv_snapshot_.valid = false;
+            engine.pre_think_kv_snapshot_.valid = false;
+            engine.pre_think_kv_snapshot_.tokens.clear();
             if (engine.system_kv_snapshot_.valid) {
                 engine.restore_system_kv();
                 restored = true;
@@ -2668,6 +2732,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"model_id", engine.get_model_id()},
             {"is_nemotron", engine.cfg_.is_nemotron()},
             {"tools_enabled", g_enable_tools},
+            {"allow_file_write", g_allow_file_write},
+            {"allow_host_exec", server_allows_host_exec()},
             {"operational_mode", g_intent_gating ? "chat" : "agentic"},
             {"intent_gating", g_intent_gating},
             {"base_prompt", g_base_system_prompt},
@@ -2711,6 +2777,9 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
         body["status"] = "ok";
         body["server_instance_id"] = g_server_instance_id;
         body["model_id"] = engine.get_model_id();
+        body["tools_enabled"] = g_enable_tools;
+        body["allow_file_write"] = g_allow_file_write;
+        body["allow_host_exec"] = server_allows_host_exec();
         body["is_nemotron"] = engine.cfg_.is_nemotron();
         body["has_vision"] = engine.has_vision();
         body["system_prompt"] = g_current_system_prompt;
@@ -2768,6 +2837,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"status", "ok"},
             {"server_instance_id", g_server_instance_id},
             {"tools_enabled", g_enable_tools},
+            {"allow_file_write", g_allow_file_write},
+            {"allow_host_exec", server_allows_host_exec()},
             {"operational_mode", g_intent_gating ? "chat" : "agentic"},
             {"intent_gating", g_intent_gating},
             {"base_prompt", g_base_system_prompt},
@@ -2879,6 +2950,8 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 {"status", "ok"},
                 {"server_instance_id", g_server_instance_id},
                 {"tools_enabled", g_enable_tools},
+                {"allow_file_write", g_allow_file_write},
+                {"allow_host_exec", server_allows_host_exec()},
                 {"operational_mode", g_intent_gating ? "chat" : "agentic"},
                 {"intent_gating", g_intent_gating},
                 {"base_prompt", g_base_system_prompt},
@@ -4126,7 +4199,7 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                 // SSE streaming
                 res.set_chunked_content_provider(
                     "text/event-stream",
-                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, presence_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn](size_t offset, httplib::DataSink &sink) {
+                    [&engine, messages, tools, max_tokens, temperature, req_id, repetition_penalty, presence_penalty, enable_thinking, max_thinking_tokens, top_p, min_p, top_k, reasoning_effort, model_id, is_external_provider, ext_provider, ext_model_id, execution_timeout_ms, authorized_paths, do_server_exec, req_max_tool_rounds, busy_guard, send_sse_delta, bypass_prefix_cache, had_image_originally, stop_words, has_file_intent, synthesis_only, is_security_audit_turn, enable_intent_gating](size_t offset, httplib::DataSink &sink) {
                         if (offset > 0) return false;
                         std::lock_guard<std::mutex> lock(g_engine_mutex);
 
@@ -4192,6 +4265,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                                 if (last_m.value("role", "") == "user" && last_m.contains("content") && last_m["content"].is_string()) {
                                     is_greeting = is_conversational_greeting(last_m["content"].get<std::string>());
                                 }
+                            }
+                            if (!enable_intent_gating && is_greeting && enable_thinking &&
+                                !engine.system_kv_snapshot_nothink_.valid && engine.system_kv_snapshot_.valid) {
+                                is_greeting = false;
                             }
                             bool req_thinking = enable_thinking && (!conv_has_image || is_external_provider || engine.cfg_.is_qwen4()) && !is_greeting;
                             int req_thinking_tokens = req_thinking ? max_thinking_tokens : 0;
@@ -5356,6 +5433,10 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
                         if (last_m.value("role", "") == "user" && last_m.contains("content") && last_m["content"].is_string()) {
                             is_greeting = is_conversational_greeting(last_m["content"].get<std::string>());
                         }
+                    }
+                    if (!enable_intent_gating && is_greeting && enable_thinking &&
+                        !engine.system_kv_snapshot_nothink_.valid && engine.system_kv_snapshot_.valid) {
+                        is_greeting = false;
                     }
                     bool req_thinking = enable_thinking && (!conv_has_image || is_external_provider || engine.cfg_.is_qwen4()) && !is_greeting;
                     int req_thinking_tokens = req_thinking ? max_thinking_tokens : 0;

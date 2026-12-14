@@ -3123,7 +3123,8 @@ public:
     KVSnapshot system_kv_snapshot_;
     KVSnapshot system_kv_snapshot_nothink_;
     KVSnapshot turn_kv_snapshot_;
-    KVSnapshot pre_think_kv_snapshot_; // Host-RAM pre-<think> prompt state for zero-VRAM post-</think> KV reclamation
+    KVSnapshot pre_think_kv_snapshot_; // Host-RAM pre-<think> prompt state for zero-VRAM post-</think> KV reclamation & multi-turn think-stripped reuse
+    bool pre_think_kv_has_visual_ = false;
 
     void snapshot_kv(KVSnapshot& snap, const std::vector<int>& tokens) {
         if (tokens.empty()) return;
@@ -4272,6 +4273,9 @@ public:
             cached_tokens_.clear();
             turn_kv_snapshot_.valid = false;
             turn_kv_snapshot_.tokens.clear();
+            pre_think_kv_snapshot_.valid = false;
+            pre_think_kv_snapshot_.tokens.clear();
+            pre_think_kv_has_visual_ = false;
             LOG_INFO("[KV CACHE] Bypass prefix cache requested: forcing cold full prefill of %zu tokens", prompt.size());
         } else {
             while (prefix_len < prompt.size() && prefix_len < cached_tokens_.size() &&
@@ -4317,6 +4321,22 @@ public:
                 }
             } else {
                 LOG_INFO("Turn KV snapshot skipped: prompt size %zu < snapshot size %zu", prompt.size(), turn_len);
+            }
+        }
+
+        // On Qwen4 / Qwen4-Exp, starting a new user turn strips prior turns' <think>...</think> down to <think></think>,
+        // so turn_kv_snapshot_ mismatches right after the prior turn's opening <think> token.
+        // pre_think_kv_snapshot_ already holds the exact KV+GDN+PLE state up to that opening <think> token!
+        if (!bypass_prefix_cache && !active_visual_embeddings_ && !can_reuse_prefix &&
+            !pre_think_kv_has_visual_ && pre_think_kv_snapshot_.valid && !pre_think_kv_snapshot_.tokens.empty()) {
+            size_t pre_len = pre_think_kv_snapshot_.tokens.size();
+            if (prompt.size() >= pre_len &&
+                std::equal(pre_think_kv_snapshot_.tokens.begin(), pre_think_kv_snapshot_.tokens.end(), prompt.begin())) {
+                restore_kv(pre_think_kv_snapshot_);
+                prefix_len = pre_len;
+                can_reuse_prefix = true;
+                LOG_INFO("Restored pre-think Turn KV Cache snapshot of %zu tokens (<0.1ms). Skipping system + prior turns prefill 0..%zu, evaluating %zu..%zu",
+                         pre_len, pre_len > 0 ? pre_len - 1 : 0, pre_len, prompt.size() - 1);
             }
         }
 
@@ -4546,8 +4566,10 @@ public:
         // Snapshot pre-generation prompt state in Host RAM (0 B extra VRAM) on Qwen4/Qwen4-Exp so post-</think>
         // reclamation & rolling mid-file KV compaction can restore `prompt` in <0.5ms if output nears max_seq_len!
         pre_think_kv_snapshot_.valid = false;
+        pre_think_kv_has_visual_ = false;
         if ((!had_multimodal || cfg_.is_qwen4()) && (cfg_.is_qwen4() || cfg_.is_qwen4_exp()) && !prompt.empty()) {
             snapshot_kv(pre_think_kv_snapshot_, prompt);
+            pre_think_kv_has_visual_ = active_visual_embeddings_;
         }
 
         // Token generation loop
@@ -6509,6 +6531,9 @@ public:
         reset_all_kv_caches();
         turn_kv_snapshot_.valid = false;
         turn_kv_snapshot_.tokens.clear();
+        pre_think_kv_snapshot_.valid = false;
+        pre_think_kv_snapshot_.tokens.clear();
+        pre_think_kv_has_visual_ = false;
 
         std::string perception = generate(
             prompt,
