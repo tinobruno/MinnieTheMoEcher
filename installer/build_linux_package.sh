@@ -245,6 +245,7 @@ if [[ -f "${APP_DIR}/moecher_logo.png" ]]; then
     cp -f "${APP_DIR}/moecher_logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/minnie-the-moecher.png"
 fi
 ln -sf "${APP_DIR}/MinnieTheMoEcher" "${HOME}/.local/bin/minnie"
+ln -sf "${APP_DIR}/MinnieTheMoEcher" "${HOME}/.local/bin/minniemoe"
 ln -sf "${APP_DIR}/MinnieTheMoEcher" "${HOME}/.local/bin/minnie-the-moecher"
 ln -sf "${APP_DIR}/moecher"          "${HOME}/.local/bin/moecher"
 
@@ -264,7 +265,7 @@ StartupWMClass=minnie-the-moecher
 DESK
 chmod 644 "${HOME}/.local/share/applications/minnie-the-moecher.desktop"
 update-desktop-database "${HOME}/.local/share/applications" 2>/dev/null || true
-echo "Installed MinnieTheMoEcher desktop launcher and ~/.local/bin/{minnie,minnie-the-moecher,moecher}!"
+echo "Installed MinnieTheMoEcher desktop launcher and ~/.local/bin/{minnie,minniemoe,minnie-the-moecher,moecher}!"
 EOF
 chmod 755 "${TAR_STAGE}/install-desktop-entry.sh"
 
@@ -293,7 +294,7 @@ tar -C "${WORK_TMP}/tar" -czf "${TAR_PATH}" "${TAR_FOLDER_NAME}"
 
 # 5. Build Ubuntu 24.x / Debian .deb package if dpkg-deb is present
 DEB_PATH=""
-ALIAS_DEB_PATH=""
+ALIAS_DEBS=()
 if command -v dpkg-deb >/dev/null 2>&1; then
     PKG_NAME="minnie-the-moecher${SUFFIX}"
     DEB_NAME="${APP_NAME}-${VERSION_LABEL}${SUFFIX}-linux-${DEB_ARCH}.deb"
@@ -315,6 +316,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     fi
 
     ln -sf /opt/MinnieTheMoEcher/MinnieTheMoEcher "${DEB_ROOT}/usr/bin/minnie"
+    ln -sf /opt/MinnieTheMoEcher/MinnieTheMoEcher "${DEB_ROOT}/usr/bin/minniemoe"
     ln -sf /opt/MinnieTheMoEcher/MinnieTheMoEcher "${DEB_ROOT}/usr/bin/minnie-the-moecher"
     ln -sf /opt/MinnieTheMoEcher/moecher          "${DEB_ROOT}/usr/bin/moecher"
 
@@ -337,7 +339,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         echo "Priority: optional"
         echo "Architecture: ${DEB_ARCH}"
         echo "Installed-Size: ${INSTALLED_KB}"
-        echo "Provides: minnie"
+        echo "Provides: minnie, minniemoe"
         if [[ "${BACKEND}" != "cpu" ]]; then
             echo "Conflicts: minnie-the-moecher"
             echo "Replaces: minnie-the-moecher"
@@ -356,17 +358,19 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     echo "==> [5/5] Building Debian/Ubuntu package (${DEB_PATH})..."
     dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PATH}" >/dev/null
 
-    # Also build 'minnie' convenience metapackage so both:
+    # Also build 'minnie' & 'minniemoe' convenience metapackages so all three:
     #   sudo apt-get install minnie
+    #   sudo apt-get install minniemoe
     #   sudo apt-get install minnie-the-moecher
     # work identically in APT (including apt search & apt-get upgrade)!
     if [[ "${BACKEND}" == "cpu" ]]; then
-        ALIAS_DEB_PATH="${OUT_DIR}/minnie-${VERSION_LABEL}-linux-${DEB_ARCH}.deb"
-        ALIAS_ROOT="${WORK_TMP}/deb_alias"
-        mkdir -p "${ALIAS_ROOT}/DEBIAN" "${ALIAS_ROOT}/usr/share/doc/minnie"
-        echo "minnie (${NUMERIC_VER}) metapackage for minnie-the-moecher" > "${ALIAS_ROOT}/usr/share/doc/minnie/README"
-        cat > "${ALIAS_ROOT}/DEBIAN/control" <<EOF
-Package: minnie
+        for alias_pkg in minnie minniemoe; do
+            alias_deb="${OUT_DIR}/${alias_pkg}-${VERSION_LABEL}-linux-${DEB_ARCH}.deb"
+            alias_root="${WORK_TMP}/deb_alias_${alias_pkg}"
+            mkdir -p "${alias_root}/DEBIAN" "${alias_root}/usr/share/doc/${alias_pkg}"
+            echo "${alias_pkg} (${NUMERIC_VER}) metapackage for minnie-the-moecher" > "${alias_root}/usr/share/doc/${alias_pkg}/README"
+            cat > "${alias_root}/DEBIAN/control" <<EOF
+Package: ${alias_pkg}
 Version: ${NUMERIC_VER}
 Section: metapackages
 Priority: optional
@@ -374,13 +378,15 @@ Architecture: ${DEB_ARCH}
 Installed-Size: 8
 Depends: minnie-the-moecher (= ${NUMERIC_VER})
 Maintainer: MinnieTheMoEcher Team <support@moecher.local>
-Description: Minnie Local AI Runtime & Agentic Workbench (convenience package)
+Description: Minnie Local AI Runtime & Agentic Workbench (${alias_pkg} convenience package)
  Convenience metapackage that installs minnie-the-moecher so you can install
- and update Minnie via 'sudo apt-get install minnie'.
+ and update Minnie via 'sudo apt-get install ${alias_pkg}'.
 EOF
-        chmod 755 "${ALIAS_ROOT}/DEBIAN"
-        chmod 644 "${ALIAS_ROOT}/DEBIAN/control"
-        dpkg-deb --build --root-owner-group "${ALIAS_ROOT}" "${ALIAS_DEB_PATH}" >/dev/null
+            chmod 755 "${alias_root}/DEBIAN"
+            chmod 644 "${alias_root}/DEBIAN/control"
+            dpkg-deb --build --root-owner-group "${alias_root}" "${alias_deb}" >/dev/null
+            ALIAS_DEBS+=("${alias_deb}")
+        done
     fi
 else
     echo "==> [5/5] dpkg-deb not found; skipped .deb creation (portable .tar.gz is ready)."
@@ -392,13 +398,15 @@ echo "  Linux Launcher & Packages Ready!"
 echo "    Tarball: ${TAR_PATH} ($(du -h "${TAR_PATH}" | awk '{print $1}'))"
 if [[ -n "${DEB_PATH}" && -f "${DEB_PATH}" ]]; then
     echo "    Main .deb:  ${DEB_PATH} ($(du -h "${DEB_PATH}" | awk '{print $1}'))"
-    if [[ -n "${ALIAS_DEB_PATH}" && -f "${ALIAS_DEB_PATH}" ]]; then
-        echo "    Alias .deb: ${ALIAS_DEB_PATH} ($(du -h "${ALIAS_DEB_PATH}" | awk '{print $1}'))"
-    fi
+    for alias_deb in "${ALIAS_DEBS[@]}"; do
+        if [[ -f "${alias_deb}" ]]; then
+            echo "    Alias .deb: ${alias_deb} ($(du -h "${alias_deb}" | awk '{print $1}'))"
+        fi
+    done
     echo ""
     echo "  Install on Ubuntu 24.04 / 24.10:"
     echo "    sudo apt install -y \"${DEB_PATH}\""
-    echo "  Then launch 'MinnieTheMoEcher' from Ubuntu Apps or run: minnie"
+    echo "  Then launch 'MinnieTheMoEcher' from Ubuntu Apps or run: minnie (or minniemoe)"
 fi
 echo "=============================================================================="
 

@@ -2,8 +2,9 @@
 # ==============================================================================
 #  publish_apt_repo.sh — Build a Debian/Ubuntu APT Repository Tree (GitHub Pages)
 # ==============================================================================
-#  Generates a standards-compliant APT repository supporting BOTH:
+#  Generates a standards-compliant APT repository supporting ALL THREE:
 #    - sudo apt-get install minnie
+#    - sudo apt-get install minniemoe
 #    - sudo apt-get install minnie-the-moecher
 #
 #  Usage:
@@ -140,7 +141,7 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/minnie-archive-keyring.gpg] 
 sudo apt-get update
 echo "==> Done! Install Minnie anytime with:"
 echo "      sudo apt-get install -y minnie"
-echo "    (or: sudo apt-get install -y minnie-the-moecher)"
+echo "    (or: sudo apt-get install -y minniemoe | minnie-the-moecher)"
 EOF
 else
     cat > "${OUT_DIR}/install.sh" <<EOF
@@ -151,7 +152,7 @@ echo "deb [arch=amd64 trusted=yes] ${REPO_URL} stable main" | sudo tee /etc/apt/
 sudo apt-get update
 echo "==> Done! Install Minnie anytime with:"
 echo "      sudo apt-get install -y minnie"
-echo "    (or: sudo apt-get install -y minnie-the-moecher)"
+echo "    (or: sudo apt-get install -y minniemoe | minnie-the-moecher)"
 EOF
 fi
 chmod 755 "${OUT_DIR}/install.sh"

@@ -11,7 +11,7 @@ on:
         required: false
         default: 'v2.10'
       publish_apt:
-        description: 'Publish Linux .deb packages (minnie + minnie-the-moecher) to GitHub Pages APT repo'
+        description: 'Publish Linux .deb packages (minnie, minniemoe, minnie-the-moecher) to GitHub Pages APT repo'
         required: false
         type: boolean
         default: false
@@ -330,12 +330,12 @@ jobs:
             ### 🐧 Ubuntu / Debian `apt-get` Install
             ```bash
             curl -fsSL https://${{ github.repository_owner }}.github.io/MinnieTheMoEcher/apt/install.sh | sudo bash
-            sudo apt-get install -y minnie
+            sudo apt-get install -y minnie      # or: minniemoe / minnie-the-moecher
             ```
 
   # ═══════════════════════════════════════════════════════════════════════════
   # 8. Publish Debian/Ubuntu APT Repository to GitHub Pages (gh-pages)
-  #    Enables: sudo apt-get install minnie  AND  sudo apt-get install minnie-the-moecher
+  #    Enables: sudo apt-get install minnie | minniemoe | minnie-the-moecher
   # ═══════════════════════════════════════════════════════════════════════════
   publish-apt:
     name: Publish APT Repository (GitHub Pages)
@@ -400,9 +400,10 @@ jobs:
             <pre><code>curl -fsSL ${APT_URL}/install.sh | sudo bash</code></pre>
             <h3>2. Install Minnie</h3>
             <pre><code>sudo apt-get install -y minnie</code></pre>
-            <p class="muted">(Or equivalently: <code>sudo apt-get install -y minnie-the-moecher</code>)</p>
+            <p class="muted">(Or equivalently: <code>sudo apt-get install -y minniemoe</code> / <code>sudo apt-get install -y minnie-the-moecher</code>)</p>
             <h3>3. Launch</h3>
             <pre><code>minnie</code></pre>
+            <p class="muted">(CLI aliases: <code>minnie</code>, <code>minniemoe</code>, <code>minnie-the-moecher</code>, and headless engine <code>moecher</code>)</p>
           </body>
           </html>
           HTML
