@@ -701,6 +701,11 @@ static inline float cpu_mmvq_row_dot_any(int32_t ty, const uint8_t* row, const b
                 if ((!need_256 || (K % 256) == 0) && (!need_64 || (K % 64) == 0)) {
                     if (ty == 0 && x_f32)  return dot_f32_avx2((const float*)row, x_f32, K);
                     if (ty == 30 && x_f32) return dot_bf16_f32_avx2((const uint16_t*)row, x_f32, K);
+#if MOECHER_ENABLE_AVXVNNI_DISPATCH
+                    if (CpuMoEExpertPool::instance().has_avx_vnni()) {
+                        return moecher::cpu_moe::cpu_mmvq_row_dot_avxvnni(ty, row, x_q8, K);
+                    }
+#endif
                     return cpu_mmvq_row_dot(ty, row, x_q8, K);
                 }
             }

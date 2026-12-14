@@ -171,7 +171,7 @@ static void cpu_ggml_bf16in_gemm(
         for (int r = r0; r < r1; ++r) {
             const uint8_t* wr = (const uint8_t*)W + (size_t)r * rb;
             for (int m = 0; m < M; ++m) {
-                float v = moecher::cpu_moe::cpu_mmvq_row_dot(ty, wr, x_q8.data() + (size_t)m * nb, K) * alpha;
+                float v = moecher_cpu::cpu_mmvq_row_dot_any(ty, wr, x_q8.data() + (size_t)m * nb, nullptr, K) * alpha;
                 if (relu2) v = (v > 0.0f) ? (v * v) : 0.0f;
                 const size_t idx = (size_t)m * N + r;
                 if (out_f32) {
