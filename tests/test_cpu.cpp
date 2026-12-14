@@ -418,6 +418,178 @@ static bool test_nemotron_mamba2_and_deepseek_sinkhorn() {
     return true;
 }
 
+static bool test_multi_token_prefill_tiling_and_moe() {
+    using namespace moecher::qwen4;
+    namespace cm = moecher::cpu_moe;
+
+    // M = 39 exercises L2 M_BLOCK=32 + <4> + <2> + <1> register tiles simultaneously!
+    const int M = 39, N = 36, K = 256;
+    std::mt19937 rng(20261214);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+    std::vector<float> X((size_t)M * K);
+    for (float& v : X) v = dist(rng);
+    std::vector<uint8_t> X_q8((size_t)M * qf4_q8_1_bytes(K));
+    qf4_quantize_q8_1_cuda(X.data(), X_q8.data(), M * K);
+
+    const uint16_t h_d    = cm::cpu_fp32_to_fp16(0.002f);
+    const uint16_t h_dmin = cm::cpu_fp32_to_fp16(0.001f);
+    const int all_types[] = {
+        0 /*F32*/, 30 /*BF16*/, 8 /*Q8_0*/, 2 /*Q4_0*/, 42 /*Q2_0*/,
+        10 /*Q2_K*/, 11 /*Q3_K*/, 12 /*Q4_K*/, 13 /*Q5_K*/, 14 /*Q6_K*/,
+        16 /*IQ2_XXS*/, 17 /*IQ2_XS*/, 22 /*IQ2_S*/, 18 /*IQ3_XXS*/,
+        21 /*IQ3_S*/, 20 /*IQ4_NL*/, 23 /*IQ4_XS*/, 29 /*IQ1_M*/
+    };
+
+    float worst_tile_err = 0.0f;
+    for (int ty : all_types) {
+        const size_t rb = qf4_ggml_row_bytes(ty, K);
+        std::vector<uint8_t> W((size_t)N * rb, 0);
+        if (ty == 0) {
+            float* wf = reinterpret_cast<float*>(W.data());
+            for (int i = 0; i < N * K; ++i) wf[i] = dist(rng);
+        } else if (ty == 30) {
+            uint16_t* wb = reinterpret_cast<uint16_t*>(W.data());
+            for (int i = 0; i < N * K; ++i) wb[i] = __nv_bfloat16::from_float(dist(rng)).__x;
+        } else {
+            for (size_t i = 0; i < W.size(); ++i) W[i] = (uint8_t)(rng() & 0xFFu);
+            for (int r = 0; r < N; ++r) {
+                uint8_t* row = W.data() + (size_t)r * rb;
+                if (ty == 8) {
+                    auto* b = reinterpret_cast<cm::block_q8_0*>(row);
+                    for (int sb = 0; sb < K / 32; ++sb) b[sb].d = h_d;
+                } else if (ty == 2) {
+                    auto* b = reinterpret_cast<cm::block_q4_0*>(row);
+                    for (int sb = 0; sb < K / 32; ++sb) b[sb].d = h_d;
+                } else if (ty == 42) {
+                    auto* b = reinterpret_cast<cm::block_q2_0*>(row);
+                    for (int sb = 0; sb < K / 64; ++sb) b[sb].d = h_d;
+                } else if (ty == 20) {
+                    auto* b = reinterpret_cast<cm::block_iq4_nl*>(row);
+                    for (int sb = 0; sb < K / 32; ++sb) b[sb].d = h_d;
+                } else if (ty == 10) {
+                    auto* b = reinterpret_cast<cm::block_q2_K*>(row);
+                    b->data.data.d = h_d; b->data.data.dmin = h_dmin;
+                } else if (ty == 11) {
+                    reinterpret_cast<cm::block_q3_K*>(row)->d = h_d;
+                } else if (ty == 12) {
+                    auto* b = reinterpret_cast<cm::block_q4_K*>(row);
+                    b->data.data.d = h_d; b->data.data.dmin = h_dmin;
+                } else if (ty == 13) {
+                    auto* b = reinterpret_cast<cm::block_q5_K*>(row);
+                    b->data.data.d = h_d; b->data.data.dmin = h_dmin;
+                } else if (ty == 14) {
+                    reinterpret_cast<cm::block_q6_K*>(row)->d = h_d;
+                } else if (ty == 16) {
+                    reinterpret_cast<cm::block_iq2_xxs*>(row)->d = h_d;
+                } else if (ty == 17) {
+                    auto* b = reinterpret_cast<cm::block_iq2_xs*>(row);
+                    b->d = h_d;
+                    for (int q = 0; q < 32; ++q) b->qs[q] &= 0xFEFFu;
+                } else if (ty == 22) {
+                    reinterpret_cast<cm::block_iq2_s*>(row)->d = h_d;
+                } else if (ty == 18) {
+                    reinterpret_cast<cm::block_iq3_xxs*>(row)->d = h_d;
+                } else if (ty == 21) {
+                    reinterpret_cast<cm::block_iq3_s*>(row)->d = h_d;
+                } else if (ty == 23) {
+                    reinterpret_cast<cm::block_iq4_xs*>(row)->d = h_d;
+                } else if (ty == 29) {
+                    auto* b = reinterpret_cast<cm::block_iq1_m*>(row);
+                    uint16_t* sc = reinterpret_cast<uint16_t*>(b->scales);
+                    sc[0] = (uint16_t)((sc[0] & 0x0FFFu) | ((h_d & 0x000Fu) << 12));
+                    sc[1] = (uint16_t)((sc[1] & 0x0FFFu) | ((h_d & 0x00F0u) <<  8));
+                    sc[2] = (uint16_t)((sc[2] & 0x0FFFu) | ((h_d & 0x0F00u) <<  4));
+                    sc[3] = (uint16_t)((sc[3] & 0x0FFFu) | ((h_d & 0xF000u) <<  0));
+                }
+            }
+        }
+
+        std::vector<float> Y_batch((size_t)M * N, 0.0f), Y_single((size_t)M * N, 0.0f);
+        const size_t q8_stride = qf4_q8_1_bytes(K);
+        qf4_project_batchM_cuda(ty, W.data(), X.data(), X_q8.data(), Y_batch.data(), M, N, K);
+        for (int m = 0; m < M; ++m) {
+            qf4_project_cuda(ty, W.data(), X.data() + (size_t)m * K, X_q8.data() + (size_t)m * q8_stride,
+                             Y_single.data() + (size_t)m * N, N, K);
+        }
+        float diff = max_abs_diff(Y_batch.data(), Y_single.data(), Y_batch.size());
+        worst_tile_err = std::max(worst_tile_err, diff);
+        if (!(diff < 1e-4f)) {
+            std::fprintf(stderr, "[FAIL] Multi-token tile mismatch on type %d (%s): diff=%.6e\n",
+                         ty, qf4_ggml_type_name(ty), diff);
+            return false;
+        }
+    }
+
+    // Verify grouped multi-token MoE prefill tiles (Stage 0 prefill_px256_ + Stage 1/2 nt=1,2,4,7 + IQ2_XS/IQ3_XXS!)
+    Qf4Dims d{};
+    d.hidden_size = 256;
+    d.moe_inter   = 256;
+    d.n_experts   = 4;
+    d.top_k       = 2;
+    const int M_moe = 21; // > 16 to exercise prefill Stage-0 parallel token packing + batch_m > 16 Stage-2 path!
+    const size_t g_bytes = (size_t)d.moe_inter   * qf4_ggml_row_bytes(17 /*IQ2_XS*/,  d.hidden_size);
+    const size_t u_bytes = (size_t)d.moe_inter   * qf4_ggml_row_bytes(17 /*IQ2_XS*/,  d.hidden_size);
+    const size_t d_bytes = (size_t)d.hidden_size * qf4_ggml_row_bytes(18 /*IQ3_XXS*/, d.moe_inter);
+    const size_t blob_bytes = g_bytes + u_bytes + d_bytes;
+
+    std::vector<uint8_t> exp_blobs((size_t)d.n_experts * blob_bytes, 0);
+    for (size_t i = 0; i < exp_blobs.size(); ++i) exp_blobs[i] = (uint8_t)(rng() & 0xFFu);
+    for (int e = 0; e < d.n_experts; ++e) {
+        uint8_t* ep = exp_blobs.data() + (size_t)e * blob_bytes;
+        for (int r = 0; r < d.moe_inter; ++r) {
+            auto* bg = reinterpret_cast<cm::block_iq2_xs*>(ep + (size_t)r * sizeof(cm::block_iq2_xs));
+            auto* bu = reinterpret_cast<cm::block_iq2_xs*>(ep + g_bytes + (size_t)r * sizeof(cm::block_iq2_xs));
+            bg->d = h_d; bu->d = h_d;
+            for (int q = 0; q < 32; ++q) { bg->qs[q] &= 0xFEFFu; bu->qs[q] &= 0xFEFFu; }
+        }
+        for (int r = 0; r < d.hidden_size; ++r) {
+            reinterpret_cast<cm::block_iq3_xxs*>(ep + g_bytes + u_bytes + (size_t)r * sizeof(cm::block_iq3_xxs))->d = h_d;
+        }
+    }
+
+    std::vector<Qf4MoETileTask> grouped_tiles(4), single_tiles;
+    const int counts[4] = {7, 4, 2, 1};
+    int cur_tok = 0;
+    for (int e = 0; e < 4; ++e) {
+        grouped_tiles[e] = Qf4MoETileTask{};
+        grouped_tiles[e].blob_idx = e;
+        grouped_tiles[e].n_toks   = counts[e];
+        for (int j = 0; j < counts[e]; ++j) {
+            int tid = (cur_tok * 3 + j) % M_moe;
+            float w = 0.15f + 0.1f * (float)j;
+            grouped_tiles[e].tok_idx[j] = tid;
+            grouped_tiles[e].tok_w[j]   = w;
+
+            Qf4MoETileTask st{};
+            st.blob_idx   = e;
+            st.n_toks     = 1;
+            st.tok_idx[0] = tid;
+            st.tok_w[0]   = w;
+            single_tiles.push_back(st);
+        }
+        cur_tok += counts[e];
+    }
+
+    std::vector<float> out_grouped((size_t)M_moe * d.hidden_size, 0.0f);
+    std::vector<float> out_single((size_t)M_moe * d.hidden_size, 0.0f);
+    qf4_moe_grouped_tiles_cuda(
+        d, X.data(), X_q8.data(), exp_blobs.data(), blob_bytes, nullptr,
+        grouped_tiles.data(), (int)grouped_tiles.size(), g_bytes, u_bytes,
+        17, 17, 18, out_grouped.data(), nullptr);
+    qf4_moe_grouped_tiles_cuda(
+        d, X.data(), X_q8.data(), exp_blobs.data(), blob_bytes, nullptr,
+        single_tiles.data(), (int)single_tiles.size(), g_bytes, u_bytes,
+        17, 17, 18, out_single.data(), nullptr);
+
+    float moe_diff = max_abs_diff(out_grouped.data(), out_single.data(), out_grouped.size());
+    CHECK_TRUE(moe_diff < 1e-4f, "Grouped multi-token MoE prefill tiles mismatch vs 1-token tiles");
+
+    std::printf("[PASS] Multi-Token 1x4/1x2/1x1 Prefill Tiling (18 types max_diff=%.2e, MoE grouped diff=%.2e)\n",
+                worst_tile_err, moe_diff);
+    return true;
+}
+
 int main() {
     std::printf("=== MinnieTheMoEcher Pure-CPU Backend Unit Tests ===\n");
     if (!test_runtime_and_cpuid()) return 1;
@@ -426,6 +598,7 @@ int main() {
     if (!test_all_k_and_iq_dots()) return 1;
     if (!test_qwen4_family_gdn_and_moe()) return 1;
     if (!test_nemotron_mamba2_and_deepseek_sinkhorn()) return 1;
+    if (!test_multi_token_prefill_tiling_and_moe()) return 1;
     std::printf("=== ALL PURE-CPU UNIT TESTS PASSED ===\n");
     return 0;
 }

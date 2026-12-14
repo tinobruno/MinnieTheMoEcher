@@ -404,8 +404,8 @@ if [[ -n "${DEB_PATH}" && -f "${DEB_PATH}" ]]; then
         fi
     done
     echo ""
-    echo "  Install on Ubuntu 24.04 / 24.10:"
-    echo "    sudo apt install -y \"${DEB_PATH}\""
+    echo "  Install / update locally on Ubuntu 24.04 / 24.10:"
+    echo "    sudo apt install -y --reinstall \"${DEB_PATH}\""
     echo "  Then launch 'MinnieTheMoEcher' from Ubuntu Apps or run: minnie (or minniemoe)"
 fi
 echo "=============================================================================="

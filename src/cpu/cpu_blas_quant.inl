@@ -31,6 +31,57 @@ static __forceinline float dot_int4_row_f32(const uint8_t* w_row, const __nv_bfl
     return sum;
 }
 
+static inline void dot_int4_row_multi_f32(
+    const uint8_t* __restrict__ w_row,
+    const __nv_bfloat16* __restrict__ s_row,
+    const float* __restrict__ x_base,
+    size_t x_stride,
+    int K,
+    int n_toks,
+    float* __restrict__ out_dots)
+{
+    const int nb = K / 32;
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i eight8 = _mm_set1_epi8(8);
+    int t = 0;
+    for (; t + 4 <= n_toks; t += 4) {
+        const float* x0 = x_base + (size_t)(t + 0) * x_stride;
+        const float* x1 = x_base + (size_t)(t + 1) * x_stride;
+        const float* x2 = x_base + (size_t)(t + 2) * x_stride;
+        const float* x3 = x_base + (size_t)(t + 3) * x_stride;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (int b = 0; b < nb; ++b) {
+            const __m256 vsc = _mm256_set1_ps(bf16_to_f32(s_row[b]));
+            const __m128i raw    = _mm_loadu_si128((const __m128i*)(w_row + (size_t)b * 16));
+            const __m128i lo     = _mm_sub_epi8(_mm_and_si128(raw, mask0f), eight8);
+            const __m128i hi     = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask0f), eight8);
+            const __m128i w0_15  = _mm_unpacklo_epi8(lo, hi);
+            const __m128i w16_31 = _mm_unpackhi_epi8(lo, hi);
+            const __m256 wf0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w0_15)), vsc);
+            const __m256 wf1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w0_15, 8))), vsc);
+            const __m256 wf2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w16_31)), vsc);
+            const __m256 wf3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w16_31, 8))), vsc);
+            const size_t boff = (size_t)b * 32;
+            a0 = _mm256_fmadd_ps(wf3, _mm256_loadu_ps(x0 + boff + 24), _mm256_fmadd_ps(wf2, _mm256_loadu_ps(x0 + boff + 16),
+                 _mm256_fmadd_ps(wf1, _mm256_loadu_ps(x0 + boff +  8), _mm256_fmadd_ps(wf0, _mm256_loadu_ps(x0 + boff +  0), a0))));
+            a1 = _mm256_fmadd_ps(wf3, _mm256_loadu_ps(x1 + boff + 24), _mm256_fmadd_ps(wf2, _mm256_loadu_ps(x1 + boff + 16),
+                 _mm256_fmadd_ps(wf1, _mm256_loadu_ps(x1 + boff +  8), _mm256_fmadd_ps(wf0, _mm256_loadu_ps(x1 + boff +  0), a1))));
+            a2 = _mm256_fmadd_ps(wf3, _mm256_loadu_ps(x2 + boff + 24), _mm256_fmadd_ps(wf2, _mm256_loadu_ps(x2 + boff + 16),
+                 _mm256_fmadd_ps(wf1, _mm256_loadu_ps(x2 + boff +  8), _mm256_fmadd_ps(wf0, _mm256_loadu_ps(x2 + boff +  0), a2))));
+            a3 = _mm256_fmadd_ps(wf3, _mm256_loadu_ps(x3 + boff + 24), _mm256_fmadd_ps(wf2, _mm256_loadu_ps(x3 + boff + 16),
+                 _mm256_fmadd_ps(wf1, _mm256_loadu_ps(x3 + boff +  8), _mm256_fmadd_ps(wf0, _mm256_loadu_ps(x3 + boff +  0), a3))));
+        }
+        out_dots[t + 0] = hsum256_ps(a0);
+        out_dots[t + 1] = hsum256_ps(a1);
+        out_dots[t + 2] = hsum256_ps(a2);
+        out_dots[t + 3] = hsum256_ps(a3);
+    }
+    for (; t < n_toks; ++t) {
+        out_dots[t] = dot_int4_row_f32(w_row, s_row, x_base + (size_t)t * x_stride, K);
+    }
+}
+
 static __forceinline float dot_int3_row_f32(const uint8_t* w_row, const __nv_bfloat16* s_row, const float* x, int K) {
     const int nb = K / 32;
     float sum = 0.0f;
@@ -110,10 +161,16 @@ void gemv_bf16_batch_cuda(float* out, const __nv_bfloat16* W, const __nv_bfloat1
         moecher_cpu::bf16_to_f32_vec_avx2((const uint16_t*)X + (size_t)m * K, X_f.data() + (size_t)m * K, K);
     }
     moecher_cpu::cpu_parallel_for_chunks(N, 32, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const uint16_t* wr = (const uint16_t*)W + (size_t)r * K;
-            for (int m = 0; m < M; ++m) {
-                out[(size_t)m * N + r] = moecher_cpu::dot_bf16_f32_avx2(wr, X_f.data() + (size_t)m * K, K);
+        float dots[32];
+        for (int m_blk = 0; m_blk < M; m_blk += 32) {
+            const int sub_m = std::min(32, M - m_blk);
+            const float* x_sub = X_f.data() + (size_t)m_blk * K;
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* wr = (const uint16_t*)W + (size_t)r * K;
+                moecher_cpu::dot_bf16_f32_multi_avx2(wr, x_sub, (size_t)K, K, sub_m, dots);
+                for (int m = 0; m < sub_m; ++m) {
+                    out[(size_t)(m_blk + m) * N + r] = dots[m];
+                }
             }
         }
     });
@@ -130,10 +187,16 @@ void gemv_bf16_out_bf16_batch_cuda(__nv_bfloat16* out, const __nv_bfloat16* W, c
         moecher_cpu::bf16_to_f32_vec_avx2((const uint16_t*)X + (size_t)m * K, X_f.data() + (size_t)m * K, K);
     }
     moecher_cpu::cpu_parallel_for_chunks(N, 32, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const uint16_t* wr = (const uint16_t*)W + (size_t)r * K;
-            for (int m = 0; m < M; ++m) {
-                out[(size_t)m * N + r] = moecher_cpu::f32_to_bf16(moecher_cpu::dot_bf16_f32_avx2(wr, X_f.data() + (size_t)m * K, K));
+        float dots[32];
+        for (int m_blk = 0; m_blk < M; m_blk += 32) {
+            const int sub_m = std::min(32, M - m_blk);
+            const float* x_sub = X_f.data() + (size_t)m_blk * K;
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* wr = (const uint16_t*)W + (size_t)r * K;
+                moecher_cpu::dot_bf16_f32_multi_avx2(wr, x_sub, (size_t)K, K, sub_m, dots);
+                for (int m = 0; m < sub_m; ++m) {
+                    out[(size_t)(m_blk + m) * N + r] = moecher_cpu::f32_to_bf16(dots[m]);
+                }
             }
         }
     });
@@ -166,21 +229,27 @@ static void cpu_ggml_bf16in_gemm(
             moecher_cpu::quantize_bf16_to_q8_1_row((const uint16_t*)X + (size_t)m * K, x_q8.data() + (size_t)m * nb, K);
         }
     });
-    const size_t rb = moecher_cpu::ggml_row_bytes_cpu(ty, K);
-    moecher_cpu::cpu_parallel_for_chunks(N, 32, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t* wr = (const uint8_t*)W + (size_t)r * rb;
-            for (int m = 0; m < M; ++m) {
-                float v = moecher_cpu::cpu_mmvq_row_dot_any(ty, wr, x_q8.data() + (size_t)m * nb, nullptr, K) * alpha;
+    if (out_f32 && !relu2) {
+        moecher_cpu::cpu_project_ggml_batchM(ty, W, nullptr, x_q8.data(), (float*)out, N, K, M, /*accum=*/residual, alpha);
+        return;
+    }
+    std::vector<float> tmp_y((size_t)M * (size_t)N);
+    moecher_cpu::cpu_project_ggml_batchM(ty, W, nullptr, x_q8.data(), tmp_y.data(), N, K, M, /*accum=*/false, alpha);
+    const size_t total = (size_t)M * (size_t)N;
+    moecher_cpu::cpu_parallel_for_chunks((int)total, 2048, [&](int i0, int i1) {
+        if (out_f32) {
+            float* of = (float*)out;
+            for (int i = i0; i < i1; ++i) {
+                float v = tmp_y[(size_t)i];
                 if (relu2) v = (v > 0.0f) ? (v * v) : 0.0f;
-                const size_t idx = (size_t)m * N + r;
-                if (out_f32) {
-                    float* of = (float*)out;
-                    of[idx] = residual ? (of[idx] + v) : v;
-                } else {
-                    __nv_bfloat16* ob = (__nv_bfloat16*)out;
-                    ob[idx] = moecher_cpu::f32_to_bf16(residual ? (ob[idx].to_float() + v) : v);
-                }
+                of[i] = residual ? (of[i] + v) : v;
+            }
+        } else {
+            __nv_bfloat16* ob = (__nv_bfloat16*)out;
+            for (int i = i0; i < i1; ++i) {
+                float v = tmp_y[(size_t)i];
+                if (relu2) v = (v > 0.0f) ? (v * v) : 0.0f;
+                ob[i] = moecher_cpu::f32_to_bf16(residual ? (ob[i].to_float() + v) : v);
             }
         }
     });
@@ -852,18 +921,24 @@ static void cpu_int4_gemm_impl(void* out, bool out_f32, bool residual, const __n
     for (int m = 0; m < M; ++m) moecher_cpu::bf16_to_f32_vec_avx2((const uint16_t*)A + (size_t)m * K, A_f.data() + (size_t)m * K, K);
     const int nb = K / 32;
     moecher_cpu::cpu_parallel_for_chunks(N, 32, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t* wr = weight + (size_t)r * (K / 2);
-            const __nv_bfloat16* sr = scale + (size_t)r * nb;
-            for (int m = 0; m < M; ++m) {
-                float v = moecher_cpu::dot_int4_row_f32(wr, sr, A_f.data() + (size_t)m * K, K);
-                size_t idx = (size_t)m * N + r;
-                if (out_f32) {
-                    float* of = (float*)out;
-                    of[idx] = residual ? (of[idx] + v) : v;
-                } else {
-                    __nv_bfloat16* ob = (__nv_bfloat16*)out;
-                    ob[idx] = moecher_cpu::f32_to_bf16(residual ? (ob[idx].to_float() + v) : v);
+        float dots[32];
+        for (int m_blk = 0; m_blk < M; m_blk += 32) {
+            const int sub_m = std::min(32, M - m_blk);
+            const float* x_sub = A_f.data() + (size_t)m_blk * K;
+            for (int r = r0; r < r1; ++r) {
+                const uint8_t* wr = weight + (size_t)r * (K / 2);
+                const __nv_bfloat16* sr = scale + (size_t)r * nb;
+                moecher_cpu::dot_int4_row_multi_f32(wr, sr, x_sub, (size_t)K, K, sub_m, dots);
+                for (int m = 0; m < sub_m; ++m) {
+                    const float v = dots[m];
+                    const size_t idx = (size_t)(m_blk + m) * N + r;
+                    if (out_f32) {
+                        float* of = (float*)out;
+                        of[idx] = residual ? (of[idx] + v) : v;
+                    } else {
+                        __nv_bfloat16* ob = (__nv_bfloat16*)out;
+                        ob[idx] = moecher_cpu::f32_to_bf16(residual ? (ob[idx].to_float() + v) : v);
+                    }
                 }
             }
         }

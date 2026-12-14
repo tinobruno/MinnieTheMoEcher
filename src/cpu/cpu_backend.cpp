@@ -242,6 +242,126 @@ static __forceinline float dot_bf16_f32_avx2(const uint16_t* __restrict__ w_bf16
     return s;
 }
 
+// 1x4 / 1x2 / 1x1 Multi-Token Register-Tiled FP32, BF16, and FP16 Row-Dot Kernels
+static inline void dot_f32_multi_avx2(
+    const float* __restrict__ w,
+    const float* __restrict__ x_base,
+    size_t x_stride,
+    int n,
+    int n_toks,
+    float* __restrict__ out_dots)
+{
+    int t = 0;
+    for (; t + 4 <= n_toks; t += 4) {
+        const float* x0 = x_base + (size_t)(t + 0) * x_stride;
+        const float* x1 = x_base + (size_t)(t + 1) * x_stride;
+        const float* x2 = x_base + (size_t)(t + 2) * x_stride;
+        const float* x3 = x_base + (size_t)(t + 3) * x_stride;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const __m256 w0 = _mm256_loadu_ps(w + i + 0);
+            const __m256 w1 = _mm256_loadu_ps(w + i + 8);
+            a0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x0 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + i + 0), a0));
+            a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x1 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + i + 0), a1));
+            a2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x2 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + i + 0), a2));
+            a3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x3 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + i + 0), a3));
+        }
+        float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
+        for (; i < n; ++i) {
+            const float wi = w[i];
+            s0 += wi * x0[i]; s1 += wi * x1[i]; s2 += wi * x2[i]; s3 += wi * x3[i];
+        }
+        out_dots[t + 0] = s0; out_dots[t + 1] = s1; out_dots[t + 2] = s2; out_dots[t + 3] = s3;
+    }
+    for (; t < n_toks; ++t) {
+        out_dots[t] = dot_f32_avx2(w, x_base + (size_t)t * x_stride, n);
+    }
+}
+
+static inline void dot_bf16_f32_multi_avx2(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x_base,
+    size_t x_stride,
+    int n,
+    int n_toks,
+    float* __restrict__ out_dots)
+{
+    int t = 0;
+    for (; t + 4 <= n_toks; t += 4) {
+        const float* x0 = x_base + (size_t)(t + 0) * x_stride;
+        const float* x1 = x_base + (size_t)(t + 1) * x_stride;
+        const float* x2 = x_base + (size_t)(t + 2) * x_stride;
+        const float* x3 = x_base + (size_t)(t + 3) * x_stride;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(w_bf16 + i + 0))), 16));
+            const __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(w_bf16 + i + 8))), 16));
+            a0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x0 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + i + 0), a0));
+            a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x1 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + i + 0), a1));
+            a2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x2 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + i + 0), a2));
+            a3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x3 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + i + 0), a3));
+        }
+        float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
+        for (; i < n; ++i) {
+            const float wi = u16_bf16_to_f32(w_bf16[i]);
+            s0 += wi * x0[i]; s1 += wi * x1[i]; s2 += wi * x2[i]; s3 += wi * x3[i];
+        }
+        out_dots[t + 0] = s0; out_dots[t + 1] = s1; out_dots[t + 2] = s2; out_dots[t + 3] = s3;
+    }
+    for (; t < n_toks; ++t) {
+        out_dots[t] = dot_bf16_f32_avx2(w_bf16, x_base + (size_t)t * x_stride, n);
+    }
+}
+
+static inline void dot_f16_f32_multi_avx2(
+    const uint16_t* __restrict__ w_f16,
+    const float* __restrict__ x_base,
+    size_t x_stride,
+    int n,
+    int n_toks,
+    float* __restrict__ out_dots)
+{
+    int t = 0;
+    for (; t + 4 <= n_toks; t += 4) {
+        const float* x0 = x_base + (size_t)(t + 0) * x_stride;
+        const float* x1 = x_base + (size_t)(t + 1) * x_stride;
+        const float* x2 = x_base + (size_t)(t + 2) * x_stride;
+        const float* x3 = x_base + (size_t)(t + 3) * x_stride;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w_f16 + i + 0)));
+            const __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w_f16 + i + 8)));
+            a0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x0 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + i + 0), a0));
+            a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x1 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + i + 0), a1));
+            a2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x2 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + i + 0), a2));
+            a3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x3 + i + 8), _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + i + 0), a3));
+        }
+        float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
+        for (; i < n; ++i) {
+            const float wi = cpu_fp16_to_fp32(w_f16[i]);
+            s0 += wi * x0[i]; s1 += wi * x1[i]; s2 += wi * x2[i]; s3 += wi * x3[i];
+        }
+        out_dots[t + 0] = s0; out_dots[t + 1] = s1; out_dots[t + 2] = s2; out_dots[t + 3] = s3;
+    }
+    for (; t < n_toks; ++t) {
+        const float* xt = x_base + (size_t)t * x_stride;
+        __m256 acc = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            acc = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w_f16 + i))), _mm256_loadu_ps(xt + i), acc);
+        }
+        float s = hsum256_ps(acc);
+        for (; i < n; ++i) s += cpu_fp16_to_fp32(w_f16[i]) * xt[i];
+        out_dots[t] = s;
+    }
+}
+
 static __forceinline float dot_bf16_bf16_avx2(const uint16_t* __restrict__ a_bf16, const uint16_t* __restrict__ b_bf16, int n) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
@@ -746,6 +866,31 @@ static inline void cpu_project_ggml_batchM(
     const size_t rb = ggml_row_bytes_cpu(w_type, K);
     if (rb == 0) return;
 
+    // Fast Path A: Dense F32 / BF16 / F16 weights with 1x4 register-tiled FMA + L2 M-blocking
+    if (X_f32 && (w_type == 0 || w_type == 30 || w_type == 1)) {
+        const int grain = (N >= 4096) ? 64 : ((N >= 256) ? 16 : 4);
+        cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
+            float dots[32];
+            for (int m_blk = 0; m_blk < M; m_blk += 32) {
+                const int sub_m = std::min(32, M - m_blk);
+                const float* x_sub = X_f32 + (size_t)m_blk * K;
+                for (int r = r0; r < r1; ++r) {
+                    const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
+                    if (r + 2 < r1) _mm_prefetch((const char*)(w_row + 2 * rb), _MM_HINT_T0);
+                    if (w_type == 0)       dot_f32_multi_avx2((const float*)w_row, x_sub, (size_t)K, K, sub_m, dots);
+                    else if (w_type == 30) dot_bf16_f32_multi_avx2((const uint16_t*)w_row, x_sub, (size_t)K, K, sub_m, dots);
+                    else                   dot_f16_f32_multi_avx2((const uint16_t*)w_row, x_sub, (size_t)K, K, sub_m, dots);
+                    for (int m = 0; m < sub_m; ++m) {
+                        const float v = dots[m] * alpha;
+                        if (accum) Y[(size_t)(m_blk + m) * N + r] += v;
+                        else       Y[(size_t)(m_blk + m) * N + r]  = v;
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     const int x_blks = K / 32;
     std::vector<block_q8_1> local_q8;
     const block_q8_1* X_q8 = X_q8_in;
@@ -783,14 +928,19 @@ static inline void cpu_project_ggml_batchM(
         }
         const int grain = (N >= 4096) ? 64 : ((N >= 512) ? 16 : 8);
         cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
-            std::vector<float> dots((size_t)M);
-            for (int r = r0; r < r1; ++r) {
-                const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
-                moecher::cpu_moe::cpu_mmvq_row_dot_multi_avx512(w_type, w_row, px_ptrs.data(), rx_ptrs.data(), K, M, dots.data());
-                for (int m = 0; m < M; ++m) {
-                    float v = dots[m] * alpha;
-                    if (accum) Y[(size_t)m * N + r] += v;
-                    else       Y[(size_t)m * N + r]  = v;
+            float dots[32];
+            for (int m_blk = 0; m_blk < M; m_blk += 32) {
+                const int sub_m = std::min(32, M - m_blk);
+                for (int r = r0; r < r1; ++r) {
+                    const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
+                    if (r + 2 < r1) _mm_prefetch((const char*)(w_row + 2 * rb), _MM_HINT_T0);
+                    moecher::cpu_moe::cpu_mmvq_row_dot_multi_avx512(
+                        w_type, w_row, px_ptrs.data() + m_blk, rx_ptrs.data() + m_blk, K, sub_m, dots);
+                    for (int m = 0; m < sub_m; ++m) {
+                        const float v = dots[m] * alpha;
+                        if (accum) Y[(size_t)(m_blk + m) * N + r] += v;
+                        else       Y[(size_t)(m_blk + m) * N + r]  = v;
+                    }
                 }
             }
         });
@@ -798,7 +948,69 @@ static inline void cpu_project_ggml_batchM(
     }
 #endif
 
-    // AVX2 + FMA + F16C multithreaded path (reuses each weight row across up to 8 tokens in L1 cache!)
+    // Fast Path C: 256-bit AVX-VNNI ({vex} vpdpbusd) & AVX2 1x4/1x2/1x1 Multi-Token Tiled Path
+    // Covers all 16 quantized GGML/GSQ formats with pre-packed Q8_1 activations + L2 32-token M-blocking!
+    const bool need_256_q = (w_type == 10 || w_type == 11 || w_type == 12 || w_type == 13 || w_type == 14 ||
+                             w_type == 16 || w_type == 17 || w_type == 18 || w_type == 21 || w_type == 22 ||
+                             w_type == 23 || w_type == 29);
+    const bool need_64_q  = (w_type == 42);
+    const bool can_tiled_256 = (X_q8 != nullptr) && ((K % 32) == 0) &&
+                               (!need_256_q || (K % 256) == 0) && (!need_64_q || (K % 64) == 0) &&
+                               (w_type == 2  || w_type == 8  || w_type == 10 || w_type == 11 ||
+                                w_type == 12 || w_type == 13 || w_type == 14 || w_type == 16 ||
+                                w_type == 17 || w_type == 18 || w_type == 20 || w_type == 21 ||
+                                w_type == 22 || w_type == 23 || w_type == 29 || w_type == 42);
+    if (can_tiled_256) {
+        moecher::cpu_moe::CpuPackedQ8Arena arena;
+        arena.prepare(M, x_blks);
+        const bool use_vnni = CpuMoEExpertPool::instance().has_avx_vnni();
+        cpu_parallel_for_chunks(M, 4, [&](int m0, int m1) {
+            for (int m = m0; m < m1; ++m) {
+                const size_t off = (size_t)m * (size_t)x_blks;
+#if MOECHER_ENABLE_AVXVNNI_DISPATCH
+                if (use_vnni) {
+                    moecher::cpu_moe::pack_q8_vec_avxvnni(X_q8 + off, K, arena.blk_base + off);
+                } else
+#endif
+                {
+                    moecher::cpu_moe::pack_q8_vec_avx2(X_q8 + off, K, arena.blk_base + off);
+                }
+            }
+        });
+
+        std::vector<const block_q8_1*> rx_ptrs((size_t)M);
+        for (int m = 0; m < M; ++m) rx_ptrs[m] = X_q8 + (size_t)m * x_blks;
+
+        const int grain = (N >= 16384) ? 128 : ((N >= 2048) ? 32 : ((N >= 256) ? 16 : 8));
+        cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
+            float dots[32];
+            for (int m_blk = 0; m_blk < M; m_blk += 32) {
+                const int sub_m = std::min(32, M - m_blk);
+                for (int r = r0; r < r1; ++r) {
+                    const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
+                    if (r + 2 < r1) _mm_prefetch((const char*)(w_row + 2 * rb), _MM_HINT_T0);
+#if MOECHER_ENABLE_AVXVNNI_DISPATCH
+                    if (use_vnni) {
+                        moecher::cpu_moe::cpu_mmvq_row_dot_multi_avxvnni(
+                            w_type, w_row, arena.views.data() + m_blk, rx_ptrs.data() + m_blk, K, sub_m, dots);
+                    } else
+#endif
+                    {
+                        moecher::cpu_moe::cpu_mmvq_row_dot_multi_avx2(
+                            w_type, w_row, arena.views.data() + m_blk, rx_ptrs.data() + m_blk, K, sub_m, dots);
+                    }
+                    for (int m = 0; m < sub_m; ++m) {
+                        const float v = dots[m] * alpha;
+                        if (accum) Y[(size_t)(m_blk + m) * N + r] += v;
+                        else       Y[(size_t)(m_blk + m) * N + r]  = v;
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    // Fallback path for uncommon formats (Q4_1, Q5_0, Q5_1, IQ1_S, Q1_0) or unaligned K
     const int grain = (N >= 16384) ? 128 : ((N >= 2048) ? 32 : ((N >= 256) ? 16 : 8));
     cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
         for (int r = r0; r < r1; ++r) {
@@ -1060,19 +1272,22 @@ cublasStatus_t cpu_gemm_ex(
         const int grain = (m >= 2048) ? 32 : ((m >= 256) ? 16 : 8);
         const bool par = ((int64_t)m * n * k >= 65536);
         auto worker = [&](int i0, int i1) {
-            for (int i = i0; i < i1; ++i) {
-                for (int j = 0; j < n; ++j) {
-                    const float* bj = B_f.data() + (size_t)j * k;
-                    float dot = 0.0f;
+            float dots[32];
+            for (int j_blk = 0; j_blk < n; j_blk += 32) {
+                const int sub_n = std::min(32, n - j_blk);
+                const float* b_sub = B_f.data() + (size_t)j_blk * k;
+                for (int i = i0; i < i1; ++i) {
                     if (Atype == CUDA_R_32F) {
-                        dot = moecher_cpu::dot_f32_avx2((const float*)A + (size_t)i * lda, bj, k);
+                        moecher_cpu::dot_f32_multi_avx2((const float*)A + (size_t)i * lda, b_sub, (size_t)k, k, sub_n, dots);
                     } else {
-                        dot = moecher_cpu::dot_bf16_f32_avx2((const uint16_t*)A + (size_t)i * lda, bj, k);
+                        moecher_cpu::dot_bf16_f32_multi_avx2((const uint16_t*)A + (size_t)i * lda, b_sub, (size_t)k, k, sub_n, dots);
                     }
-                    const size_t c_idx = (size_t)i + (size_t)j * ldc;
-                    float res = alpha_f * dot;
-                    if (beta_f != 0.0f) res += beta_f * cpu_read_gemm_elem(C, Ctype, c_idx);
-                    cpu_write_gemm_elem(C, Ctype, c_idx, res);
+                    for (int jj = 0; jj < sub_n; ++jj) {
+                        const size_t c_idx = (size_t)i + (size_t)(j_blk + jj) * ldc;
+                        float res = alpha_f * dots[jj];
+                        if (beta_f != 0.0f) res += beta_f * cpu_read_gemm_elem(C, Ctype, c_idx);
+                        cpu_write_gemm_elem(C, Ctype, c_idx, res);
+                    }
                 }
             }
         };
@@ -1115,15 +1330,19 @@ cublasStatus_t cpu_gemm_ex(
 
     const bool par = ((int64_t)m * n * k >= 65536);
     auto worker = [&](int i0, int i1) {
-        for (int i = i0; i < i1; ++i) {
-            const float* ai = A_pack.data() + (size_t)i * k;
-            for (int j = 0; j < n; ++j) {
-                const float* bj = B_pack.data() + (size_t)j * k;
-                const float dot = moecher_cpu::dot_f32_avx2(ai, bj, k);
-                const size_t c_idx = (size_t)i + (size_t)j * ldc;
-                float res = alpha_f * dot;
-                if (beta_f != 0.0f) res += beta_f * cpu_read_gemm_elem(C, Ctype, c_idx);
-                cpu_write_gemm_elem(C, Ctype, c_idx, res);
+        float dots[32];
+        for (int j_blk = 0; j_blk < n; j_blk += 32) {
+            const int sub_n = std::min(32, n - j_blk);
+            const float* b_sub = B_pack.data() + (size_t)j_blk * k;
+            for (int i = i0; i < i1; ++i) {
+                const float* ai = A_pack.data() + (size_t)i * k;
+                moecher_cpu::dot_f32_multi_avx2(ai, b_sub, (size_t)k, k, sub_n, dots);
+                for (int jj = 0; jj < sub_n; ++jj) {
+                    const size_t c_idx = (size_t)i + (size_t)(j_blk + jj) * ldc;
+                    float res = alpha_f * dots[jj];
+                    if (beta_f != 0.0f) res += beta_f * cpu_read_gemm_elem(C, Ctype, c_idx);
+                    cpu_write_gemm_elem(C, Ctype, c_idx, res);
+                }
             }
         }
     };

@@ -215,22 +215,23 @@ void qf4_project_cuda(
 static inline void qf4_bf16_gemm_cpu(const uint16_t* W_bf16, const float* X_f32, float* Y_f32, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0 || !W_bf16 || !X_f32 || !Y_f32) return;
     const int grain = (N >= 1024) ? 32 : ((N >= 128) ? 16 : 4);
-    if ((int64_t)M * N * K >= 65536) {
-        moecher_cpu::cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
+    auto run_range = [&](int r0, int r1) {
+        float dots[32];
+        for (int m_blk = 0; m_blk < M; m_blk += 32) {
+            const int sub_m = std::min(32, M - m_blk);
+            const float* x_sub = X_f32 + (size_t)m_blk * K;
             for (int r = r0; r < r1; ++r) {
-                const uint16_t* wr = W_bf16 + (size_t)r * K;
-                for (int m = 0; m < M; ++m) {
-                    Y_f32[(size_t)m * N + r] = moecher_cpu::dot_bf16_f32_avx2(wr, X_f32 + (size_t)m * K, K);
+                moecher_cpu::dot_bf16_f32_multi_avx2(W_bf16 + (size_t)r * K, x_sub, (size_t)K, K, sub_m, dots);
+                for (int m = 0; m < sub_m; ++m) {
+                    Y_f32[(size_t)(m_blk + m) * N + r] = dots[m];
                 }
             }
-        });
-    } else {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = X_f32 + (size_t)m * K;
-            for (int r = 0; r < N; ++r) {
-                Y_f32[(size_t)m * N + r] = moecher_cpu::dot_bf16_f32_avx2(W_bf16 + (size_t)r * K, xm, K);
-            }
         }
+    };
+    if ((int64_t)M * N * K >= 65536) {
+        moecher_cpu::cpu_parallel_for_chunks(N, grain, run_range);
+    } else {
+        run_range(0, N);
     }
 }
 
