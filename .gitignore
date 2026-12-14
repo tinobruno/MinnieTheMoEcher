@@ -2,6 +2,8 @@
 build/
 build_baseline/
 build_amd/
+build_x86/
+build_cpu/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
@@ -60,6 +62,7 @@ test_*
 !tests/manual/test_*.py
 !tests/test_fluid_simulation_e2e.py
 !tests/test_metal.cpp
+!tests/test_cpu.cpp
 !tests/test_security_sandboxing.cpp
 !tests/test_nemotron_ssm.cu
 print_curl_*

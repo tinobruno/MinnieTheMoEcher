@@ -405,7 +405,7 @@
                 } else {
                     matmul_proj_batch(buf_up_batch_, buf_hidden2_batch_, lw.w_in_z, lw.w_in_z_scale, 6144, dim);
                 }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
                 deltanet_in_proj_ab_batch_cuda(buf_linear_a_batch_.bf16(), buf_linear_b_batch_.bf16(),
                                                lw.w_in_a.bf16(), lw.w_in_b.bf16(), buf_hidden2_batch_.bf16(),
                                                48, dim, M, main_stream_);
@@ -1071,7 +1071,7 @@
     }
 
     void init_batch_cuda_graphs() {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         for (int m = 0; m <= 8; ++m) batch_graph_captured_[m] = false;
         return;
 #endif

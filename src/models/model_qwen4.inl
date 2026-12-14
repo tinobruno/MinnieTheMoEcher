@@ -1083,7 +1083,7 @@ bool load_qwen4_exp(
     }
 #endif
     const size_t max_unpinned_cap = 10240ULL * 1024 * 1024; // 10.00 GiB Unpinned RAM
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
     // Unified Memory: L1 VRAM and host RAM share the same physical memory pool.
     size_t pinned_budget   = 0;
     size_t unpinned_budget = 0;
@@ -1420,8 +1420,8 @@ bool load_qwen4_exp(
     if (st.num_gpus > 1) CUDA_CHECK(cudaSetDevice(0));
     st.lru_clock = (uint64_t)TARGET_LRU_SLOTS * 16;
     st.all_layers_zero_sync = (total_zero_sync_layers == n_layers);
-#if defined(USE_AMD)
-    // On Windows WDDM AMD HIP, direct NonBlocking stream dispatch beats 650-node hipGraphLaunch CPU replay;
+#if defined(USE_AMD) || defined(USE_CPU)
+    // On Windows WDDM AMD HIP (and pure CPU), direct NonBlocking stream dispatch beats 650-node graph replay;
     // allow opting into HIP Graph via MOECHER_QWEN4_GRAPH=1.
     st.decode_graphs_disabled = true;
     if (const char* en_gr = std::getenv("MOECHER_QWEN4_GRAPH")) {

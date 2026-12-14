@@ -475,7 +475,7 @@ public:
     }
 
     void init_cuda_graph(cudaStream_t stream = nullptr) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         graph_captured_ = false;
         for (int k = 0; k <= 8; ++k) draft_k_graph_captured_[k] = false;
         return;
@@ -1068,7 +1068,7 @@ public:
         *h_draft_pos_ = position;
         CUDA_CHECK(cudaMemcpyAsync(buf_mtp_input_pos_.i32(), h_draft_pos_, sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         qwen_gqa_decode_gated_cuda(
             buf_mtp_attn_out_.bf16(), buf_mtp_q_.bf16(), buf_mtp_k_.bf16(), buf_mtp_v_.bf16(),
             mtp_layer_q_norm_w_.bf16(), mtp_layer_k_norm_w_.bf16(),
@@ -1269,7 +1269,7 @@ public:
         *h_draft_pos_ = position;
         CUDA_CHECK(cudaMemcpyAsync(buf_mtp_input_pos_.i32(), h_draft_pos_, sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
         qwen_gqa_decode_gated_cuda(
             buf_mtp_attn_out_.bf16(), buf_mtp_q_.bf16(), buf_mtp_k_.bf16(), buf_mtp_v_.bf16(),
             mtp_layer_q_norm_w_.bf16(), mtp_layer_k_norm_w_.bf16(),

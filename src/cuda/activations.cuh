@@ -1,7 +1,9 @@
 #pragma once
 // activations.cuh — CUDA kernel declarations for moecher
 
-#if defined(__APPLE__)
+#if defined(USE_CPU)
+#include "cpu/cpu_backend.h"
+#elif defined(__APPLE__)
 #include "metal/metal_backend.h"
 #else
 #include <cuda_runtime.h>
@@ -740,7 +742,7 @@ void gemv_bf16_batch_cuda(
     int N, int K, int M,
     cudaStream_t stream = 0);
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
 void deltanet_in_proj_ab_batch_cuda(
     __nv_bfloat16* out_a,
     __nv_bfloat16* out_b,
@@ -1121,7 +1123,7 @@ void gqa_attention_decode_cuda(
     cudaStream_t stream = 0);
 
 // ── Qwen 3.8 Gated GQA Attention Decode (with QK Norm + Gate) ────────────────
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
 void qwen_gqa_decode_gated_cuda(
     __nv_bfloat16* out,             // [n_q_heads * head_dim] (6144)
     const __nv_bfloat16* q_and_gate,// [2 * n_q_heads * head_dim] (12288)

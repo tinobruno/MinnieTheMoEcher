@@ -1,11 +1,17 @@
 cmake_minimum_required(VERSION 3.18)
 
+option(USE_CPU "Build standalone pure-CPU x86_64 AVX2/AVX-512 (or SIMDe) backend without GPU dependencies" OFF)
+
 if(NOT APPLE)
     option(USE_AMD "Build with standalone static-linked AMD RDNA/CDNA HIP backend modules" OFF)
     option(PORTABLE_RELEASE "Use portable x86_64 AVX2/FMA/F16C ISA instead of -march=native for redistributable binaries" OFF)
 else()
     set(USE_AMD OFF)
-    set(PORTABLE_RELEASE OFF)
+    option(PORTABLE_RELEASE "Use portable x86_64 AVX2/FMA/F16C ISA instead of -march=native for redistributable binaries" OFF)
+endif()
+
+if(USE_CPU)
+    set(USE_AMD OFF)
 endif()
 
 if(PORTABLE_RELEASE)
@@ -14,7 +20,49 @@ else()
     set(MOECHER_LINUX_CPU_FLAGS "-march=native")
 endif()
 
-if(APPLE)
+if(USE_CPU)
+    project(moecher LANGUAGES CXX)
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+    set(_MOECHER_TARGET_X86 OFF)
+    if(CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+        set(_MOECHER_TARGET_X86 ON)
+    elseif(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i686")
+        set(_MOECHER_TARGET_X86 ON)
+    endif()
+
+    if(MSVC)
+        add_compile_definitions(
+            NOMINMAX
+            WIN32_LEAN_AND_MEAN
+            _CRT_SECURE_NO_WARNINGS
+            CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_HEADER_MAX_LENGTH=1048576
+            CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=1048576
+            USE_CPU
+        )
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2 /utf-8 /EHsc /bigobj")
+    else()
+        add_compile_definitions(
+            CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_PAYLOAD_MAX_LENGTH=67108864
+            CPPHTTPLIB_HEADER_MAX_LENGTH=1048576
+            CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=1048576
+            USE_CPU
+        )
+        if(_MOECHER_TARGET_X86)
+            if(APPLE OR PORTABLE_RELEASE)
+                set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -mavx2 -mfma -mf16c -funroll-loops")
+            else()
+                set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 ${MOECHER_LINUX_CPU_FLAGS} -funroll-loops")
+            endif()
+        else()
+            set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -funroll-loops")
+        endif()
+    endif()
+elseif(APPLE)
     project(moecher LANGUAGES CXX OBJCXX)
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -130,7 +178,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(httplib nlohmann_json)
 
 # ── Find CUDA libraries (NVIDIA CUDA builds only) ───────────────────────────────
-if(NOT APPLE AND NOT USE_AMD)
+if(NOT APPLE AND NOT USE_AMD AND NOT USE_CPU)
     find_package(CUDAToolkit REQUIRED)
 endif()
 
@@ -235,7 +283,23 @@ if(USE_AMD)
 endif()
 
 # ── Main executable ────────────────────────────────────────────────────────────
-if(APPLE)
+if(USE_CPU)
+    set(MOECHER_SOURCES
+        src/main.cpp
+        src/server.cpp
+        src/logging.cpp
+        src/agentic.cpp
+        src/audit_v2.cpp
+        src/web_ui.cpp
+        src/tokenizer.cpp
+        src/multimodal.cpp
+        src/zdb.cpp
+        src/cpu/cpu_backend.cpp
+    )
+    if(WIN32)
+        list(APPEND MOECHER_SOURCES src/moecher.rc)
+    endif()
+elseif(APPLE)
     set(MOECHER_SOURCES
         src/main.cpp
         src/server.cpp
@@ -286,14 +350,37 @@ endif()
 
 add_executable(moecher ${MOECHER_SOURCES})
 
-if(NOT APPLE AND NOT USE_AMD)
+if(NOT APPLE AND NOT USE_AMD AND NOT USE_CPU)
     set_target_properties(moecher PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
         POSITION_INDEPENDENT_CODE ON
     )
 endif()
 
-if(APPLE)
+if(USE_CPU)
+    target_link_libraries(moecher PRIVATE
+        httplib::httplib
+        nlohmann_json::nlohmann_json
+    )
+    if(WIN32)
+        target_link_libraries(moecher PRIVATE
+            ws2_32
+            crypt32
+            winmm
+            winhttp
+            wininet
+        )
+    elseif(APPLE)
+        target_link_libraries(moecher PRIVATE
+            pthread
+        )
+    else()
+        target_link_libraries(moecher PRIVATE
+            pthread
+            dl
+        )
+    endif()
+elseif(APPLE)
     target_link_libraries(moecher PRIVATE
         "-framework Metal"
         "-framework MetalPerformanceShaders"
@@ -363,6 +450,12 @@ if(USE_AMD)
         src/cuda
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
+elseif(USE_CPU)
+    target_include_directories(moecher PRIVATE
+        src/cuda
+        src/cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
 else()
     target_include_directories(moecher PRIVATE
         src/cuda
@@ -371,7 +464,26 @@ else()
     )
 endif()
 
-if(APPLE)
+if(USE_CPU)
+    add_executable(test_cpu
+        tests/test_cpu.cpp
+        src/cpu/cpu_backend.cpp
+    )
+    target_link_libraries(test_cpu PRIVATE
+        nlohmann_json::nlohmann_json
+    )
+    if(NOT WIN32)
+        target_link_libraries(test_cpu PRIVATE pthread)
+        if(NOT APPLE)
+            target_link_libraries(test_cpu PRIVATE dl)
+        endif()
+    endif()
+    target_include_directories(test_cpu PRIVATE
+        src/cuda
+        src/cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+elseif(APPLE)
     add_executable(test_metal
         tests/test_metal.cpp
         src/metal/metal_backend.mm
@@ -391,7 +503,7 @@ if(APPLE)
     )
 endif()
 
-if(NOT APPLE AND NOT USE_AMD)
+if(NOT APPLE AND NOT USE_AMD AND NOT USE_CPU)
     add_executable(test_nemotron_ssm
         tests/test_nemotron_ssm.cu
     )

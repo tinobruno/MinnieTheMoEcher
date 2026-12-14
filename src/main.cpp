@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
     std::string imatrix_dataset = "";
     std::string imatrix_out = "";
     int imatrix_max_tokens = -1;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(USE_CPU)
     bool enable_pld = true;
     int pld_draft_tokens = 4;
     bool enable_mtp = true;
