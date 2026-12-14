@@ -2,6 +2,7 @@
 
 #include "cpu_backend.h"
 #include "cpu_moe_experts.hpp"
+#include "igpu/x86_igpu.hpp"
 #include "activations.cuh"
 #include "vision_kernels.cuh"
 #include "qwen4_kernels.cuh"
@@ -866,28 +867,45 @@ static inline void cpu_project_ggml_batchM(
     const size_t rb = ggml_row_bytes_cpu(w_type, K);
     if (rb == 0) return;
 
-    // Fast Path A: Dense F32 / BF16 / F16 weights with 1x4 register-tiled FMA + L2 M-blocking
+    auto& igpu = moecher::x86_igpu::X86IntegratedGpu::instance();
+    int n_igpu = igpu.plan_split_rows(w_type, M, N, K);
+
+    // Fast Path A: Dense F32 / BF16 / F16 weights with 1x4 register-tiled FMA + L2 M-blocking (+ optional async iGPU split)
     if (X_f32 && (w_type == 0 || w_type == 30 || w_type == 1)) {
-        const int grain = (N >= 4096) ? 64 : ((N >= 256) ? 16 : 4);
-        cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
-            float dots[32];
-            for (int m_blk = 0; m_blk < M; m_blk += 32) {
-                const int sub_m = std::min(32, M - m_blk);
-                const float* x_sub = X_f32 + (size_t)m_blk * K;
-                for (int r = r0; r < r1; ++r) {
-                    const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
-                    if (r + 2 < r1) _mm_prefetch((const char*)(w_row + 2 * rb), _MM_HINT_T0);
-                    if (w_type == 0)       dot_f32_multi_avx2((const float*)w_row, x_sub, (size_t)K, K, sub_m, dots);
-                    else if (w_type == 30) dot_bf16_f32_multi_avx2((const uint16_t*)w_row, x_sub, (size_t)K, K, sub_m, dots);
-                    else                   dot_f16_f32_multi_avx2((const uint16_t*)w_row, x_sub, (size_t)K, K, sub_m, dots);
-                    for (int m = 0; m < sub_m; ++m) {
-                        const float v = dots[m] * alpha;
-                        if (accum) Y[(size_t)(m_blk + m) * N + r] += v;
-                        else       Y[(size_t)(m_blk + m) * N + r]  = v;
+        std::unique_lock<std::mutex> igpu_lk;
+        if (n_igpu > 0) {
+            if (!igpu.submit_project_rows_async(igpu_lk, w_type, W, 0, n_igpu, rb, X_f32, nullptr, M, K)) {
+                n_igpu = 0;
+            }
+        }
+        const int N_cpu = N - n_igpu;
+        if (N_cpu > 0) {
+            const int grain = (N_cpu >= 4096) ? 64 : ((N_cpu >= 256) ? 16 : 4);
+            cpu_parallel_for_chunks(N_cpu, grain, [&](int rel0, int rel1) {
+                const int r0 = n_igpu + rel0;
+                const int r1 = n_igpu + rel1;
+                float dots[32];
+                for (int m_blk = 0; m_blk < M; m_blk += 32) {
+                    const int sub_m = std::min(32, M - m_blk);
+                    const float* x_sub = X_f32 + (size_t)m_blk * K;
+                    for (int r = r0; r < r1; ++r) {
+                        const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
+                        if (r + 2 < r1) _mm_prefetch((const char*)(w_row + 2 * rb), _MM_HINT_T0);
+                        if (w_type == 0)       dot_f32_multi_avx2((const float*)w_row, x_sub, (size_t)K, K, sub_m, dots);
+                        else if (w_type == 30) dot_bf16_f32_multi_avx2((const uint16_t*)w_row, x_sub, (size_t)K, K, sub_m, dots);
+                        else                   dot_f16_f32_multi_avx2((const uint16_t*)w_row, x_sub, (size_t)K, K, sub_m, dots);
+                        for (int m = 0; m < sub_m; ++m) {
+                            const float v = dots[m] * alpha;
+                            if (accum) Y[(size_t)(m_blk + m) * N + r] += v;
+                            else       Y[(size_t)(m_blk + m) * N + r]  = v;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+        if (n_igpu > 0) {
+            igpu.wait_and_commit_rows(igpu_lk, Y, 0, n_igpu, N, M, accum, alpha);
+        }
         return;
     }
 
@@ -904,6 +922,22 @@ static inline void cpu_project_ggml_batchM(
         X_q8 = local_q8.data();
     }
 
+    // Launch iGPU slice [0 .. n_igpu) immediately so EU hardware runs in parallel with CPU Q8 VNNI packing & [n_igpu .. N) rows
+    std::unique_lock<std::mutex> igpu_lk;
+    if (n_igpu > 0) {
+        if (!X_q8 || !igpu.submit_project_rows_async(igpu_lk, w_type, W, 0, n_igpu, rb, X_f32, X_q8, M, K)) {
+            n_igpu = 0;
+        }
+    }
+    const int N_cpu = N - n_igpu;
+    if (N_cpu <= 0) {
+        if (n_igpu > 0) {
+            igpu.wait_and_commit_rows(igpu_lk, Y, 0, n_igpu, N, M, accum, alpha);
+        }
+        return;
+    }
+
+    bool cpu_done = false;
 #if MOECHER_ENABLE_AVX512_VNNI
     const bool need_256_avx512 = (w_type == 12 || w_type == 17 || w_type == 18 || w_type == 21 ||
                                   w_type == 22 || w_type == 23 || w_type == 29);
@@ -926,8 +960,10 @@ static inline void cpu_project_ggml_batchM(
             px_ptrs[m] = &packed[m];
             rx_ptrs[m] = X_q8 + (size_t)m * x_blks;
         }
-        const int grain = (N >= 4096) ? 64 : ((N >= 512) ? 16 : 8);
-        cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
+        const int grain = (N_cpu >= 4096) ? 64 : ((N_cpu >= 512) ? 16 : 8);
+        cpu_parallel_for_chunks(N_cpu, grain, [&](int rel0, int rel1) {
+            const int r0 = n_igpu + rel0;
+            const int r1 = n_igpu + rel1;
             float dots[32];
             for (int m_blk = 0; m_blk < M; m_blk += 32) {
                 const int sub_m = std::min(32, M - m_blk);
@@ -944,7 +980,7 @@ static inline void cpu_project_ggml_batchM(
                 }
             }
         });
-        return;
+        cpu_done = true;
     }
 #endif
 
@@ -954,7 +990,7 @@ static inline void cpu_project_ggml_batchM(
                              w_type == 16 || w_type == 17 || w_type == 18 || w_type == 21 || w_type == 22 ||
                              w_type == 23 || w_type == 29);
     const bool need_64_q  = (w_type == 42);
-    const bool can_tiled_256 = (X_q8 != nullptr) && ((K % 32) == 0) &&
+    const bool can_tiled_256 = !cpu_done && (X_q8 != nullptr) && ((K % 32) == 0) &&
                                (!need_256_q || (K % 256) == 0) && (!need_64_q || (K % 64) == 0) &&
                                (w_type == 2  || w_type == 8  || w_type == 10 || w_type == 11 ||
                                 w_type == 12 || w_type == 13 || w_type == 14 || w_type == 16 ||
@@ -981,8 +1017,10 @@ static inline void cpu_project_ggml_batchM(
         std::vector<const block_q8_1*> rx_ptrs((size_t)M);
         for (int m = 0; m < M; ++m) rx_ptrs[m] = X_q8 + (size_t)m * x_blks;
 
-        const int grain = (N >= 16384) ? 128 : ((N >= 2048) ? 32 : ((N >= 256) ? 16 : 8));
-        cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
+        const int grain = (N_cpu >= 16384) ? 128 : ((N_cpu >= 2048) ? 32 : ((N_cpu >= 256) ? 16 : 8));
+        cpu_parallel_for_chunks(N_cpu, grain, [&](int rel0, int rel1) {
+            const int r0 = n_igpu + rel0;
+            const int r1 = n_igpu + rel1;
             float dots[32];
             for (int m_blk = 0; m_blk < M; m_blk += 32) {
                 const int sub_m = std::min(32, M - m_blk);
@@ -1007,23 +1045,31 @@ static inline void cpu_project_ggml_batchM(
                 }
             }
         });
-        return;
+        cpu_done = true;
     }
 
     // Fallback path for uncommon formats (Q4_1, Q5_0, Q5_1, IQ1_S, Q1_0) or unaligned K
-    const int grain = (N >= 16384) ? 128 : ((N >= 2048) ? 32 : ((N >= 256) ? 16 : 8));
-    cpu_parallel_for_chunks(N, grain, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
-            for (int m = 0; m < M; ++m) {
-                const block_q8_1* xm_q8 = X_q8 ? (X_q8 + (size_t)m * x_blks) : nullptr;
-                const float*      xm_f  = X_f32 ? (X_f32 + (size_t)m * K) : nullptr;
-                float v = cpu_mmvq_row_dot_any(w_type, w_row, xm_q8, xm_f, K) * alpha;
-                if (accum) Y[(size_t)m * N + r] += v;
-                else       Y[(size_t)m * N + r]  = v;
+    if (!cpu_done) {
+        const int grain = (N_cpu >= 16384) ? 128 : ((N_cpu >= 2048) ? 32 : ((N_cpu >= 256) ? 16 : 8));
+        cpu_parallel_for_chunks(N_cpu, grain, [&](int rel0, int rel1) {
+            const int r0 = n_igpu + rel0;
+            const int r1 = n_igpu + rel1;
+            for (int r = r0; r < r1; ++r) {
+                const uint8_t* w_row = (const uint8_t*)W + (size_t)r * rb;
+                for (int m = 0; m < M; ++m) {
+                    const block_q8_1* xm_q8 = X_q8 ? (X_q8 + (size_t)m * x_blks) : nullptr;
+                    const float*      xm_f  = X_f32 ? (X_f32 + (size_t)m * K) : nullptr;
+                    float v = cpu_mmvq_row_dot_any(w_type, w_row, xm_q8, xm_f, K) * alpha;
+                    if (accum) Y[(size_t)m * N + r] += v;
+                    else       Y[(size_t)m * N + r]  = v;
+                }
             }
-        }
-    });
+        });
+    }
+
+    if (n_igpu > 0) {
+        igpu.wait_and_commit_rows(igpu_lk, Y, 0, n_igpu, N, M, accum, alpha);
+    }
 }
 
 } // namespace moecher_cpu
@@ -1036,27 +1082,42 @@ extern "C" {
 
 void cpu_init() {
     (void)moecher::cpu_moe::CpuMoEExpertPool::instance();
+    (void)moecher::x86_igpu::X86IntegratedGpu::instance().init();
 }
 
 void* cpu_malloc(size_t bytes) {
     if (bytes == 0) return nullptr;
-    const size_t total = bytes + 64;
+    // Use 4096-byte OS page alignment for buffers >= 64 KB so Intel UHD OpenCL CL_MEM_USE_HOST_PTR maps zero-copy
+    const size_t align = (bytes >= 65536) ? 4096 : 64;
+    const size_t body  = (align == 4096) ? ((bytes + 4095) & ~size_t(4095)) : bytes;
+    const size_t total = align + body;
     void* raw = nullptr;
 #if defined(_WIN32)
-    raw = _aligned_malloc(total, 64);
+    raw = _aligned_malloc(total, align);
 #else
-    if (posix_memalign(&raw, 64, total) != 0) raw = nullptr;
+    if (posix_memalign(&raw, align, total) != 0) raw = nullptr;
 #endif
     if (!raw) return nullptr;
-    *static_cast<size_t*>(raw) = bytes;
+    uint8_t* user_ptr = static_cast<uint8_t*>(raw) + align;
+    size_t* hdr = reinterpret_cast<size_t*>(user_ptr - 2 * sizeof(size_t));
+    hdr[0] = bytes;
+    hdr[1] = align;
     moecher_cpu::g_allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    return static_cast<uint8_t*>(raw) + 64;
+    return user_ptr;
 }
 
 void cpu_free(void* ptr) {
     if (!ptr) return;
-    uint8_t* raw = static_cast<uint8_t*>(ptr) - 64;
-    const size_t bytes = *reinterpret_cast<const size_t*>(raw);
+    uint8_t* user_ptr = static_cast<uint8_t*>(ptr);
+    const size_t* hdr = reinterpret_cast<const size_t*>(user_ptr - 2 * sizeof(size_t));
+    const size_t bytes = hdr[0];
+    const size_t align = hdr[1];
+    uint8_t* raw = user_ptr - align;
+    auto& igpu = moecher::x86_igpu::X86IntegratedGpu::instance();
+    if (igpu.is_active()) {
+        const size_t body = (align == 4096) ? ((bytes + 4095) & ~size_t(4095)) : bytes;
+        igpu.notify_host_free(raw, align + body);
+    }
     moecher_cpu::g_allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
 #if defined(_WIN32)
     _aligned_free(raw);
@@ -1183,7 +1244,8 @@ void cpu_get_device_properties(cudaDeviceProp* prop, int device) {
     else if (pool.has_avx_vnni())  brand += " [AVX-VNNI]";
     else                           brand += " [AVX2+FMA]";
 #endif
-    std::snprintf(prop->name, sizeof(prop->name), "%s (%dT)", brand.c_str(), pool.num_threads());
+    std::string igpu_badge = moecher::x86_igpu::X86IntegratedGpu::instance().short_badge();
+    std::snprintf(prop->name, sizeof(prop->name), "%s (%dT)%s", brand.c_str(), pool.num_threads(), igpu_badge.c_str());
 
     size_t free_b = 0, total_b = 0;
     cpu_get_mem_info(&free_b, &total_b);
@@ -1269,30 +1331,64 @@ cublasStatus_t cpu_gemm_ex(
             }
         }
 
-        const int grain = (m >= 2048) ? 32 : ((m >= 256) ? 16 : 8);
-        const bool par = ((int64_t)m * n * k >= 65536);
-        auto worker = [&](int i0, int i1) {
-            float dots[32];
-            for (int j_blk = 0; j_blk < n; j_blk += 32) {
-                const int sub_n = std::min(32, n - j_blk);
-                const float* b_sub = B_f.data() + (size_t)j_blk * k;
-                for (int i = i0; i < i1; ++i) {
-                    if (Atype == CUDA_R_32F) {
-                        moecher_cpu::dot_f32_multi_avx2((const float*)A + (size_t)i * lda, b_sub, (size_t)k, k, sub_n, dots);
-                    } else {
-                        moecher_cpu::dot_bf16_f32_multi_avx2((const uint16_t*)A + (size_t)i * lda, b_sub, (size_t)k, k, sub_n, dots);
+        auto& igpu = moecher::x86_igpu::X86IntegratedGpu::instance();
+        const int32_t w_type = (Atype == CUDA_R_32F) ? 0 : 30;
+        const size_t a_row_bytes = (size_t)lda * ((Atype == CUDA_R_32F) ? sizeof(float) : sizeof(uint16_t));
+        int m_igpu = (lda >= k) ? igpu.plan_split_rows(w_type, /*M=*/n, /*N=*/m, /*K=*/k) : 0;
+        std::unique_lock<std::mutex> igpu_lk;
+        if (m_igpu > 0) {
+            if (!igpu.submit_project_rows_async(igpu_lk, w_type, A, 0, m_igpu, a_row_bytes, B_f.data(), nullptr, /*M=*/n, /*K=*/k)) {
+                m_igpu = 0;
+            }
+        }
+
+        const int m_cpu = m - m_igpu;
+        if (m_cpu > 0) {
+            const int grain = (m_cpu >= 2048) ? 32 : ((m_cpu >= 256) ? 16 : 8);
+            const bool par = ((int64_t)m_cpu * n * k >= 65536);
+            auto worker = [&](int rel0, int rel1) {
+                const int i0 = m_igpu + rel0;
+                const int i1 = m_igpu + rel1;
+                float dots[32];
+                for (int j_blk = 0; j_blk < n; j_blk += 32) {
+                    const int sub_n = std::min(32, n - j_blk);
+                    const float* b_sub = B_f.data() + (size_t)j_blk * k;
+                    for (int i = i0; i < i1; ++i) {
+                        if (Atype == CUDA_R_32F) {
+                            moecher_cpu::dot_f32_multi_avx2((const float*)A + (size_t)i * lda, b_sub, (size_t)k, k, sub_n, dots);
+                        } else {
+                            moecher_cpu::dot_bf16_f32_multi_avx2((const uint16_t*)A + (size_t)i * lda, b_sub, (size_t)k, k, sub_n, dots);
+                        }
+                        for (int jj = 0; jj < sub_n; ++jj) {
+                            const size_t c_idx = (size_t)i + (size_t)(j_blk + jj) * ldc;
+                            float res = alpha_f * dots[jj];
+                            if (beta_f != 0.0f) res += beta_f * cpu_read_gemm_elem(C, Ctype, c_idx);
+                            cpu_write_gemm_elem(C, Ctype, c_idx, res);
+                        }
                     }
-                    for (int jj = 0; jj < sub_n; ++jj) {
-                        const size_t c_idx = (size_t)i + (size_t)(j_blk + jj) * ldc;
-                        float res = alpha_f * dots[jj];
+                }
+            };
+            if (par) moecher_cpu::cpu_parallel_for_chunks(m_cpu, grain, worker);
+            else     worker(0, m_cpu);
+        }
+
+        if (m_igpu > 0) {
+            if (Ctype == CUDA_R_32F && (beta_f == 0.0f || beta_f == 1.0f)) {
+                igpu.wait_and_commit_rows(igpu_lk, static_cast<float*>(C), 0, m_igpu, ldc, /*M=*/n, /*accum=*/(beta_f == 1.0f), alpha_f);
+            } else {
+                std::vector<float> C_igpu((size_t)n * (size_t)m_igpu);
+                igpu.wait_and_commit_rows(igpu_lk, C_igpu.data(), 0, m_igpu, m_igpu, /*M=*/n, /*accum=*/false, 1.0f);
+                for (int j = 0; j < n; ++j) {
+                    const float* src_j = C_igpu.data() + (size_t)j * m_igpu;
+                    for (int i = 0; i < m_igpu; ++i) {
+                        const size_t c_idx = (size_t)i + (size_t)j * ldc;
+                        float res = alpha_f * src_j[i];
                         if (beta_f != 0.0f) res += beta_f * cpu_read_gemm_elem(C, Ctype, c_idx);
                         cpu_write_gemm_elem(C, Ctype, c_idx, res);
                     }
                 }
             }
-        };
-        if (par) moecher_cpu::cpu_parallel_for_chunks(m, grain, worker);
-        else     worker(0, m);
+        }
         return CUBLAS_STATUS_SUCCESS;
     }
 

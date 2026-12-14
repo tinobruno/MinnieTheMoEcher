@@ -295,6 +295,7 @@ if(USE_CPU)
         src/multimodal.cpp
         src/zdb.cpp
         src/cpu/cpu_backend.cpp
+        src/cpu/igpu/x86_igpu_intel.cpp
     )
     if(WIN32)
         list(APPEND MOECHER_SOURCES src/moecher.rc)
@@ -468,6 +469,8 @@ if(USE_CPU)
     add_executable(test_cpu
         tests/test_cpu.cpp
         src/cpu/cpu_backend.cpp
+        src/cpu/igpu/x86_igpu_intel.cpp
+        src/logging.cpp
     )
     target_link_libraries(test_cpu PRIVATE
         nlohmann_json::nlohmann_json

@@ -210,6 +210,54 @@ static std::vector<int> DetectPhysicalCoreCpuIds() {
     return phys_cpus;
 }
 
+struct LinuxIntelIgpuProbe {
+    bool        detected     = false;
+    bool        opencl_ready = false;
+    std::string name         = "Intel UHD Graphics";
+};
+
+// Detect Intel integrated GPU (e.g. Intel Core i9-13950HX 32-EU Intel UHD Graphics at PCI 0000:00:02.0)
+// and verify whether Ubuntu's Intel OpenCL Compute Runtime ICD (intel-opencl-icd + ocl-icd-libopencl1) is installed.
+static LinuxIntelIgpuProbe DetectIntelIntegratedGpu() {
+    LinuxIntelIgpuProbe out;
+    std::error_code ec;
+
+    for (int idx = 0; idx < 8; ++idx) {
+        fs::path dev_dir = "/sys/class/drm/card" + std::to_string(idx) + "/device";
+        std::ifstream vf(dev_dir / "vendor");
+        if (!vf.is_open()) continue;
+        std::string vendor;
+        vf >> vendor;
+        if (vendor != "0x8086" && vendor != "0x8086\n") continue;
+
+        // Check PCI BDF symlink: Intel CPU-integrated GPUs live on root bus 00:02.x (vs discrete PCIe bridges)
+        char link_buf[512] = {0};
+        ssize_t ln = readlink(dev_dir.c_str(), link_buf, sizeof(link_buf) - 1);
+        std::string link_str = (ln > 0) ? std::string(link_buf, (size_t)ln) : "";
+        const bool is_root_igpu = link_str.empty() || (link_str.find("0000:00:02.") != std::string::npos);
+        if (!is_root_igpu) continue;
+
+        out.detected = true;
+        out.name     = "Intel UHD Graphics";
+        break;
+    }
+
+    if (void* clh = dlopen("libOpenCL.so.1", RTLD_LAZY | RTLD_LOCAL)) {
+        dlclose(clh);
+        if (fs::is_directory("/etc/OpenCL/vendors", ec)) {
+            for (const auto& e : fs::directory_iterator("/etc/OpenCL/vendors", ec)) {
+                std::string fn = e.path().filename().string();
+                std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (fn.find("intel") != std::string::npos || fn.find("igdrcl") != std::string::npos) {
+                    out.opencl_ready = true;
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 // Optional Ayatana AppIndicator3 dynamic loader (Ubuntu 24.04 GNOME top-bar tray without hard compile dep)
 struct DynamicAppIndicator {
     void* handle = nullptr;
@@ -304,11 +352,15 @@ public:
     bool        auto_launch    = false;
     bool        is_quitting    = false;
 
-    // CPU & Runtime Tuning Options
-    int         cpu_threads    = 0;     // 0 = Auto (all physical cores pinned)
-    bool        pin_phys_cores = true;  // Pin to physical P+E cores (skip HT/SMT siblings)
-    int         ctx_size       = 16384; // --ctx
-    int         think_budget   = 512;   // --budget (-1 = model default, 0 = off, 512/1024/2048/8192)
+    // CPU, Intel UHD iGPU & Runtime Tuning Options
+    int         cpu_threads       = 0;     // 0 = Auto (all physical cores pinned)
+    bool        pin_phys_cores    = true;  // Pin to physical P+E cores (skip HT/SMT siblings)
+    int         ctx_size          = 16384; // --ctx
+    int         think_budget      = 512;   // --budget (-1 = model default, 0 = off, 512/1024/2048/8192)
+    bool        has_intel_igpu    = false;
+    bool        igpu_opencl_ready = false;
+    std::string igpu_name         = "Intel UHD Graphics";
+    std::string igpu_mode         = "off"; // "off", "auto", "0.20", "0.35", "0.50", "1.00"
 
     // Agentic & Tooling Security Flags
     bool        agentic_mode      = false;
@@ -350,6 +402,13 @@ public:
         ram_gb            = DetectSystemMemoryGB();
         logical_cpus      = std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN));
         physical_core_ids = DetectPhysicalCoreCpuIds();
+        {
+            const auto ig     = DetectIntelIntegratedGpu();
+            has_intel_igpu    = ig.detected;
+            igpu_opencl_ready = ig.opencl_ready;
+            igpu_name         = ig.name;
+            igpu_mode         = ig.detected ? "auto" : "off";
+        }
 
         ctx_size     = (ram_gb >= 32) ? 16384 : 8192;
         think_budget = 512;
@@ -414,6 +473,12 @@ public:
             pin_phys_cores   = st.value("pinPhysCores", true);
             ctx_size         = std::clamp(st.value("ctxSize", ctx_size), 2048, 131072);
             think_budget     = std::clamp(st.value("thinkBudget", think_budget), -1, 32768);
+            if (st.contains("igpuMode") && st["igpuMode"].is_string()) {
+                std::string im = st["igpuMode"].get<std::string>();
+                if (im == "off" || im == "auto" || im == "0.20" || im == "0.35" || im == "0.50" || im == "1.00") {
+                    igpu_mode = has_intel_igpu ? im : "off";
+                }
+            }
 
             if (st.contains("extraModelDirs") && st["extraModelDirs"].is_array()) {
                 for (const auto& item : st["extraModelDirs"]) {
@@ -441,6 +506,7 @@ public:
             {"pinPhysCores",   pin_phys_cores},
             {"ctxSize",        ctx_size},
             {"thinkBudget",    think_budget},
+            {"igpuMode",       igpu_mode},
             {"extraModelDirs", extra_model_dirs}
         };
         std::ofstream ofs(state_file_path);
@@ -451,7 +517,7 @@ public:
         std::ostringstream oss;
         oss << (int)agentic_mode << "|" << (int)enable_tools << "|" << (int)allow_file_write << "|"
             << (int)allow_host_exec << "|" << (int)headless_browsing << "|" << workspace_dir.string() << "|"
-            << cpu_threads << "|" << (int)pin_phys_cores << "|" << ctx_size << "|" << think_budget;
+            << cpu_threads << "|" << (int)pin_phys_cores << "|" << ctx_size << "|" << think_budget << "|" << igpu_mode;
         return oss.str();
     }
 
@@ -682,6 +748,10 @@ public:
             {"pinPhysCores",        pin_phys_cores},
             {"ctxSize",             ctx_size},
             {"thinkBudget",         think_budget},
+            {"hasIntelIgpu",        has_intel_igpu},
+            {"igpuOpenClReady",     igpu_opencl_ready},
+            {"igpuName",            igpu_name},
+            {"igpuMode",            igpu_mode},
             {"modelsDir",           models_dir.string()},
             {"workspaceDir",        workspace_dir.string()},
             {"defaultWorkspaceDir", default_workspace_dir.string()},
@@ -835,7 +905,7 @@ pre{margin:0;max-height:210px;overflow:auto;font-family:'Ubuntu Mono','JetBrains
 label.chk{font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer;}
 </style></head><body>
 <div class='top'>
-  <div class='brand'><h1>⚡ MinnieTheMoEcher</h1><p>Native Linux x86_64 AVX2 / AVX-VNNI / AVX-512 Inference Engine &amp; Agentic Workbench</p></div>
+  <div class='brand'><h1>⚡ MinnieTheMoEcher</h1><p>Native Linux x86_64 AVX2 / AVX-VNNI / AVX-512 + Intel UHD iGPU Inference Engine &amp; Agentic Workbench</p></div>
   <div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap;'>
     <div id='hwPill' class='hw-pill'>Detecting Linux CPU...</div>
     <button id='restartApplyBtn' class='btn btn-warn' style='display:none;' onclick='post("restartActive",{})'>↻ Restart Server to Apply Changes</button>
@@ -903,7 +973,18 @@ label.chk{font-size:12.5px;color:var(--muted);display:flex;align-items:center;ga
         <option value='-1'>Model Default</option>
       </select>
     </label>
+    <label id='lblIgpu' style='font-size:12px;color:var(--muted);'>Intel UHD iGPU:
+      <select id='selIgpu' class='sel' onchange='post("setTuning",{igpuMode:this.value})'>
+        <option value='auto'>Auto Hybrid CPU + iGPU (Recommended)</option>
+        <option value='off'>Off (Pure CPU Only)</option>
+        <option value='0.20'>20% iGPU / 80% CPU Split</option>
+        <option value='0.35'>35% iGPU / 65% CPU Split</option>
+        <option value='0.50'>50% iGPU / 50% CPU Split</option>
+        <option value='1.00'>100% iGPU Full Offload</option>
+      </select>
+    </label>
   </div>
+  <div id='igpuHint' class='risk-banner warn' style='display:none;margin-top:8px;'></div>
 
   <div class='ws-row'>
     <span style='font-size:12px;font-weight:600;color:#cbd5e1;'>Workspace Sandbox Folder:</span>
@@ -957,7 +1038,8 @@ window.onMoecherLog=function(txt){
   pre.scrollTop=pre.scrollHeight;
 };
 window.onMoecherState=function(st){
-  document.getElementById('hwPill').textContent = st.chip + ' • ' + st.physicalCores + 'C/' + st.logicalCpus + 'T • ' + st.ramGB + ' GB RAM';
+  const igpuTag = st.hasIntelIgpu ? (' • ' + st.igpuName + (st.igpuMode !== 'off' ? ' [iGPU ON]' : ' [iGPU OFF]')) : '';
+  document.getElementById('hwPill').textContent = st.chip + ' • ' + st.physicalCores + 'C/' + st.logicalCpus + 'T • ' + st.ramGB + ' GB RAM' + igpuTag;
   document.getElementById('autoChk').checked = !!st.autoLaunch;
   document.getElementById('destLabel').textContent = 'Downloads save to: ' + st.modelsDir;
   document.getElementById('wsPath').textContent = st.workspaceDir;
@@ -983,6 +1065,22 @@ window.onMoecherState=function(st){
   document.getElementById('chkPinPhys').checked = !!st.pinPhysCores;
   document.getElementById('selCtx').value = String(st.ctxSize || 16384);
   document.getElementById('selBudget').value = String(st.thinkBudget);
+  const lblIgpu = document.getElementById('lblIgpu');
+  const selIgpu = document.getElementById('selIgpu');
+  const igpuHint = document.getElementById('igpuHint');
+  if(lblIgpu && selIgpu){
+    lblIgpu.style.display = st.hasIntelIgpu ? 'inline-block' : 'none';
+    selIgpu.value = st.igpuMode || 'off';
+  }
+  if(igpuHint){
+    if(st.hasIntelIgpu && st.igpuMode !== 'off' && !st.igpuOpenClReady){
+      igpuHint.style.display = 'block';
+      igpuHint.innerHTML = '<b>💡 Intel UHD iGPU detected, but Intel OpenCL runtime is not installed yet:</b> Run <code>sudo apt-get install -y intel-opencl-icd ocl-icd-libopencl1</code> to activate zero-copy Intel UHD iGPU co-execution (running safe pure-CPU fallback until installed).';
+    } else {
+      igpuHint.style.display = 'none';
+      igpuHint.innerHTML = '';
+    }
+  }
 
   document.getElementById('chkTools').checked = !!st.enableTools;
   document.getElementById('chkAgentic').checked = !!st.agenticMode;
@@ -1258,6 +1356,15 @@ window.onMoecherState()HTML";
         if (allow_file_write)   argv_str.push_back("--allow-file-write");
         if (allow_host_exec)    argv_str.push_back("--allow-host-exec");
         if (headless_browsing) argv_str.push_back("--headless-browsing");
+        if (has_intel_igpu && igpu_mode != "off") {
+            argv_str.push_back("--igpu");
+            if (igpu_mode != "auto") {
+                argv_str.push_back("--igpu-ratio");
+                argv_str.push_back(igpu_mode);
+            }
+        } else {
+            argv_str.push_back("--no-igpu");
+        }
 
         std::vector<char*> argv_c;
         for (auto& s : argv_str) argv_c.push_back(s.data());
@@ -1285,7 +1392,8 @@ window.onMoecherState()HTML";
             << ">>> CPU Tuning: " << target_threads << " threads"
             << (pin_phys_cores ? " (pinned to physical cores)" : "")
             << " | ctx=" << ctx_size
-            << " | thinking_budget=" << (think_budget < 0 ? "default" : std::to_string(think_budget)) << "\n"
+            << " | thinking_budget=" << (think_budget < 0 ? "default" : std::to_string(think_budget))
+            << " | intel_uhd_igpu=" << (has_intel_igpu ? igpu_mode : "not_detected") << "\n"
             << ">>> Workspace: " << workspace_dir.string() << "\n"
             << ">>> Local OpenAI API: http://127.0.0.1:" << active_port << "/v1\n\n";
         append_console_to_js(hdr.str());
@@ -1601,6 +1709,12 @@ window.onMoecherState()HTML";
             if (body.contains("pinPhysCores")) pin_phys_cores = body.value("pinPhysCores", true);
             if (body.contains("ctxSize"))      ctx_size = std::clamp(body.value("ctxSize", 16384), 2048, 131072);
             if (body.contains("thinkBudget"))  think_budget = std::clamp(body.value("thinkBudget", 512), -1, 32768);
+            if (body.contains("igpuMode") && body["igpuMode"].is_string()) {
+                std::string im = body["igpuMode"].get<std::string>();
+                if (im == "off" || im == "auto" || im == "0.20" || im == "0.35" || im == "0.50" || im == "1.00") {
+                    igpu_mode = has_intel_igpu ? im : "off";
+                }
+            }
             save_state();
             push_hub_state_to_js();
         } else if (action == "resetSafeMode") {

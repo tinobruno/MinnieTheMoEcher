@@ -10,6 +10,9 @@
 #include "platform/platform_io.hpp"
 #include "mcp_client.hpp"
 #include "tool_exec.hpp"
+#if defined(USE_CPU)
+#include "cpu/igpu/x86_igpu.hpp"
+#endif
 
 #ifndef CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH
 #define CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH (64 * 1024 * 1024)
@@ -3049,6 +3052,31 @@ void run_server(MoecherEngine& engine, int port, int default_thinking_budget, in
             {"available_gb", (double)storage_available_bytes / (1024.0 * 1024.0 * 1024.0)},
             {"total_gb", (double)storage_total_bytes / (1024.0 * 1024.0 * 1024.0)}
         };
+
+#if defined(USE_CPU)
+        {
+            const auto ig = moecher::x86_igpu::X86IntegratedGpu::instance().get_info();
+            sys["igpu"] = {
+                {"available", ig.available},
+                {"active", ig.active},
+                {"device_name", ig.device_name},
+                {"vendor_name", ig.vendor_name},
+                {"driver_version", ig.driver_version},
+                {"opencl_version", ig.opencl_version},
+                {"compute_units", ig.compute_units},
+                {"max_clock_mhz", ig.max_clock_mhz},
+                {"unified_memory", ig.unified_memory},
+                {"has_intel_subgroups", ig.has_intel_subgroups},
+                {"has_dp4a", ig.has_dp4a},
+                {"split_ratio", ig.split_ratio},
+                {"calibrated_igpu_gops", ig.calibrated_igpu_gops},
+                {"calibrated_cpu_gops", ig.calibrated_cpu_gops},
+                {"dispatched_calls", ig.dispatched_calls},
+                {"dispatched_rows", ig.dispatched_rows},
+                {"status_message", ig.status_message}
+            };
+        }
+#endif
 
         return sys;
     };

@@ -345,7 +345,11 @@ if command -v dpkg-deb >/dev/null 2>&1; then
             echo "Replaces: minnie-the-moecher"
         fi
         echo "Depends: libc6, libstdc++6, python3, libgtk-3-0t64 | libgtk-3-0, ${WEBKIT_DEP}"
-        echo "Recommends: libayatana-appindicator3-1"
+        if [[ "${BACKEND}" == "cpu" ]]; then
+            echo "Recommends: libayatana-appindicator3-1, ocl-icd-libopencl1, intel-opencl-icd"
+        else
+            echo "Recommends: libayatana-appindicator3-1"
+        fi
         echo "Maintainer: MinnieTheMoEcher Team <support@moecher.local>"
         echo "Description: MinnieTheMoEcher Local AI Runtime, Model Hub & Agentic Workbench"
         echo " High-performance local MoE LLM inference server (${BACKEND^^} backend) with"

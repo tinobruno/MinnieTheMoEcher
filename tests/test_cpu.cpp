@@ -2,6 +2,7 @@
 
 #include "../src/cpu/cpu_backend.h"
 #include "../src/cpu/cpu_moe_experts.hpp"
+#include "../src/cpu/igpu/x86_igpu.hpp"
 #include "../src/cuda/activations.cuh"
 #include "../src/cuda/vision_kernels.cuh"
 #include "../src/cuda/qwen4_kernels.cuh"
@@ -590,6 +591,217 @@ static bool test_multi_token_prefill_tiling_and_moe() {
     return true;
 }
 
+static bool test_x86_igpu_opencl_coexecution() {
+    namespace cm = moecher::cpu_moe;
+    using namespace moecher::qwen4;
+    using namespace moecher::x86_igpu;
+
+    auto& igpu = X86IntegratedGpu::instance();
+
+    // 1. Verify Intel-UHD-only production gating in AUTO mode:
+    //    If an OpenCL GPU is non-Intel (e.g. Apple/AMD/NVIDIA test host), AUTO mode must decline it cleanly.
+    if (!std::getenv("MOECHER_IGPU_ALLOW_GENERIC_CL")) {
+        igpu.configure(X86IgpuMode::AUTO, -1.0f);
+        (void)igpu.init();
+        const auto auto_info = igpu.get_info();
+        if (auto_info.active) {
+            CHECK_TRUE(auto_info.vendor == X86IgpuVendor::INTEL &&
+                       auto_info.profile == X86IgpuArchProfile::INTEL_UHD_XELP,
+                       "AUTO mode activated on a non-Intel-UHD device");
+        }
+    }
+
+    // 2. Enable OpenCL GPU kernel suite (FORCE mode allows live GPU execution on Intel UHD AND dev/CI OpenCL GPUs)
+    igpu.configure(X86IgpuMode::FORCE, 1.0f);
+    const bool has_cl_gpu = igpu.init();
+    if (!has_cl_gpu) {
+        std::printf("[SKIP] x86 iGPU OpenCL Co-Execution (no OpenCL GPU runtime on this host: %s)\n",
+                    igpu.get_info().status_message.c_str());
+        igpu.configure(X86IgpuMode::OFF);
+        return true;
+    }
+
+    const auto info = igpu.get_info();
+    std::mt19937 rng(20261215);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    const uint16_t h_d    = cm::cpu_fp32_to_fp16(0.03125f);
+    const uint16_t h_dmin = cm::cpu_fp32_to_fp16(0.015625f);
+
+    // 3. Test all 9 OpenCL compute kernels (100% iGPU offload vs pure-CPU reference across odd N=258 & M=1,7,19)
+    const int32_t igpu_types[] = {0, 1, 30, 2, 8, 12, 14, 17, 18};
+    const int K = 512;
+    const int N = 258; // Non-multiple of 4 rows to exercise workgroup row boundary predicates
+    const int M_list[] = {1, 7, 19}; // Exercises M=1 decode, M=7 odd 1x4+1x3 tail, and M=19 multi-group 1x4 tiles
+
+    std::vector<float> X((size_t)19 * K);
+    for (float& v : X) v = dist(rng);
+    std::vector<uint8_t> X_q8((size_t)19 * qf4_q8_1_bytes(K));
+    qf4_quantize_q8_1_cuda(X.data(), X_q8.data(), 19 * K);
+
+    float worst_full_err = 0.0f;
+    for (int32_t ty : igpu_types) {
+        const size_t rb = qf4_ggml_row_bytes(ty, K);
+        const size_t w_bytes = (size_t)N * rb;
+        std::vector<uint8_t> h_W(w_bytes, 0);
+
+        if (ty == 0) {
+            float* wf = reinterpret_cast<float*>(h_W.data());
+            for (int i = 0; i < N * K; ++i) wf[i] = dist(rng);
+        } else if (ty == 1) {
+            uint16_t* wh = reinterpret_cast<uint16_t*>(h_W.data());
+            for (int i = 0; i < N * K; ++i) wh[i] = cm::cpu_fp32_to_fp16(dist(rng));
+        } else if (ty == 30) {
+            uint16_t* wb = reinterpret_cast<uint16_t*>(h_W.data());
+            for (int i = 0; i < N * K; ++i) {
+                float f = dist(rng);
+                uint32_t u;
+                std::memcpy(&u, &f, 4);
+                wb[i] = (uint16_t)(u >> 16);
+            }
+        } else {
+            for (size_t i = 0; i < w_bytes; ++i) h_W[i] = (uint8_t)(rng() & 0xFFu);
+            const int n_sup = (ty == 2 || ty == 8) ? (K / 32) : (K / 256);
+            const size_t blk_sz = rb / (size_t)n_sup;
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < n_sup; ++sb) {
+                    uint8_t* blk = h_W.data() + (size_t)r * rb + (size_t)sb * blk_sz;
+                    if (ty == 2 || ty == 8) {
+                        std::memcpy(blk, &h_d, 2);
+                    } else if (ty == 12) {
+                        auto* b = reinterpret_cast<cm::block_q4_K*>(blk);
+                        b->data.data.d = h_d; b->data.data.dmin = h_dmin;
+                    } else if (ty == 14) {
+                        reinterpret_cast<cm::block_q6_K*>(blk)->d = h_d;
+                    } else if (ty == 17) {
+                        auto* b = reinterpret_cast<cm::block_iq2_xs*>(blk);
+                        b->d = h_d;
+                        for (int q = 0; q < 32; ++q) b->qs[q] &= 0xFEFFu;
+                    } else if (ty == 18) {
+                        reinterpret_cast<cm::block_iq3_xxs*>(blk)->d = h_d;
+                    }
+                }
+            }
+        }
+
+        uint8_t* d_W = nullptr;
+        CHECK_TRUE(cudaMalloc(&d_W, w_bytes) == cudaSuccess && d_W != nullptr, "cudaMalloc failed for iGPU weight test");
+        CHECK_TRUE((reinterpret_cast<uintptr_t>(d_W) & 4095u) == 0 || w_bytes < 65536,
+                   "Large cpu_malloc weight buffer was not 4096-byte page aligned");
+        std::memcpy(d_W, h_W.data(), w_bytes);
+
+        for (int M : M_list) {
+            std::vector<float> Y_cpu((size_t)M * N, 0.0f), Y_igpu((size_t)M * N, 0.0f);
+
+            igpu.set_split_ratio(0.0f);
+            qf4_project_batchM_cuda(ty, d_W, X.data(), X_q8.data(), Y_cpu.data(), M, N, K);
+
+            const uint64_t calls_before = igpu.get_info().dispatched_calls;
+            igpu.set_split_ratio(1.0f);
+            qf4_project_batchM_cuda(ty, d_W, X.data(), X_q8.data(), Y_igpu.data(), M, N, K);
+            const uint64_t calls_after = igpu.get_info().dispatched_calls;
+            CHECK_TRUE(calls_after == calls_before + 1, "Expected live OpenCL iGPU kernel dispatch on 100% split");
+
+            float diff = max_abs_diff(Y_cpu.data(), Y_igpu.data(), Y_cpu.size());
+            worst_full_err = std::max(worst_full_err, diff);
+            if (!(diff < 5e-4f)) {
+                std::fprintf(stderr, "[FAIL] iGPU 100%% kernel mismatch on type=%d (%s) M=%d: diff=%.6e\n",
+                             ty, qf4_ggml_type_name(ty), M, diff);
+                cudaFree(d_W);
+                igpu.configure(X86IgpuMode::OFF);
+                return false;
+            }
+        }
+        cudaFree(d_W);
+    }
+
+    // 4. Test 50/50 Asynchronous Hybrid CPU + iGPU Split Co-Execution above 24M MAC threshold
+    //    ([M=32, N=1024, K=1024] = 33.5M MACs -> 512 rows on iGPU + 512 rows on CPU in parallel!)
+    float worst_hybrid_err = 0.0f;
+    {
+        const int Mh = 32, Nh = 1024, Kh = 1024;
+        std::vector<float> Xh((size_t)Mh * Kh);
+        for (float& v : Xh) v = dist(rng);
+        std::vector<uint8_t> Xh_q8((size_t)Mh * qf4_q8_1_bytes(Kh));
+        qf4_quantize_q8_1_cuda(Xh.data(), Xh_q8.data(), Mh * Kh);
+
+        const size_t rbh = qf4_ggml_row_bytes(8 /*Q8_0*/, Kh);
+        const size_t wh_bytes = (size_t)Nh * rbh;
+        uint8_t* d_Wh = nullptr;
+        CHECK_TRUE(cudaMalloc(&d_Wh, wh_bytes) == cudaSuccess, "cudaMalloc failed for hybrid Q8_0 test");
+        CHECK_TRUE((reinterpret_cast<uintptr_t>(d_Wh) & 4095u) == 0, "Expected 4096-byte page alignment on >=64KB tensor");
+        for (size_t i = 0; i < wh_bytes; ++i) d_Wh[i] = (uint8_t)(rng() & 0xFFu);
+        for (int r = 0; r < Nh; ++r) {
+            for (int sb = 0; sb < Kh / 32; ++sb) {
+                std::memcpy(d_Wh + (size_t)r * rbh + (size_t)sb * 34, &h_d, 2);
+            }
+        }
+
+        std::vector<float> Y_ref((size_t)Mh * Nh, 0.0f), Y_hyb((size_t)Mh * Nh, 0.0f);
+        igpu.set_split_ratio(0.0f);
+        qf4_project_batchM_cuda(8, d_Wh, Xh.data(), Xh_q8.data(), Y_ref.data(), Mh, Nh, Kh);
+
+        const auto snap0 = igpu.get_info();
+        igpu.set_split_ratio(0.5f);
+        qf4_project_batchM_cuda(8, d_Wh, Xh.data(), Xh_q8.data(), Y_hyb.data(), Mh, Nh, Kh);
+        const auto snap1 = igpu.get_info();
+        CHECK_TRUE(snap1.dispatched_calls == snap0.dispatched_calls + 1, "Hybrid 50/50 split did not dispatch to iGPU");
+        CHECK_TRUE(snap1.dispatched_rows - snap0.dispatched_rows == (uint64_t)Mh * 512ULL,
+                   "Hybrid 50/50 split did not partition exactly 512 rows to iGPU and 512 rows to CPU");
+
+        worst_hybrid_err = max_abs_diff(Y_ref.data(), Y_hyb.data(), Y_ref.size());
+        cudaFree(d_Wh);
+        CHECK_TRUE(worst_hybrid_err < 5e-4f, "Hybrid 50/50 CPU+iGPU Q8_0 co-execution mismatch");
+
+        // Also test cublasGemmEx BF16 (Vision ViT dense GEMM path) with 50/50 CPU+iGPU split and non-zero beta!
+        cublasHandle_t h = nullptr;
+        CHECK_TRUE(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS, "cublasCreate failed");
+        uint16_t* d_Abf = nullptr;
+        uint16_t* d_Bbf = nullptr;
+        CHECK_TRUE(cudaMalloc(&d_Abf, (size_t)Nh * Kh * sizeof(uint16_t)) == cudaSuccess, "cudaMalloc A_bf16 failed");
+        CHECK_TRUE(cudaMalloc(&d_Bbf, (size_t)Mh * Kh * sizeof(uint16_t)) == cudaSuccess, "cudaMalloc B_bf16 failed");
+        for (size_t i = 0; i < (size_t)Nh * Kh; ++i) {
+            float f = dist(rng); uint32_t u; std::memcpy(&u, &f, 4); d_Abf[i] = (uint16_t)(u >> 16);
+        }
+        for (size_t i = 0; i < (size_t)Mh * Kh; ++i) {
+            float f = dist(rng); uint32_t u; std::memcpy(&u, &f, 4); d_Bbf[i] = (uint16_t)(u >> 16);
+        }
+        std::vector<float> C_ref((size_t)Nh * Mh, 1.25f), C_hyb((size_t)Nh * Mh, 1.25f);
+        const float alpha = 0.75f, beta = 0.5f;
+
+        igpu.set_split_ratio(0.0f);
+        CHECK_TRUE(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, Nh, Mh, Kh, &alpha,
+                                d_Abf, CUDA_R_16BF, Kh, d_Bbf, CUDA_R_16BF, Kh,
+                                &beta, C_ref.data(), CUDA_R_32F, Nh,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS,
+                   "cublasGemmEx pure CPU ref failed");
+
+        igpu.set_split_ratio(0.5f);
+        CHECK_TRUE(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, Nh, Mh, Kh, &alpha,
+                                d_Abf, CUDA_R_16BF, Kh, d_Bbf, CUDA_R_16BF, Kh,
+                                &beta, C_hyb.data(), CUDA_R_32F, Nh,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS,
+                   "cublasGemmEx hybrid CPU+iGPU failed");
+
+        float gemm_diff = max_abs_diff(C_ref.data(), C_hyb.data(), C_ref.size());
+        worst_hybrid_err = std::max(worst_hybrid_err, gemm_diff);
+        cudaFree(d_Abf);
+        cudaFree(d_Bbf);
+        cublasDestroy(h);
+        CHECK_TRUE(gemm_diff < 5e-4f, "cublasGemmEx hybrid 50/50 CPU+iGPU BF16 mismatch");
+    }
+
+    const uint64_t total_dispatched = igpu.get_info().dispatched_calls;
+    igpu.configure(X86IgpuMode::OFF);
+
+    std::printf("[PASS] x86 iGPU OpenCL Co-Execution (%s, %u CUs/EUs, %llu live GPU dispatches, 9-type full max_diff=%.2e, 50/50 hybrid max_diff=%.2e)\n",
+                info.device_name.c_str(),
+                info.compute_units,
+                (unsigned long long)total_dispatched,
+                worst_full_err,
+                worst_hybrid_err);
+    return true;
+}
+
 int main() {
     std::printf("=== MinnieTheMoEcher Pure-CPU Backend Unit Tests ===\n");
     if (!test_runtime_and_cpuid()) return 1;
@@ -599,6 +811,7 @@ int main() {
     if (!test_qwen4_family_gdn_and_moe()) return 1;
     if (!test_nemotron_mamba2_and_deepseek_sinkhorn()) return 1;
     if (!test_multi_token_prefill_tiling_and_moe()) return 1;
+    if (!test_x86_igpu_opencl_coexecution()) return 1;
     std::printf("=== ALL PURE-CPU UNIT TESTS PASSED ===\n");
     return 0;
 }
