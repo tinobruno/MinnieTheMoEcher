@@ -17,6 +17,8 @@
 #include <windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+#else
+#include <csignal>
 #endif
 
 namespace {
@@ -196,6 +198,20 @@ static std::vector<DiscoveredModel> discover_available_models(const char* argv0)
             add_root(hp / "Models");
         }
     }
+#elif defined(__linux__)
+    if (const char* xdg_data = std::getenv("XDG_DATA_HOME")) {
+        if (xdg_data[0]) {
+            add_root(std::filesystem::path(xdg_data) / "MinnieTheMoEcher" / "models");
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0]) {
+            std::filesystem::path hp(home);
+            add_root(hp / ".local" / "share" / "MinnieTheMoEcher" / "models");
+            add_root(hp / "Moecher" / "models");
+            add_root(hp / "Models");
+        }
+    }
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -267,6 +283,9 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     timeBeginPeriod(1); // 1ms high-resolution timer period on Windows
+#else
+    // Prevent SIGPIPE (signal 13) termination when an HTTP/SSE client disconnects or a parent pipe closes
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
     std::string manifest_path = "moecher_manifest.json";
     int port = 8001;

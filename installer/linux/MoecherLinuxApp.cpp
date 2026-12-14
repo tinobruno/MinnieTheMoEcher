@@ -321,16 +321,20 @@ public:
     std::vector<std::string>         extra_model_dirs;
     std::vector<DiscoveredModelInfo> discovered_models;
 
-    pid_t        engine_pid     = 0;
-    GIOChannel*  engine_io      = nullptr;
-    guint        engine_io_tag  = 0;
-    guint        engine_watch   = 0;
-    guint        health_timer   = 0;
+    pid_t        engine_pid        = 0;
+    GIOChannel*  engine_io         = nullptr;
+    guint        engine_io_tag     = 0;
+    GIOChannel*  engine_err_io     = nullptr;
+    guint        engine_err_io_tag = 0;
+    guint        engine_watch      = 0;
+    guint        health_timer      = 0;
 
-    pid_t        dl_pid         = 0;
-    GIOChannel*  dl_io          = nullptr;
-    guint        dl_io_tag      = 0;
-    guint        dl_watch       = 0;
+    pid_t        dl_pid            = 0;
+    GIOChannel*  dl_io             = nullptr;
+    guint        dl_io_tag         = 0;
+    GIOChannel*  dl_err_io         = nullptr;
+    guint        dl_err_io_tag     = 0;
+    guint        dl_watch          = 0;
 
     void init_paths_and_hardware() {
         char self_buf[4096] = {0};
@@ -468,7 +472,9 @@ public:
         std::error_code ec;
         for (const auto& cand : {
                  exe_dir / "moecher",
+                 exe_dir / ".." / "build_linux_cpu" / "moecher",
                  exe_dir / ".." / "build" / "moecher",
+                 exe_dir / ".." / ".." / "build_linux_cpu" / "moecher",
                  exe_dir / ".." / ".." / "build" / "moecher"}) {
             if (fs::is_regular_file(cand, ec) && access(cand.c_str(), X_OK) == 0) {
                 return fs::canonical(cand, ec);
@@ -1055,28 +1061,49 @@ window.onMoecherState()HTML";
         webkit_web_view_load_uri(web_view, url.c_str());
     }
 
-    static gboolean on_engine_pipe_io(GIOChannel* source, GIOCondition cond, gpointer data) {
-        auto* self = static_cast<MoecherLinuxLauncher*>(data);
+    static gboolean drain_pipe_channel(GIOChannel* source, GIOCondition cond, MoecherLinuxLauncher* self, guint* tag_slot, bool normalize_cr) {
         if (cond & (G_IO_IN | G_IO_PRI)) {
             gchar buf[4096];
-            gsize bytes_read = 0;
-            GError* err = nullptr;
-            GIOStatus st = g_io_channel_read_chars(source, buf, sizeof(buf) - 1, &bytes_read, &err);
-            if (err) g_error_free(err);
-            if (bytes_read > 0) {
-                buf[bytes_read] = '\0';
-                self->append_console_to_js(std::string(buf, bytes_read));
-            }
-            if (st == G_IO_STATUS_EOF || st == G_IO_STATUS_ERROR) {
-                self->engine_io_tag = 0;
-                return FALSE;
+            while (true) {
+                gsize bytes_read = 0;
+                GError* err = nullptr;
+                GIOStatus st = g_io_channel_read_chars(source, buf, sizeof(buf) - 1, &bytes_read, &err);
+                if (err) g_error_free(err);
+                if (bytes_read > 0) {
+                    std::string s(buf, bytes_read);
+                    if (normalize_cr) std::replace(s.begin(), s.end(), '\r', '\n');
+                    self->append_console_to_js(s);
+                }
+                if (st == G_IO_STATUS_AGAIN) break;
+                if (st == G_IO_STATUS_EOF || st == G_IO_STATUS_ERROR || bytes_read == 0) {
+                    if (tag_slot) *tag_slot = 0;
+                    return FALSE;
+                }
             }
         }
         if (cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) {
-            self->engine_io_tag = 0;
+            if (tag_slot) *tag_slot = 0;
             return FALSE;
         }
         return TRUE;
+    }
+
+    static gboolean on_engine_pipe_io(GIOChannel* source, GIOCondition cond, gpointer data) {
+        auto* self = static_cast<MoecherLinuxLauncher*>(data);
+        guint* slot = (source == self->engine_err_io) ? &self->engine_err_io_tag : &self->engine_io_tag;
+        return drain_pipe_channel(source, cond, self, slot, /*normalize_cr=*/false);
+    }
+
+    static std::string format_wait_status(gint status) {
+        if (WIFEXITED(status)) {
+            return "code " + std::to_string(WEXITSTATUS(status));
+        }
+        if (WIFSIGNALED(status)) {
+            int sig = WTERMSIG(status);
+            const char* sname = strsignal(sig);
+            return "signal " + std::to_string(sig) + (sname ? (std::string(" (") + sname + ")") : "");
+        }
+        return "status " + std::to_string(status);
     }
 
     static void on_engine_child_exit(GPid pid, gint status, gpointer data) {
@@ -1086,6 +1113,17 @@ window.onMoecherState()HTML";
         self->engine_pid   = 0;
         self->engine_watch = 0;
         g_child_engine_pid = 0;
+        // Drain any remaining buffered stdout/stderr lines before tearing down channels
+        if (self->engine_io) {
+            (void)drain_pipe_channel(self->engine_io, G_IO_IN, self, &self->engine_io_tag, false);
+        }
+        if (self->engine_err_io) {
+            (void)drain_pipe_channel(self->engine_err_io, G_IO_IN, self, &self->engine_err_io_tag, false);
+        }
+        if (self->engine_io_tag) { g_source_remove(self->engine_io_tag); self->engine_io_tag = 0; }
+        if (self->engine_io) { g_io_channel_unref(self->engine_io); self->engine_io = nullptr; }
+        if (self->engine_err_io_tag) { g_source_remove(self->engine_err_io_tag); self->engine_err_io_tag = 0; }
+        if (self->engine_err_io) { g_io_channel_unref(self->engine_err_io); self->engine_err_io = nullptr; }
         if (self->is_quitting) return;
 
         self->engine_ready = false;
@@ -1102,8 +1140,7 @@ window.onMoecherState()HTML";
         self->update_security_indicators();
         self->rebuild_quick_switch_menu();
         if (!self->showing_hub) self->show_hub();
-        int code = WIFEXITED(status) ? WEXITSTATUS(status) : status;
-        self->append_console_to_js("\n[Engine exited with status " + std::to_string(code) + "]\n");
+        self->append_console_to_js("\n[Engine exited with " + format_wait_status(status) + "]\n");
         self->push_hub_state_to_js();
     }
 
@@ -1149,6 +1186,8 @@ window.onMoecherState()HTML";
         if (health_timer) { g_source_remove(health_timer); health_timer = 0; }
         if (engine_io_tag) { g_source_remove(engine_io_tag); engine_io_tag = 0; }
         if (engine_io) { g_io_channel_unref(engine_io); engine_io = nullptr; }
+        if (engine_err_io_tag) { g_source_remove(engine_err_io_tag); engine_err_io_tag = 0; }
+        if (engine_err_io) { g_io_channel_unref(engine_err_io); engine_err_io = nullptr; }
         if (engine_watch) { g_source_remove(engine_watch); engine_watch = 0; }
         if (engine_pid > 0) {
             pid_t p = engine_pid;
@@ -1273,7 +1312,6 @@ window.onMoecherState()HTML";
             if (err) g_error_free(err);
             return;
         }
-        if (err_fd >= 0) close(err_fd); // moecher logs to stdout & log file
 
         engine_pid = child_pid;
         g_child_engine_pid = child_pid;
@@ -1283,6 +1321,17 @@ window.onMoecherState()HTML";
         g_io_channel_set_buffered(engine_io, FALSE);
         g_io_channel_set_close_on_unref(engine_io, TRUE);
         engine_io_tag = g_io_add_watch(engine_io, (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR), on_engine_pipe_io, this);
+
+        // moecher's LOG_INFO/LOG_WARN/LOG_ERROR write to stderr — stream err_fd too (never close it, or child gets SIGPIPE/13!)
+        if (err_fd >= 0) {
+            fcntl(err_fd, F_SETFL, fcntl(err_fd, F_GETFL) | O_NONBLOCK);
+            engine_err_io = g_io_channel_unix_new(err_fd);
+            g_io_channel_set_encoding(engine_err_io, nullptr, nullptr);
+            g_io_channel_set_buffered(engine_err_io, FALSE);
+            g_io_channel_set_close_on_unref(engine_err_io, TRUE);
+            engine_err_io_tag = g_io_add_watch(engine_err_io, (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR), on_engine_pipe_io, this);
+        }
+
         engine_watch  = g_child_watch_add(child_pid, on_engine_child_exit, this);
         health_timer  = g_timeout_add(300, on_poll_health, this);
         push_hub_state_to_js();
@@ -1290,27 +1339,8 @@ window.onMoecherState()HTML";
 
     static gboolean on_dl_pipe_io(GIOChannel* source, GIOCondition cond, gpointer data) {
         auto* self = static_cast<MoecherLinuxLauncher*>(data);
-        if (cond & (G_IO_IN | G_IO_PRI)) {
-            gchar buf[4096];
-            gsize bytes_read = 0;
-            GError* err = nullptr;
-            GIOStatus st = g_io_channel_read_chars(source, buf, sizeof(buf) - 1, &bytes_read, &err);
-            if (err) g_error_free(err);
-            if (bytes_read > 0) {
-                std::string s(buf, bytes_read);
-                std::replace(s.begin(), s.end(), '\r', '\n');
-                self->append_console_to_js(s);
-            }
-            if (st == G_IO_STATUS_EOF || st == G_IO_STATUS_ERROR) {
-                self->dl_io_tag = 0;
-                return FALSE;
-            }
-        }
-        if (cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) {
-            self->dl_io_tag = 0;
-            return FALSE;
-        }
-        return TRUE;
+        guint* slot = (source == self->dl_err_io) ? &self->dl_err_io_tag : &self->dl_io_tag;
+        return drain_pipe_channel(source, cond, self, slot, /*normalize_cr=*/true);
     }
 
     static void on_dl_child_exit(GPid pid, gint status, gpointer data) {
@@ -1320,16 +1350,24 @@ window.onMoecherState()HTML";
         self->dl_pid   = 0;
         self->dl_watch = 0;
         g_child_dl_pid = 0;
+        if (self->dl_io) {
+            (void)drain_pipe_channel(self->dl_io, G_IO_IN, self, &self->dl_io_tag, true);
+        }
+        if (self->dl_err_io) {
+            (void)drain_pipe_channel(self->dl_err_io, G_IO_IN, self, &self->dl_err_io_tag, true);
+        }
         if (self->dl_io_tag) { g_source_remove(self->dl_io_tag); self->dl_io_tag = 0; }
         if (self->dl_io) { g_io_channel_unref(self->dl_io); self->dl_io = nullptr; }
+        if (self->dl_err_io_tag) { g_source_remove(self->dl_err_io_tag); self->dl_err_io_tag = 0; }
+        if (self->dl_err_io) { g_io_channel_unref(self->dl_err_io); self->dl_err_io = nullptr; }
         if (self->is_quitting) return;
 
         self->rescan_models();
-        int code = WIFEXITED(status) ? WEXITSTATUS(status) : status;
-        if (code == 0) {
+        bool ok = WIFEXITED(status) && (WEXITSTATUS(status) == 0);
+        if (ok) {
             self->append_console_to_js("\n[SUCCESS] Download complete! Click 'Launch Server' above.\n");
         } else {
-            self->append_console_to_js("\n[Download exited with code " + std::to_string(code) + "]\n");
+            self->append_console_to_js("\n[Download exited with " + format_wait_status(status) + "]\n");
         }
         self->push_hub_state_to_js();
     }
@@ -1337,6 +1375,8 @@ window.onMoecherState()HTML";
     void stop_download() {
         if (dl_io_tag) { g_source_remove(dl_io_tag); dl_io_tag = 0; }
         if (dl_io) { g_io_channel_unref(dl_io); dl_io = nullptr; }
+        if (dl_err_io_tag) { g_source_remove(dl_err_io_tag); dl_err_io_tag = 0; }
+        if (dl_err_io) { g_io_channel_unref(dl_err_io); dl_err_io = nullptr; }
         if (dl_watch) { g_source_remove(dl_watch); dl_watch = 0; }
         if (dl_pid > 0) {
             pid_t p = dl_pid;
@@ -1367,19 +1407,19 @@ window.onMoecherState()HTML";
         for (auto& s : argv_str) argv_c.push_back(s.data());
         argv_c.push_back(nullptr);
 
-        gint out_fd = -1;
+        gint out_fd = -1, err_fd = -1;
         GPid child_pid = 0;
         GError* err = nullptr;
         gboolean ok = g_spawn_async_with_pipes(
             data_dir.c_str(),
             argv_c.data(),
             nullptr,
-            (GSpawnFlags)(G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDERR_TO_DEV_NULL),
+            (GSpawnFlags)(G_SPAWN_DO_NOT_REAP_CHILD),
             nullptr, nullptr,
             &child_pid,
             nullptr,
             &out_fd,
-            nullptr,
+            &err_fd,
             &err);
         if (!ok) {
             append_console_to_js(std::string("[ERROR] Could not launch python3 downloader: ") + (err ? err->message : "unknown") + "\n");
@@ -1395,6 +1435,16 @@ window.onMoecherState()HTML";
         g_io_channel_set_buffered(dl_io, FALSE);
         g_io_channel_set_close_on_unref(dl_io, TRUE);
         dl_io_tag = g_io_add_watch(dl_io, (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR), on_dl_pipe_io, this);
+
+        if (err_fd >= 0) {
+            fcntl(err_fd, F_SETFL, fcntl(err_fd, F_GETFL) | O_NONBLOCK);
+            dl_err_io = g_io_channel_unix_new(err_fd);
+            g_io_channel_set_encoding(dl_err_io, nullptr, nullptr);
+            g_io_channel_set_buffered(dl_err_io, FALSE);
+            g_io_channel_set_close_on_unref(dl_err_io, TRUE);
+            dl_err_io_tag = g_io_add_watch(dl_err_io, (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR), on_dl_pipe_io, this);
+        }
+
         dl_watch  = g_child_watch_add(child_pid, on_dl_child_exit, this);
         push_hub_state_to_js();
     }
@@ -1853,6 +1903,7 @@ static void build_tray_menu(MoecherLinuxLauncher* app) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, CleanupChildOnSignal);
     signal(SIGINT,  CleanupChildOnSignal);
 
