@@ -1185,6 +1185,9 @@ function renderSessionsListUI(sessions) {
                 </div>
                 <div class="session-item-meta">${escapeHtml(statusLabel)}${s.files_inspected_count > 0 ? ` • ${s.files_inspected_count} files` : ''}${relTime ? ` • ${escapeHtml(relTime)}` : ''}</div>
             </div>
+            <button type="button" class="session-distill-btn" title="Distill &amp; Convert Chat into Reusable Agent">
+                <span class="material-symbols-outlined" style="font-size:15px;">auto_awesome</span>
+            </button>
             <button type="button" class="session-delete-btn" title="Delete saved session">
                 <span class="material-symbols-outlined" style="font-size:15px;">close</span>
             </button>
@@ -1193,6 +1196,14 @@ function renderSessionsListUI(sessions) {
             if (isGenerating && s.id === currentSessionId) return;
             loadSavedSession(s.id);
         });
+        const distillBtn = item.querySelector('.session-distill-btn');
+        if (distillBtn) {
+            distillBtn.addEventListener('click', (ev) => {
+                if (typeof AgentPlatform !== 'undefined') {
+                    AgentPlatform.distillSessionToAgent(s.id, ev);
+                }
+            });
+        }
         const delBtn = item.querySelector('.session-delete-btn');
         if (delBtn) {
             delBtn.addEventListener('click', (ev) => deleteSavedSession(s.id, ev));
@@ -1310,6 +1321,9 @@ function appendResumeBannerDOM(parentEl, doc) {
 }
 
 async function loadSavedSession(sessionId) {
+    if (window.AgentPlatform && typeof window.AgentPlatform.detachLiveChatMirror === 'function') {
+        window.AgentPlatform.detachLiveChatMirror();
+    }
     if (isGenerating) {
         stopGeneration();
     }
@@ -1377,7 +1391,9 @@ async function loadSavedSession(sessionId) {
                 messagesContainer.appendChild(aDiv);
                 lastAssistantDiv = aDiv;
                 const roundsArr = (t.assistant && Array.isArray(t.assistant.rounds)) ? t.assistant.rounds : [];
-                const finalTxt = (t.assistant && t.assistant.finalContent) ? t.assistant.finalContent : '';
+                const finalTxt = (t.assistant && (t.assistant.finalContent || t.assistant.content))
+                    ? (t.assistant.finalContent || t.assistant.content)
+                    : '';
                 const isInterruptedLast = (ti === currentSessionTurnsUI.length - 1) &&
                     (doc.status === 'in_progress' || doc.status === 'interrupted');
                 const savedTurnMode = (doc.is_security_audit || (t.assistant && t.assistant.mode === 'agentic')) ? 'agentic' : 'chat';
@@ -1455,6 +1471,14 @@ async function loadSavedSession(sessionId) {
             }
         }
 
+        if (doc.status === 'in_progress' && doc.active_run_id &&
+            window.AgentPlatform && typeof window.AgentPlatform.followLiveRunInChat === 'function') {
+            loadedResumableSession = null;
+            fetchSessionsList();
+            window.AgentPlatform.followLiveRunInChat(doc.active_run_id);
+            return;
+        }
+
         const canResumeNow = (doc.status === 'in_progress' || doc.status === 'interrupted' || doc.can_resume);
         if (canResumeNow) {
             loadedResumableSession = doc;
@@ -1470,6 +1494,9 @@ async function loadSavedSession(sessionId) {
 }
 
 function startNewChatSession() {
+    if (window.AgentPlatform && typeof window.AgentPlatform.detachLiveChatMirror === 'function') {
+        window.AgentPlatform.detachLiveChatMirror();
+    }
     currentSessionId = null;
     currentSessionCreatedAt = 0;
     currentSessionTitle = '';
@@ -1891,6 +1918,19 @@ function switchPreviewTab(tabId) {
                     ThreeStudio.loadModelCode(code);
                 }
             }
+        }
+    } else if (tabId === 'tab-agents') {
+        if (typeof AgentPlatform !== 'undefined') {
+            AgentPlatform.onBrowserTabActivated(false);
+            AgentPlatform.onTabActivated();
+        }
+    } else if (tabId === 'tab-browser') {
+        if (typeof AgentPlatform !== 'undefined') {
+            AgentPlatform.onBrowserTabActivated(true);
+        }
+    } else {
+        if (typeof AgentPlatform !== 'undefined' && typeof AgentPlatform.onBrowserTabActivated === 'function') {
+            AgentPlatform.onBrowserTabActivated(false);
         }
     }
 }
@@ -12907,6 +12947,7 @@ function appendMessage(role, text, attachedImg = null, isVoice = false) {
         top: messagesContainer.scrollHeight,
         behavior: 'smooth'
     });
+    return div;
 }
 
 // ════════════════════════════════════════════════════════════════════════════════
@@ -20516,4 +20557,4225 @@ document.addEventListener('DOMContentLoaded', () => {
     ThreeStudio.init();
     initVoiceRecognitionUI();
     fetchSessionsList();
+    if (typeof AgentPlatform !== 'undefined') {
+        AgentPlatform.init();
+    }
 });
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Agent Studio Platform: Agents, Self-Loops, Multi-Agent Graph, Scheduler & Hub
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function openAgentStudioPanel(subtab) {
+    if (isSettingsOpen) {
+        closeSettingsPanel();
+    }
+    if (!isPreviewOpen) {
+        openPreviewPanel();
+    }
+    // Ensure panel is wide enough for comfortable visual graph & gallery editing
+    if (previewPanel) {
+        const curW = parseInt(previewPanel.style.width || '0', 10) || previewPanel.offsetWidth;
+        if (curW < 580) {
+            previewPanel.style.width = `${Math.min(760, Math.floor(window.innerWidth * 0.56))}px`;
+        }
+    }
+    switchPreviewTab('tab-agents');
+    if (subtab && typeof AgentPlatform !== 'undefined') {
+        AgentPlatform.switchSubtab(subtab);
+    }
+}
+
+function distillCurrentChatToAgent() {
+    if (typeof AgentPlatform !== 'undefined') {
+        AgentPlatform.distillActiveOrPickSession();
+    }
+}
+
+const AgentPlatform = (() => {
+    const ALL_AGENT_TOOLS = [
+        'read_file', 'list_directory', 'search_files', 'write_file', 'edit_file',
+        'inspect_live_preview', 'web_search', 'fetch_url', 'browser_action',
+        'search_past_chats', 'invoke_agent', 'send_notification',
+        'create_3d_model', 'queue_oauth_action', 'execute_command'
+    ];
+
+    let agents = [];
+    let apps = [];
+    let schedules = [];
+    let recentRuns = [];
+    let hubCatalog = { agents: [], apps: [] };
+    let oauthProviders = [];
+    let oauthQueueItems = [];
+    let selectedOAuthIds = new Set();
+    let pendingCommitAfterOAuth = null; // { mode: 'single', id } | { mode: 'batch', ids }
+    let batchCommitRunning = false;
+
+    // Latest per-node and per-agent execution outputs for instant Inspector & UI Preview viewing
+    let latestNodeResults = {};   // node_id -> step object
+    let latestAgentResults = {};  // agent_id -> step object
+
+    let currentApp = null;
+    let selectedNodeId = null;
+    let activeNodeStatuses = {};
+    let trackedRunId = null;
+    let trackedRunSessionId = null;
+    let runPollTimer = null;
+    let statusPollTimer = null;
+
+    // Live zero-flicker conversation follower state for #chat-messages
+    const liveChatMirror = {
+        runId: null,
+        renderedStepsCount: 0,
+        activeTurnKey: '',
+        activeTurnDom: null,
+        bannerEl: null
+    };
+
+    let designerThumbDataUrl = '';
+    let pendingRunTarget = null; // { kind: 'agent' | 'app', item }
+    let pendingScrubbedManifest = null;
+
+    // Interactive SVG node dragging & port wiring state
+    let dragState = null; // { type: 'node', nodeId, startX, startY, origX, origY } | { type: 'wire', fromNodeId, startX, startY }
+
+    function notifyToast(msg) {
+        console.log('[AgentPlatform]', msg);
+        let el = document.getElementById('ag-floating-toast');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'ag-floating-toast';
+            el.style.cssText = 'position:fixed; bottom:22px; right:22px; z-index:99999; padding:9px 15px; border-radius:8px; background:#1e293b; color:#f8fafc; border:1px solid rgba(148,163,184,0.35); font-size:12.5px; box-shadow:0 10px 28px rgba(0,0,0,0.4); transition:opacity 0.2s ease; pointer-events:none;';
+            document.body.appendChild(el);
+        }
+        el.textContent = msg;
+        el.style.opacity = '1';
+        clearTimeout(el._hideT);
+        el._hideT = setTimeout(() => { el.style.opacity = '0'; }, 3200);
+    }
+
+    function init() {
+        buildDesignerToolsChecklist(['read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'inspect_live_preview', 'web_search', 'fetch_url']);
+        setupGraphMouseHandlers();
+        setupGraphSplitResizers();
+        setupLiveBrowserCanvasEvents();
+        setupOAuthPopupMessageListener();
+        fetchStatus();
+        autoAttachRunningBackgroundJob();
+        hydrateRecentResultsHistory();
+        statusPollTimer = setInterval(fetchStatus, 6000);
+
+        const savedReg = localStorage.getItem('moecher_agent_hub_registry_url');
+        const regInput = document.getElementById('hub-registry-url-input');
+        if (savedReg && regInput) regInput.value = savedReg;
+    }
+
+    function setupOAuthPopupMessageListener() {
+        window.addEventListener('message', async (ev) => {
+            const d = ev && ev.data;
+            if (!d || d.type !== 'moecher_oauth_complete') return;
+            await fetchOAuthProviders();
+            if (d.ok) {
+                notifyToast(`✓ OAuth2 authentication completed for ${d.provider || 'connector'}!`);
+                closeOAuthProviderConfig();
+                const resume = pendingCommitAfterOAuth;
+                pendingCommitAfterOAuth = null;
+                if (resume) {
+                    if (resume.mode === 'single' && resume.id) {
+                        await commitSingleOAuthItem(resume.id);
+                    } else if (resume.mode === 'batch' && Array.isArray(resume.ids)) {
+                        await executeBatchCommitIds(resume.ids);
+                    }
+                }
+            } else {
+                notifyToast(`OAuth2 sign-in cancelled or failed for ${d.provider || 'connector'}.`);
+            }
+        });
+    }
+
+    function ingestRunStepsIntoLatestCache(runDoc, isForCurrentApp = false) {
+        if (!runDoc || !Array.isArray(runDoc.steps)) return;
+        for (const st of runDoc.steps) {
+            if (!st) continue;
+            if (st.agent_id) {
+                if (!latestAgentResults[st.agent_id] || (runDoc.updated_at || 0) >= (latestAgentResults[st.agent_id]._runUpdatedAt || 0)) {
+                    latestAgentResults[st.agent_id] = Object.assign({}, st, { _runUpdatedAt: runDoc.updated_at || Date.now(), _runTitle: runDoc.title || '' });
+                }
+            }
+            if (isForCurrentApp) {
+                let nid = st.node_id || '';
+                if (!nid && currentApp && Array.isArray(currentApp.nodes) && st.agent_id) {
+                    const matchedNode = currentApp.nodes.find(x => x.agent_id === st.agent_id);
+                    if (matchedNode) nid = matchedNode.node_id;
+                }
+                if (nid) {
+                    latestNodeResults[nid] = Object.assign({}, st, { _runUpdatedAt: runDoc.updated_at || Date.now(), _runTitle: runDoc.title || '' });
+                }
+            }
+        }
+    }
+
+    async function hydrateRecentResultsHistory() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-runs`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !Array.isArray(d.runs)) return;
+            recentRuns = d.runs;
+            const toInspect = d.runs.filter(r => r && (r.steps_count > 0 || r.status === 'succeeded')).slice(0, 8);
+            for (const summary of toInspect) {
+                const rRes = await fetch(`${getApiBase()}/api/agent-runs/${encodeURIComponent(summary.id)}`);
+                if (!rRes.ok) continue;
+                const rData = await rRes.json();
+                if (rData && rData.ok && rData.run) {
+                    const isCurApp = Boolean(currentApp && currentApp.id && rData.run.app_id === currentApp.id);
+                    ingestRunStepsIntoLatestCache(rData.run, isCurApp);
+                }
+            }
+            renderAgentsGallery();
+            refreshSelectedNodeResultBox();
+        } catch (_) { }
+    }
+
+    function renderStaticRunIntoTraceBox(r) {
+        const traceBox = document.getElementById('agent-graph-run-trace');
+        if (!traceBox || !r) return;
+        const steps = Array.isArray(r.steps) ? r.steps : [];
+        if (steps.length === 0) return;
+        if (r.session_id && !trackedRunId) {
+            trackedRunSessionId = r.session_id;
+            const openSessBtn = document.getElementById('ag-trace-open-sess-btn');
+            if (openSessBtn) {
+                openSessBtn.classList.remove('hidden');
+                openSessBtn.textContent = 'Open in Chat ↗';
+            }
+        }
+        traceBox.innerHTML = `
+            <div style="margin-bottom:7px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <span class="ag-status-pill ${escapeHtml(r.status || 'succeeded')}">${escapeHtml(String(r.status || 'succeeded').toUpperCase())}</span>
+                <span style="color:var(--text-muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.status_note || '')}</span>
+            </div>
+            ${steps.map((st, sIdx) => `
+                <div class="ag-trace-step">
+                    <div class="ag-trace-step-hdr">
+                        <span>#${st.step} ${escapeHtml(st.node_label || st.agent_title || 'Agent')}${st.iteration > 1 ? ` (Cycle ${st.iteration})` : ''}${st.converged ? ' ✓ Converged' : ''}</span>
+                        <span style="display:inline-flex; align-items:center; gap:7px; color:var(--text-muted); font-weight:400;">
+                            <span>${((st.duration_ms || 0) / 1000).toFixed(1)}s${st.tool_calls_count ? ` · ${st.tool_calls_count} tools` : ''}</span>
+                            <button type="button" class="ag-link-btn ag-step-preview-btn" data-step-idx="${sIdx}" title="View full formatted output in UI Preview">Preview ↗</button>
+                            <button type="button" class="ag-link-btn ag-step-oauth-btn" data-step-idx="${sIdx}" title="Send drafted message(s) to OAuth Approval Queue">Queue OAuth</button>
+                        </span>
+                    </div>
+                    <div class="ag-trace-step-out">${escapeHtml(st.output || '')}</div>
+                </div>
+            `).join('')}
+        `;
+        traceBox.querySelectorAll('.ag-step-preview-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const idx = parseInt(btn.getAttribute('data-step-idx') || '0', 10);
+                const st = steps[idx];
+                if (st) {
+                    openAgentOutputInPreview(st.node_label || st.agent_title || `Step #${st.step}`, st.output || '', {
+                        subtitle: r.title || '',
+                        input: st.input || '',
+                        durationMs: st.duration_ms || 0
+                    });
+                }
+            });
+        });
+        traceBox.querySelectorAll('.ag-step-oauth-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const idx = parseInt(btn.getAttribute('data-step-idx') || '0', 10);
+                const st = steps[idx];
+                if (st) {
+                    queueOutputOrExtractDraftsToOAuth(st.node_label || st.agent_title || `Step #${st.step}`, st.output || '', st.input || '');
+                }
+            });
+        });
+    }
+
+    async function hydrateLatestResultsForCurrentApp() {
+        if (!currentApp || !currentApp.id) return;
+        latestNodeResults = {};
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-runs`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !Array.isArray(d.runs)) return;
+            for (const summary of d.runs.slice(0, 15)) {
+                const rRes = await fetch(`${getApiBase()}/api/agent-runs/${encodeURIComponent(summary.id)}`);
+                if (!rRes.ok) continue;
+                const rData = await rRes.json();
+                if (rData && rData.ok && rData.run && rData.run.app_id === currentApp.id && Array.isArray(rData.run.steps) && rData.run.steps.length > 0) {
+                    const latestRun = rData.run;
+                    ingestRunStepsIntoLatestCache(latestRun, true);
+                    if (latestRun.node_statuses && Object.keys(activeNodeStatuses).length === 0) {
+                        activeNodeStatuses = latestRun.node_statuses;
+                    }
+                    if (!selectedNodeId || !(currentApp.nodes || []).some(x => x.node_id === selectedNodeId)) {
+                        const lastSt = latestRun.steps[latestRun.steps.length - 1];
+                        if (lastSt && lastSt.node_id && (currentApp.nodes || []).some(x => x.node_id === lastSt.node_id)) {
+                            selectedNodeId = lastSt.node_id;
+                        } else if (currentApp.nodes && currentApp.nodes[0]) {
+                            selectedNodeId = currentApp.nodes[0].node_id;
+                        }
+                    }
+                    renderGraph();
+                    renderNodeInspector();
+                    if (!trackedRunId) {
+                        renderStaticRunIntoTraceBox(latestRun);
+                    }
+                    break;
+                }
+            }
+            refreshSelectedNodeResultBox();
+        } catch (_) { }
+    }
+
+    async function autoAttachRunningBackgroundJob() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-runs`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !Array.isArray(d.runs)) return;
+            const activeRun = d.runs.find(r => r && (r.status === 'running' || r.status === 'queued'));
+            if (activeRun && !trackedRunId) {
+                trackActiveRun(activeRun.id, false);
+            }
+        } catch (_) { }
+    }
+
+    async function onTabActivated() {
+        await Promise.all([fetchAgents(), fetchApps(), refreshSchedulesAndRuns(), fetchOAuthProviders(), fetchOAuthQueue(), fetchStatus()]);
+        hydrateRecentResultsHistory();
+        if (hubCatalog.agents.length === 0 && hubCatalog.apps.length === 0) {
+            fetchHubCatalog(false);
+        }
+    }
+
+    function switchSubtab(subtabId) {
+        document.querySelectorAll('.agent-subtab').forEach(b => {
+            b.classList.toggle('active', b.getAttribute('data-subtab') === subtabId);
+        });
+        document.querySelectorAll('.agent-subpane').forEach(p => {
+            p.classList.toggle('active', p.id === subtabId);
+        });
+        if (subtabId === 'agents-pane-graph') {
+            populateGraphDropdowns();
+            renderGraph();
+            hydrateLatestResultsForCurrentApp();
+        } else if (subtabId === 'agents-pane-scheduler') {
+            refreshSchedulesAndRuns();
+        } else if (subtabId === 'agents-pane-oauth') {
+            fetchOAuthProviders();
+            fetchOAuthQueue();
+        } else if (subtabId === 'agents-pane-memory') {
+            fetchMemory();
+        } else if (subtabId === 'agents-pane-gateway') {
+            fetchGatewayConfig();
+        } else if (subtabId === 'agents-pane-hub') {
+            fetchHubCatalog(false);
+        }
+    }
+
+    async function fetchStatus() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/platform/status`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !d.ok) return;
+
+            const activeTotal = (d.active_bg_runs || 0) + (d.queued_bg_runs || 0);
+            const pill = document.getElementById('agent-runtime-status-pill');
+            const pillTxt = document.getElementById('agent-runtime-status-text');
+            if (pill && pillTxt) {
+                const busy = activeTotal > 0 || d.gpu_interactive_busy;
+                pill.classList.toggle('busy', busy);
+                if (d.active_bg_runs > 0) {
+                    pillTxt.textContent = `Running (${d.active_bg_runs} active${d.queued_bg_runs > 0 ? `, ${d.queued_bg_runs} queued` : ''})`;
+                } else if (d.queued_bg_runs > 0 && d.gpu_interactive_busy) {
+                    pillTxt.textContent = `Queued (${d.queued_bg_runs} waiting for GPU)`;
+                } else {
+                    pillTxt.textContent = `${d.agents_count || 0} Agents • ${d.apps_count || 0} Apps`;
+                }
+            }
+
+            const sideBadge = document.getElementById('sidebar-agents-badge');
+            const pendingOAuth = d.pending_oauth_actions || 0;
+            if (sideBadge) {
+                const count = activeTotal > 0 ? activeTotal : (pendingOAuth > 0 ? pendingOAuth : (d.enabled_schedules || 0));
+                sideBadge.textContent = String(count);
+                sideBadge.classList.toggle('hidden', count === 0);
+            }
+            const tabBadge = document.getElementById('agents-tab-badge');
+            if (tabBadge) {
+                const badgeCount = activeTotal + pendingOAuth;
+                if (badgeCount > 0) {
+                    tabBadge.style.display = 'inline-block';
+                    tabBadge.textContent = String(badgeCount);
+                } else {
+                    tabBadge.style.display = 'none';
+                }
+            }
+            const schBadge = document.getElementById('scheduler-active-count-badge');
+            if (schBadge) {
+                const sc = d.enabled_schedules || 0;
+                schBadge.textContent = String(sc);
+                schBadge.classList.toggle('hidden', sc === 0);
+            }
+            const oaBadge = document.getElementById('oauth-queue-count-badge');
+            if (oaBadge) {
+                oaBadge.textContent = String(pendingOAuth);
+                oaBadge.classList.toggle('hidden', pendingOAuth === 0);
+            }
+            pollBrowserStatusBadge();
+        } catch (_) { }
+    }
+
+    // ── 4.1 & 4.3: Agents Gallery, Node Designer, Thumbnail Capture & Distillation ──
+
+    async function fetchAgents() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/agents`);
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && Array.isArray(data.agents)) {
+                agents = data.agents;
+                renderAgentsGallery();
+                populateGraphDropdowns();
+            }
+        } catch (_) { }
+    }
+
+    function roleLabel(roleType, selfLoopEnabled) {
+        if (roleType === 'orchestrator') return '✦ Orchestrator';
+        if (roleType === 'self_iterating' || selfLoopEnabled) return '↻ Self-Iterating';
+        return '● Worker Node';
+    }
+
+    function renderAgentsGallery() {
+        const grid = document.getElementById('agents-gallery-grid');
+        if (!grid) return;
+        const q = (document.getElementById('agents-search-input')?.value || '').trim().toLowerCase();
+        const filtered = agents.filter(a => {
+            if (!q) return true;
+            const hay = `${a.title || ''} ${a.description || ''} ${a.role_type || ''} ${(a.tags || []).join(' ')}`.toLowerCase();
+            return hay.includes(q);
+        });
+
+        if (filtered.length === 0) {
+            grid.innerHTML = `<div class="agent-empty-state">${agents.length === 0
+                ? 'No Agents defined yet. Click <b>New Agent</b> or <b>Chat → Agent</b> to distill a conversation into a reusable Agent node.'
+                : 'No Agents match your search filter.'}</div>`;
+            return;
+        }
+
+        grid.innerHTML = '';
+        for (const ag of filtered) {
+            const slOn = Boolean(ag.self_loop && ag.self_loop.enabled);
+            const oaOn = Boolean(ag.oauth_capabilities && ag.oauth_capabilities.enabled);
+            const oaProvs = (oaOn && Array.isArray(ag.oauth_capabilities.providers)) ? ag.oauth_capabilities.providers : [];
+            const lastAgRes = latestAgentResults[ag.id] || null;
+            const rClass = ag.role_type === 'orchestrator' ? 'orchestrator' : (slOn ? 'self_iterating' : 'worker');
+            const color = ag.thumbnail_color || '#6366f1';
+            const icon = ag.thumbnail_icon || 'smart_toy';
+            const inName = (ag.input_contract && ag.input_contract.name) || 'input';
+            const outName = (ag.output_contract && ag.output_contract.name) || 'output';
+            const card = document.createElement('div');
+            card.className = 'agent-card';
+            card.innerHTML = `
+                <div class="agent-card-cover" style="background: linear-gradient(135deg, ${escapeHtml(color)}55, ${escapeHtml(color)}18);">
+                    ${ag.thumbnail
+                        ? `<img src="${escapeHtml(ag.thumbnail)}" alt="${escapeHtml(ag.title)}">`
+                        : `<span class="material-symbols-outlined cover-icon" style="color:${escapeHtml(color)};">${escapeHtml(icon)}</span>`}
+                    <span class="agent-role-badge ${rClass}">${escapeHtml(roleLabel(ag.role_type, slOn))}${slOn ? ` (${ag.self_loop.max_iterations || 3}×)` : ''}</span>
+                </div>
+                <div class="agent-card-body">
+                    <div class="agent-card-title">${escapeHtml(ag.title || 'Untitled Agent')}</div>
+                    <div class="agent-card-desc">${escapeHtml(ag.description || (ag.master_prompt || '').slice(0, 140))}</div>
+                    <div class="agent-tags-row">
+                        ${oaOn ? `<span class="agent-tag-chip" style="color:#34d399; border-color:rgba(52,211,153,0.4);">🔑 OAuth: ${escapeHtml(oaProvs.join(',') || 'enabled')}</span>` : ''}
+                        ${(ag.tags || []).slice(0, 4).map(t => `<span class="agent-tag-chip">#${escapeHtml(t)}</span>`).join('')}
+                    </div>
+                    <div class="agent-io-row">
+                        <span class="agent-io-pill" title="Input Port">IN:${escapeHtml(inName)}</span>
+                        <span>→</span>
+                        <span class="agent-io-pill" title="Output Port">OUT:${escapeHtml(outName)}</span>
+                        ${slOn ? '<span title="Output feeds back into Own Input">↻</span>' : ''}
+                    </div>
+                </div>
+                <div class="agent-card-footer">
+                    <button type="button" class="ag-btn ag-btn-primary" style="padding:3px 9px; font-size:11px;" data-act="run">
+                        <span class="material-symbols-outlined" style="font-size:14px;">play_arrow</span>
+                        <span>Run</span>
+                    </button>
+                    <div class="ag-card-icon-btns">
+                        ${lastAgRes && lastAgRes.output ? '<button type="button" class="ag-icon-btn" data-act="preview-out" title="Open Latest Output in UI Preview"><span class="material-symbols-outlined" style="color:#38bdf8;">visibility</span></button>' : ''}
+                        <button type="button" class="ag-icon-btn" data-act="edit" title="Edit Agent Node"><span class="material-symbols-outlined">edit</span></button>
+                        <button type="button" class="ag-icon-btn" data-act="schedule" title="Schedule Agent"><span class="material-symbols-outlined">schedule</span></button>
+                        <button type="button" class="ag-icon-btn" data-act="export-skill" title="Export as open-standard SKILL.md"><span class="material-symbols-outlined">menu_book</span></button>
+                        <button type="button" class="ag-icon-btn" data-act="publish" title="Scrub &amp; Publish / Export"><span class="material-symbols-outlined">ios_share</span></button>
+                        <button type="button" class="ag-icon-btn" data-act="delete" title="Delete Agent"><span class="material-symbols-outlined">delete</span></button>
+                    </div>
+                </div>
+            `;
+            card.querySelector('[data-act="run"]').addEventListener('click', () => openRunModal('agent', ag));
+            card.querySelector('[data-act="preview-out"]')?.addEventListener('click', () => {
+                openAgentOutputInPreview(ag.title || 'Agent Output', lastAgRes.output || '', {
+                    subtitle: lastAgRes._runTitle ? `From Run: ${lastAgRes._runTitle}` : 'Latest Agent Execution Output',
+                    input: lastAgRes.input || '',
+                    durationMs: lastAgRes.duration_ms || 0
+                });
+            });
+            card.querySelector('[data-act="edit"]').addEventListener('click', () => openAgentDesigner(ag));
+            card.querySelector('[data-act="export-skill"]')?.addEventListener('click', () => exportAgentSkillMd(ag.id));
+            card.querySelector('[data-act="schedule"]').addEventListener('click', () => {
+                switchSubtab('agents-pane-scheduler');
+                openScheduleForm({
+                    title: `Run ${ag.title}`,
+                    target_type: 'agent',
+                    target_id: ag.id,
+                    prompt: (ag.input_contract && ag.input_contract.default_value) || ''
+                });
+            });
+            card.querySelector('[data-act="publish"]').addEventListener('click', () => openPublishModal(ag));
+            card.querySelector('[data-act="delete"]').addEventListener('click', () => deleteAgent(ag.id));
+            grid.appendChild(card);
+        }
+    }
+
+    function buildDesignerToolsChecklist(selectedTools) {
+        const box = document.getElementById('agd-tools-checklist');
+        if (!box) return;
+        const sel = new Set(Array.isArray(selectedTools) ? selectedTools : []);
+        box.innerHTML = ALL_AGENT_TOOLS.map(t => `
+            <label class="ag-tool-pill">
+                <input type="checkbox" value="${escapeHtml(t)}" ${sel.has(t) ? 'checked' : ''}>
+                <span>${escapeHtml(t)}</span>
+            </label>
+        `).join('');
+    }
+
+    function openAgentDesigner(agentOrNull, subtitleOverride) {
+        const modal = document.getElementById('agent-designer-modal');
+        if (!modal) return;
+        const ag = (typeof agentOrNull === 'string')
+            ? (agents.find(x => x.id === agentOrNull) || null)
+            : agentOrNull;
+
+        document.getElementById('ag-designer-modal-title').textContent = ag && ag.id && !String(ag.id).startsWith('agt_draft')
+            ? `Edit Agent: ${ag.title || ''}`
+            : 'Define New Agent Node';
+        document.getElementById('ag-designer-modal-sub').textContent = subtitleOverride ||
+            'Configure Input → Agent → Output contract, self-iteration loop, thumbnail & distilled prompt';
+
+        document.getElementById('agd-id').value = (ag && ag.id && !String(ag.id).startsWith('agt_draft')) ? ag.id : '';
+        document.getElementById('agd-source-session').value = (ag && ag.source_session_id) || '';
+        document.getElementById('agd-title').value = (ag && ag.title) || '';
+        document.getElementById('agd-role-type').value = (ag && ag.role_type) || 'worker';
+        document.getElementById('agd-op-mode').value = (ag && ag.operational_mode) || 'agentic';
+        document.getElementById('agd-tags').value = (ag && Array.isArray(ag.tags)) ? ag.tags.join(', ') : '';
+        document.getElementById('agd-description').value = (ag && ag.description) || '';
+
+        const inc = (ag && ag.input_contract) || {};
+        const outc = (ag && ag.output_contract) || {};
+        document.getElementById('agd-in-name').value = inc.name || 'input';
+        document.getElementById('agd-in-type').value = inc.type || 'text';
+        document.getElementById('agd-in-default').value = inc.default_value || '';
+        document.getElementById('agd-out-name').value = outc.name || 'output';
+        document.getElementById('agd-out-type').value = outc.type || 'text';
+        document.getElementById('agd-out-state-key').value = outc.state_write_key || '';
+
+        const sl = (ag && ag.self_loop) || {};
+        const slEnabled = Boolean(sl.enabled || (ag && ag.role_type === 'self_iterating'));
+        document.getElementById('agd-selfloop-enabled').checked = slEnabled;
+        document.getElementById('agd-selfloop-max').value = sl.max_iterations || 3;
+        document.getElementById('agd-selfloop-stop-type').value = sl.stop_condition_type || 'token';
+        document.getElementById('agd-selfloop-token').value = sl.stop_token || '[[AGENT_DONE]]';
+        document.getElementById('agd-selfloop-tpl').value = sl.feedback_template || '';
+        toggleDesignerSelfLoopUI();
+
+        const oa = (ag && ag.oauth_capabilities) || {};
+        const oaEnabled = Boolean(oa.enabled);
+        const oaEl = document.getElementById('agd-oauth-enabled');
+        if (oaEl) oaEl.checked = oaEnabled;
+        const oaPol = document.getElementById('agd-oauth-policy');
+        if (oaPol) oaPol.value = oa.execution_policy || 'queue_for_review';
+        const oaProvSet = new Set(Array.isArray(oa.providers) && oa.providers.length > 0 ? oa.providers : ['reddit']);
+        document.querySelectorAll('#agd-oauth-providers-checklist input[type="checkbox"]').forEach(chk => {
+            chk.checked = oaProvSet.has(chk.value);
+        });
+        toggleDesignerOAuthUI();
+
+        document.getElementById('agd-master-prompt').value = (ag && ag.master_prompt) || '';
+        const smp = (ag && ag.sampling) || {};
+        document.getElementById('agd-temp').value = smp.temperature !== undefined ? smp.temperature : 0.25;
+        document.getElementById('agd-max-rounds').value = smp.max_tool_rounds || 35;
+        document.getElementById('agd-thinking').checked = smp.thinking_enabled !== false;
+
+        buildDesignerToolsChecklist((ag && Array.isArray(ag.tools))
+            ? ag.tools
+            : ['read_file', 'list_directory', 'search_files', 'write_file', 'edit_file', 'inspect_live_preview', 'web_search', 'fetch_url']);
+
+        designerThumbDataUrl = (ag && ag.thumbnail) || '';
+        document.getElementById('agd-thumb-color').value = (ag && ag.thumbnail_color) || '#6366f1';
+        document.getElementById('agd-thumb-icon').value = (ag && ag.thumbnail_icon) || 'smart_toy';
+        refreshThumbPreview();
+
+        modal.classList.remove('hidden');
+    }
+
+    function closeAgentDesigner() {
+        document.getElementById('agent-designer-modal')?.classList.add('hidden');
+    }
+
+    function onDesignerRoleChange() {
+        const role = document.getElementById('agd-role-type')?.value;
+        const slChk = document.getElementById('agd-selfloop-enabled');
+        if (role === 'self_iterating' && slChk) {
+            slChk.checked = true;
+            toggleDesignerSelfLoopUI();
+        } else if (role === 'orchestrator') {
+            document.getElementById('agd-thumb-icon').value = 'hub';
+            refreshThumbPreview();
+        }
+    }
+
+    function toggleDesignerSelfLoopUI() {
+        const checked = Boolean(document.getElementById('agd-selfloop-enabled')?.checked);
+        document.getElementById('agd-selfloop-fields')?.classList.toggle('hidden', !checked);
+    }
+
+    function toggleDesignerOAuthUI() {
+        const checked = Boolean(document.getElementById('agd-oauth-enabled')?.checked);
+        document.getElementById('agd-oauth-fields')?.classList.toggle('hidden', !checked);
+        if (checked) {
+            const qToolChk = document.querySelector('#agd-tools-checklist input[value="queue_oauth_action"]');
+            if (qToolChk) qToolChk.checked = true;
+        }
+    }
+
+    function insertPromptToken(tok) {
+        const ta = document.getElementById('agd-master-prompt');
+        if (!ta) return;
+        const start = ta.selectionStart || 0;
+        const end = ta.selectionEnd || 0;
+        ta.value = ta.value.slice(0, start) + tok + ta.value.slice(end);
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = start + tok.length;
+    }
+
+    function refreshThumbPreview() {
+        const box = document.getElementById('agd-thumb-preview');
+        const img = document.getElementById('agd-thumb-img');
+        const ico = document.getElementById('agd-thumb-fallback-icon');
+        const col = document.getElementById('agd-thumb-color')?.value || '#6366f1';
+        const iconName = document.getElementById('agd-thumb-icon')?.value || 'smart_toy';
+        if (!box || !img || !ico) return;
+        box.style.background = `linear-gradient(135deg, ${col}, #0f172a)`;
+        if (designerThumbDataUrl) {
+            img.src = designerThumbDataUrl;
+            img.classList.remove('hidden');
+            ico.classList.add('hidden');
+        } else {
+            img.classList.add('hidden');
+            ico.textContent = iconName;
+            ico.classList.remove('hidden');
+        }
+    }
+
+    function clearAgentThumbnail() {
+        designerThumbDataUrl = '';
+        refreshThumbPreview();
+    }
+
+    function downscaleCanvasOrImageToDataUrl(sourceEl) {
+        const outCv = document.createElement('canvas');
+        outCv.width = 320;
+        outCv.height = 196;
+        const ctx = outCv.getContext('2d');
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, outCv.width, outCv.height);
+        const sw = sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width || 320;
+        const sh = sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height || 196;
+        if (sw > 0 && sh > 0) {
+            const scale = Math.max(outCv.width / sw, outCv.height / sh);
+            const dw = sw * scale;
+            const dh = sh * scale;
+            ctx.drawImage(sourceEl, (outCv.width - dw) / 2, (outCv.height - dh) / 2, dw, dh);
+        }
+        return outCv.toDataURL('image/jpeg', 0.84);
+    }
+
+    function capturePreviewThumbnail() {
+        try {
+            // 1. Try active Live Preview iframe canvas (e.g. WebGL / Three.js / 2D game)
+            if (previewIframe && previewIframe.contentDocument) {
+                const canvases = Array.from(previewIframe.contentDocument.querySelectorAll('canvas'));
+                const bigCv = canvases.sort((a, b) => (b.width * b.height) - (a.width * a.height))[0];
+                if (bigCv && bigCv.width > 40 && bigCv.height > 40) {
+                    designerThumbDataUrl = downscaleCanvasOrImageToDataUrl(bigCv);
+                    refreshThumbPreview();
+                    notifyToast('Captured thumbnail from Live Preview canvas!');
+                    return true;
+                }
+            }
+            // 2. Try 3D Studio WebGL canvas
+            const threeCv = document.querySelector('#three-studio-container canvas');
+            if (threeCv && threeCv.width > 40 && threeCv.height > 40) {
+                designerThumbDataUrl = downscaleCanvasOrImageToDataUrl(threeCv);
+                refreshThumbPreview();
+                notifyToast('Captured thumbnail from 3D Studio canvas!');
+                return true;
+            }
+            // 3. Synthesize a crisp title-banner card thumbnail on canvas
+            const outCv = document.createElement('canvas');
+            outCv.width = 320;
+            outCv.height = 196;
+            const g = outCv.getContext('2d');
+            const col = document.getElementById('agd-thumb-color')?.value || '#6366f1';
+            const grd = g.createLinearGradient(0, 0, 320, 196);
+            grd.addColorStop(0, col);
+            grd.addColorStop(1, '#0f172a');
+            g.fillStyle = grd;
+            g.fillRect(0, 0, 320, 196);
+            g.fillStyle = 'rgba(255,255,255,0.92)';
+            g.font = 'bold 17px sans-serif';
+            const title = (document.getElementById('agd-title')?.value || 'Minnie Agent').slice(0, 28);
+            g.fillText(title, 18, 102);
+            g.fillStyle = 'rgba(255,255,255,0.62)';
+            g.font = '12px monospace';
+            g.fillText('MinnieTheMoEcher Agent Node', 18, 126);
+            designerThumbDataUrl = outCv.toDataURL('image/jpeg', 0.86);
+            refreshThumbPreview();
+            notifyToast('Generated stylized Agent cover thumbnail.');
+            return true;
+        } catch (e) {
+            notifyToast('Could not capture canvas directly (try uploading an image).');
+            return false;
+        }
+    }
+
+    function handleThumbnailUpload(event) {
+        const file = event?.target?.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+                designerThumbDataUrl = downscaleCanvasOrImageToDataUrl(img);
+                refreshThumbPreview();
+            };
+            img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+        event.target.value = '';
+    }
+
+    async function saveAgentFromDesigner(andPublish = false) {
+        const title = (document.getElementById('agd-title')?.value || '').trim();
+        const masterPrompt = (document.getElementById('agd-master-prompt')?.value || '').trim();
+        if (!title) {
+            notifyToast('Please enter a Title for the Agent.');
+            return;
+        }
+        if (!masterPrompt) {
+            notifyToast('Please provide a Master Prompt for the Agent.');
+            return;
+        }
+        const checkedTools = Array.from(document.querySelectorAll('#agd-tools-checklist input[type="checkbox"]:checked'))
+            .map(el => el.value);
+        const slEnabled = Boolean(document.getElementById('agd-selfloop-enabled')?.checked);
+        let roleType = document.getElementById('agd-role-type')?.value || 'worker';
+        if (slEnabled && roleType === 'worker') roleType = 'self_iterating';
+
+        const payload = {
+            id: document.getElementById('agd-id')?.value || undefined,
+            source_session_id: document.getElementById('agd-source-session')?.value || '',
+            title,
+            description: (document.getElementById('agd-description')?.value || '').trim(),
+            tags: (document.getElementById('agd-tags')?.value || '').split(',').map(s => s.trim()).filter(Boolean),
+            thumbnail: designerThumbDataUrl,
+            thumbnail_color: document.getElementById('agd-thumb-color')?.value || '#6366f1',
+            thumbnail_icon: document.getElementById('agd-thumb-icon')?.value || 'smart_toy',
+            role_type: roleType,
+            operational_mode: document.getElementById('agd-op-mode')?.value || 'agentic',
+            master_prompt: masterPrompt,
+            input_contract: {
+                name: (document.getElementById('agd-in-name')?.value || 'input').trim(),
+                type: document.getElementById('agd-in-type')?.value || 'text',
+                default_value: (document.getElementById('agd-in-default')?.value || '').trim()
+            },
+            output_contract: {
+                name: (document.getElementById('agd-out-name')?.value || 'output').trim(),
+                type: document.getElementById('agd-out-type')?.value || 'text',
+                state_write_key: (document.getElementById('agd-out-state-key')?.value || '').trim()
+            },
+            self_loop: {
+                enabled: slEnabled,
+                max_iterations: parseInt(document.getElementById('agd-selfloop-max')?.value || '3', 10) || 3,
+                stop_condition_type: document.getElementById('agd-selfloop-stop-type')?.value || 'token',
+                stop_token: (document.getElementById('agd-selfloop-token')?.value || '[[AGENT_DONE]]').trim(),
+                feedback_template: (document.getElementById('agd-selfloop-tpl')?.value || '').trim()
+            },
+            oauth_capabilities: {
+                enabled: Boolean(document.getElementById('agd-oauth-enabled')?.checked),
+                providers: Array.from(document.querySelectorAll('#agd-oauth-providers-checklist input[type="checkbox"]:checked')).map(el => el.value),
+                execution_policy: document.getElementById('agd-oauth-policy')?.value || 'queue_for_review'
+            },
+            tools: checkedTools,
+            sampling: {
+                temperature: parseFloat(document.getElementById('agd-temp')?.value || '0.25'),
+                max_tool_rounds: parseInt(document.getElementById('agd-max-rounds')?.value || '35', 10) || 35,
+                thinking_enabled: Boolean(document.getElementById('agd-thinking')?.checked)
+            }
+        };
+
+        try {
+            const res = await fetch(`${getApiBase()}/api/agents`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notifyToast(`Failed to save Agent: ${(data && data.error) || res.statusText}`);
+                return;
+            }
+            closeAgentDesigner();
+            await fetchAgents();
+            fetchStatus();
+            notifyToast(`Saved Agent "${data.agent.title}"`);
+            if (andPublish) {
+                openPublishModal(data.agent);
+            }
+        } catch (e) {
+            notifyToast(`Error saving Agent: ${e.message}`);
+        }
+    }
+
+    async function deleteAgent(agentId) {
+        if (!confirm('Delete this saved Agent definition?')) return;
+        try {
+            await fetch(`${getApiBase()}/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
+            await fetchAgents();
+            fetchStatus();
+            notifyToast('Agent deleted.');
+        } catch (_) { }
+    }
+
+    async function distillSessionToAgent(sessionId, event) {
+        if (event) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+        notifyToast('✨ Distilling multi-turn chat refinements into a reusable Agent...');
+        try {
+            const res = await fetch(`${getApiBase()}/api/agents/distill`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ session_id: sessionId })
+            });
+            if (res.status === 404) {
+                notifyToast('Distillation endpoint not found (404) — copy build\\moecher.exe to moecher.exe and restart Minnie.');
+                return;
+            }
+            const data = await res.json();
+            if (!res.ok || !data.ok || !data.agent) {
+                notifyToast(`Distillation failed: ${(data && data.error) || 'Empty session'}`);
+                return;
+            }
+            const draft = Object.assign({}, data.agent, { id: 'agt_draft' });
+            openAgentStudioPanel('agents-pane-gallery');
+            openAgentDesigner(draft, '✨ Distilled from saved chat trajectory — review prompt, set thumbnail/title, and click Save Agent!');
+            // Auto-capture Live Preview / 3D canvas thumbnail if available
+            if (!draft.thumbnail && previewIframe && previewIframe.contentDocument && previewIframe.contentDocument.querySelector('canvas')) {
+                capturePreviewThumbnail();
+            }
+        } catch (e) {
+            notifyToast(`Distillation error: ${e.message}`);
+        }
+    }
+
+    async function distillActiveOrPickSession() {
+        if (Array.isArray(chatHistory) && chatHistory.length > 0) {
+            notifyToast('✨ Distilling active conversation into a reusable Agent...');
+            try {
+                const res = await fetch(`${getApiBase()}/api/agents/distill`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        session_id: currentSessionId || '',
+                        title: currentSessionTitle || 'Active Chat',
+                        chat_history: chatHistory
+                    })
+                });
+                const data = await res.json();
+                if (res.ok && data.ok && data.agent) {
+                    const draft = Object.assign({}, data.agent, { id: 'agt_draft' });
+                    openAgentStudioPanel('agents-pane-gallery');
+                    openAgentDesigner(draft, '✨ Distilled from active chat — customize title, thumbnail & loop settings, then Save!');
+                    if (previewIframe && previewIframe.contentDocument && previewIframe.contentDocument.querySelector('canvas')) {
+                        capturePreviewThumbnail();
+                    }
+                    return;
+                }
+            } catch (_) { }
+        }
+        // If active chat is empty, try most recent saved session
+        try {
+            const sRes = await fetch(`${getApiBase()}/api/sessions`);
+            const sData = await sRes.json();
+            if (sData && Array.isArray(sData.sessions) && sData.sessions.length > 0) {
+                return distillSessionToAgent(sData.sessions[0].id);
+            }
+        } catch (_) { }
+        notifyToast('Start or load a chat session first, or click the ✨ icon on any Saved Session in the sidebar.');
+    }
+
+    function triggerImportFile() {
+        document.getElementById('agent-import-file-input')?.click();
+    }
+
+    function handleImportFile(event) {
+        const file = event?.target?.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+            try {
+                const manifest = JSON.parse(reader.result);
+                const res = await fetch(`${getApiBase()}/api/agent-hub/import`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ manifest, allow_host_exec: false })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.ok) {
+                    notifyToast(`Import failed: ${(data && data.error) || 'Invalid JSON'}`);
+                    return;
+                }
+                await Promise.all([fetchAgents(), fetchApps(), fetchStatus()]);
+                if (data.kind === 'app' && data.app) {
+                    switchSubtab('agents-pane-graph');
+                    selectApp(data.app.id);
+                    notifyToast(`Imported Multi-Agent Application "${data.app.title}"`);
+                } else {
+                    switchSubtab('agents-pane-gallery');
+                    notifyToast(`Imported Agent "${data.agent.title}" (safe sandbox defaults applied)`);
+                }
+            } catch (e) {
+                notifyToast(`JSON parse error: ${e.message}`);
+            }
+        };
+        reader.readAsText(file);
+        event.target.value = '';
+    }
+
+    // ── Launch Modal: Interactive Live Chat (with Self-Loop!) & Headless Runtime ──
+
+    function openRunModal(kind, item, prefillOpts = null) {
+        pendingRunTarget = {
+            kind,
+            item,
+            fromGraphNodeId: (prefillOpts && prefillOpts.fromGraphNodeId) || ''
+        };
+        const modal = document.getElementById('agent-run-modal');
+        if (!modal) return;
+        document.getElementById('ag-run-modal-title').textContent = kind === 'app'
+            ? `Run Agentic Application: ${item.title}`
+            : `Launch Agent: ${item.title}`;
+        const slNote = (kind === 'agent' && item.self_loop && item.self_loop.enabled)
+            ? ` • Self-Iterating up to ${item.self_loop.max_iterations || 3} cycles (Output → Own Input)`
+            : '';
+        const prefillNote = (prefillOpts && prefillOpts.note) ? ` • ${prefillOpts.note}` : '';
+        document.getElementById('ag-run-modal-desc').textContent = (item.description || '') + slNote + prefillNote;
+        const inName = (item.input_contract && item.input_contract.name) || 'input';
+        document.getElementById('ag-run-input-label').textContent = kind === 'app'
+            ? 'Application Entry Input'
+            : `Agent Input (\`${inName}\`)`;
+        const defaultInput = (prefillOpts && prefillOpts.input !== undefined)
+            ? prefillOpts.input
+            : ((item.input_contract && item.input_contract.default_value) || '');
+        const defaultState = (prefillOpts && prefillOpts.initialState !== undefined)
+            ? prefillOpts.initialState
+            : (kind === 'app' ? (item.initial_global_state || {}) : {});
+        document.getElementById('ag-run-input-text').value = defaultInput;
+        document.getElementById('ag-run-state-text').value = JSON.stringify(defaultState || {}, null, 2);
+
+        const liveChatBtn = document.getElementById('ag-run-live-chat-btn');
+        if (liveChatBtn) {
+            liveChatBtn.style.display = 'inline-flex';
+        }
+        modal.classList.remove('hidden');
+    }
+
+    function closeRunModal() {
+        document.getElementById('agent-run-modal')?.classList.add('hidden');
+    }
+
+    function composeAgentPromptText(agent, inputVal, stateObj, iteration, maxIters, prevOutput) {
+        let master = String(agent.master_prompt || '');
+        const stateStr = stateObj && Object.keys(stateObj).length > 0 ? JSON.stringify(stateObj, null, 2) : '{}';
+        const usedIn = master.includes('{{input}}');
+        const usedSt = master.includes('{{state}}');
+        const usedPrev = master.includes('{{prev_output}}');
+
+        master = master.split('{{input}}').join(inputVal || '')
+            .split('{{state}}').join(stateStr)
+            .split('{{prev_output}}').join(prevOutput || '')
+            .split('{{iteration}}').join(String(iteration));
+
+        let out = master.trim();
+        if (!usedIn && inputVal) {
+            out += `\n\n## Agent Input (\`${(agent.input_contract && agent.input_contract.name) || 'input'}\`):\n${inputVal}`;
+        }
+        if (!usedSt && stateObj && Object.keys(stateObj).length > 0) {
+            out += `\n\n## Shared Global State:\n\`\`\`json\n${stateStr}\n\`\`\``;
+        }
+        if (iteration > 1 && !usedPrev) {
+            const stopTok = (agent.self_loop && agent.self_loop.stop_token) || '[[AGENT_DONE]]';
+            out += `\n\n## Self-Iteration Feedback Loop (Cycle ${iteration} of ${maxIters} — Output → Own Input):\n` +
+                `Review your previous cycle's output and any workspace artifacts/live preview diagnostics:\n---\n${(prevOutput || '').slice(0, 3500)}\n---\n` +
+                `Apply concrete improvements or bug fixes now, and append \`${stopTok}\` once every requirement is verified complete.`;
+        }
+        return out.trim();
+    }
+
+    async function runAgentLiveInChat(agent, inputVal, initState) {
+        if (isGenerating) {
+            notifyToast('An interactive generation is already in progress.');
+            return;
+        }
+        startNewChatSession();
+        currentSessionTitle = `🤖 ${agent.title}`;
+        const targetMode = agent.operational_mode === 'chat' ? 'chat' : 'agentic';
+        if (typeof setOperationalMode === 'function' && currentOperationalMode !== targetMode) {
+            await setOperationalMode(targetMode);
+        }
+
+        const sl = agent.self_loop || {};
+        const loopOn = Boolean(sl.enabled);
+        const maxIters = loopOn ? Math.max(1, Math.min(20, Number(sl.max_iterations) || 3)) : 1;
+        const stopTok = sl.stop_token || '[[AGENT_DONE]]';
+        let prevOut = '';
+
+        for (let iter = 1; iter <= maxIters; iter++) {
+            const promptText = composeAgentPromptText(agent, inputVal, initState, iter, maxIters, prevOut);
+            chatInput.value = promptText;
+            await sendMessage();
+            // Extract latest assistant message after round completion
+            let lastAsst = '';
+            for (let i = chatHistory.length - 1; i >= 0; i--) {
+                if (chatHistory[i] && chatHistory[i].role === 'assistant' && chatHistory[i].content) {
+                    lastAsst = String(chatHistory[i].content);
+                    break;
+                }
+            }
+            prevOut = lastAsst;
+            if (!loopOn || !lastAsst) break;
+            if (stopTok && lastAsst.includes(stopTok)) {
+                notifyToast(`✓ Self-Iterating Agent "${agent.title}" converged on Cycle ${iter}/${maxIters}!`);
+                break;
+            }
+            if (sl.stop_condition_type === 'json_done' && /"done"\s*:\s*true/.test(lastAsst)) {
+                notifyToast(`✓ Self-Iterating Agent "${agent.title}" converged on Cycle ${iter}/${maxIters}!`);
+                break;
+            }
+            if (iter < maxIters) {
+                notifyToast(`↻ Self-Iterating "${agent.title}": feeding Cycle ${iter} output into Cycle ${iter + 1}/${maxIters}...`);
+            }
+        }
+    }
+
+    async function confirmRunModal(execMode) {
+        if (!pendingRunTarget) return;
+        const { kind, item } = pendingRunTarget;
+        const inputVal = (document.getElementById('ag-run-input-text')?.value || '').trim();
+        let initState = {};
+        try {
+            const rawSt = (document.getElementById('ag-run-state-text')?.value || '').trim();
+            if (rawSt) initState = JSON.parse(rawSt);
+        } catch (e) {
+            notifyToast(`Invalid Initial Global State JSON: ${e.message}`);
+            return;
+        }
+        const fromGraphNodeId = pendingRunTarget.fromGraphNodeId || '';
+        closeRunModal();
+
+        // Single-Agent interactive browser mode ONLY when 3D/preview tools are needed AND backend OAuth publishing is NOT active
+        const hasOAuthPublishing = kind === 'agent' && (
+            Boolean(item.oauth_capabilities && item.oauth_capabilities.enabled) ||
+            (Array.isArray(item.tools) && item.tools.includes('queue_oauth_action'))
+        );
+        const hasBrowserOnlyTools = kind === 'agent' && !hasOAuthPublishing && Array.isArray(item.tools) &&
+            item.tools.some(t => t === 'create_3d_model' || t === 'model_3d');
+        if (kind === 'agent' && execMode === 'live_chat' && hasBrowserOnlyTools) {
+            return runAgentLiveInChat(item, inputVal, initState);
+        }
+
+        const watchInChat = (execMode === 'live_chat') || (!isGenerating && (!chatHistory || chatHistory.length === 0));
+        const url = kind === 'app'
+            ? `${getApiBase()}/api/agent-apps/${encodeURIComponent(item.id)}/run`
+            : `${getApiBase()}/api/agents/${encodeURIComponent(item.id)}/run`;
+        try {
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ input: inputVal, initial_state: initState })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notifyToast(`Launch failed: ${(data && data.error) || res.statusText}`);
+                return;
+            }
+            notifyToast(`Launched "${item.title}"${watchInChat ? ' — streaming live in Chat!' : ` (Run ${data.run_id})`}`);
+            fetchStatus();
+            fetchSessionsList();
+            if (kind === 'app' || fromGraphNodeId) {
+                openAgentStudioPanel('agents-pane-graph');
+                trackActiveRun(data.run_id, watchInChat);
+            } else {
+                openAgentStudioPanel('agents-pane-scheduler');
+                trackActiveRun(data.run_id, watchInChat);
+            }
+        } catch (e) {
+            notifyToast(`Launch error: ${e.message}`);
+        }
+    }
+
+    // ── 4.2: Visual Multi-Agent & Orchestrator Graph Builder ────────────────────
+
+    async function fetchApps() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-apps`);
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && Array.isArray(data.apps)) {
+                apps = data.apps;
+                if (!currentApp && apps.length > 0) {
+                    currentApp = JSON.parse(JSON.stringify(apps[0]));
+                } else if (currentApp) {
+                    const refreshed = apps.find(a => a.id === currentApp.id);
+                    if (refreshed) currentApp = JSON.parse(JSON.stringify(refreshed));
+                }
+                populateGraphDropdowns();
+                syncAppHeaderFields();
+                renderGraph();
+                hydrateLatestResultsForCurrentApp();
+            }
+        } catch (_) { }
+    }
+
+    function populateGraphDropdowns() {
+        const appSel = document.getElementById('agent-app-select');
+        if (appSel) {
+            appSel.innerHTML = apps.length === 0
+                ? '<option value="">(Unsaved New App)</option>'
+                : apps.map(a => `<option value="${escapeHtml(a.id)}" ${currentApp && currentApp.id === a.id ? 'selected' : ''}>${escapeHtml(a.title)}</option>`).join('');
+        }
+        const addNodeSel = document.getElementById('graph-add-node-agent-select');
+        if (addNodeSel) {
+            addNodeSel.innerHTML = agents.length === 0
+                ? '<option value="">No saved Agents</option>'
+                : agents.map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.title)}</option>`).join('');
+        }
+    }
+
+    function syncAppHeaderFields() {
+        if (!currentApp) {
+            createNewApp();
+            return;
+        }
+        const titleEl = document.getElementById('agent-app-title-input');
+        if (titleEl) titleEl.value = currentApp.title || '';
+        const stEl = document.getElementById('agent-app-global-state-input');
+        if (stEl) stEl.value = JSON.stringify(currentApp.initial_global_state || {}, null, 2);
+    }
+
+    function selectApp(appId) {
+        const found = apps.find(a => a.id === appId);
+        if (!found) return;
+        currentApp = JSON.parse(JSON.stringify(found));
+        selectedNodeId = null;
+        activeNodeStatuses = {};
+        syncAppHeaderFields();
+        renderGraph();
+        renderNodeInspector();
+        hydrateLatestResultsForCurrentApp();
+    }
+
+    function createNewApp() {
+        currentApp = {
+            id: '',
+            title: 'New Multi-Agent Application',
+            description: 'Composable multi-agent workflow with shared Global State',
+            tags: ['multi-agent'],
+            entry_node_id: '',
+            max_graph_steps: 20,
+            initial_global_state: { status: 'initialized' },
+            nodes: [],
+            edges: []
+        };
+        selectedNodeId = null;
+        activeNodeStatuses = {};
+        syncAppHeaderFields();
+        renderGraph();
+        renderNodeInspector();
+    }
+
+    function addNodeToGraph() {
+        if (!currentApp) createNewApp();
+        const agId = document.getElementById('graph-add-node-agent-select')?.value;
+        const ag = agents.find(a => a.id === agId);
+        if (!ag) {
+            notifyToast('Create or import at least one Agent first.');
+            return;
+        }
+        const idx = (currentApp.nodes.length || 0) + 1;
+        const nid = `node_${Date.now().toString(36).slice(-4)}_${idx}`;
+        const newNode = {
+            node_id: nid,
+            agent_id: ag.id,
+            label: ag.title.slice(0, 28),
+            x: 60 + ((idx - 1) % 3) * 245,
+            y: 60 + Math.floor((idx - 1) / 3) * 130,
+            is_orchestrator: ag.role_type === 'orchestrator',
+            self_loop_enabled: Boolean(ag.self_loop && ag.self_loop.enabled),
+            self_loop_max: (ag.self_loop && ag.self_loop.max_iterations) || 3,
+            state_write_key: (ag.output_contract && ag.output_contract.state_write_key) || '',
+            input_template: ''
+        };
+        currentApp.nodes.push(newNode);
+        if (!currentApp.entry_node_id) currentApp.entry_node_id = nid;
+        selectedNodeId = nid;
+        renderGraph();
+        renderNodeInspector();
+    }
+
+    function renderGraph() {
+        const layer = document.getElementById('agent-graph-nodes-layer');
+        if (!layer) return;
+        layer.innerHTML = '';
+        if (!currentApp || !Array.isArray(currentApp.nodes)) return;
+
+        for (const n of currentApp.nodes) {
+            const ag = agents.find(a => a.id === n.agent_id);
+            const isEntry = currentApp.entry_node_id === n.node_id;
+            const isOrch = Boolean(n.is_orchestrator || (ag && ag.role_type === 'orchestrator'));
+            const hasSelfEdge = currentApp.edges.some(e => e.from_node === n.node_id && e.to_node === n.node_id);
+            const isLoop = Boolean(n.self_loop_enabled || hasSelfEdge || (ag && ag.self_loop && ag.self_loop.enabled));
+            const st = activeNodeStatuses[n.node_id] || 'idle';
+
+            const el = document.createElement('div');
+            el.className = `ag-graph-node${selectedNodeId === n.node_id ? ' selected' : ''}${st !== 'idle' ? ` status-${st}` : ''}`;
+            el.style.left = `${Math.max(10, Number(n.x) || 40)}px`;
+            el.style.top = `${Math.max(10, Number(n.y) || 40)}px`;
+            el.dataset.nodeId = n.node_id;
+
+            const icon = isOrch ? 'hub' : (isLoop ? 'autorenew' : ((ag && ag.thumbnail_icon) || 'smart_toy'));
+            el.innerHTML = `
+                <div class="ag-port port-in" data-port="in" data-node="${escapeHtml(n.node_id)}" title="IN Port (Drop wire here to connect)"></div>
+                <div class="ag-node-hdr">
+                    <span class="material-symbols-outlined" style="font-size:15px; color:${isOrch ? '#fbbf24' : '#a78bfa'};">${escapeHtml(icon)}</span>
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(n.label || n.node_id)}</span>
+                </div>
+                <div class="ag-node-badges">
+                    ${isEntry ? '<span class="ag-node-chip entry">★ START</span>' : ''}
+                    ${isOrch ? '<span class="ag-node-chip orch">✦ Orchestrator</span>' : ''}
+                    ${isLoop ? `<span class="ag-node-chip loop">↻ ${n.self_loop_max || 3}× Loop</span>` : ''}
+                    ${n.state_write_key ? `<span class="ag-node-chip">→ state.${escapeHtml(n.state_write_key)}</span>` : ''}
+                </div>
+                <div class="ag-port port-out" data-port="out" data-node="${escapeHtml(n.node_id)}" title="OUT Port (Drag to connect to another node or self)"></div>
+            `;
+
+            el.addEventListener('mousedown', (ev) => {
+                if (ev.target.classList.contains('ag-port')) return;
+                selectGraphNode(n.node_id);
+                const stage = document.getElementById('agent-graph-stage');
+                dragState = {
+                    type: 'node',
+                    nodeId: n.node_id,
+                    startX: ev.clientX + (stage ? stage.scrollLeft : 0),
+                    startY: ev.clientY + (stage ? stage.scrollTop : 0),
+                    origX: Number(n.x) || 40,
+                    origY: Number(n.y) || 40
+                };
+            });
+
+            const outPort = el.querySelector('.port-out');
+            outPort.addEventListener('mousedown', (ev) => {
+                ev.stopPropagation();
+                ev.preventDefault();
+                const stage = document.getElementById('agent-graph-stage');
+                const rect = stage.getBoundingClientRect();
+                dragState = {
+                    type: 'wire',
+                    fromNodeId: n.node_id,
+                    startX: (Number(n.x) || 40) + 208,
+                    startY: (Number(n.y) || 40) + 33,
+                    curX: ev.clientX - rect.left + stage.scrollLeft,
+                    curY: ev.clientY - rect.top + stage.scrollTop
+                };
+            });
+
+            layer.appendChild(el);
+        }
+        renderGraphEdges();
+    }
+
+    function buildBezierPath(x1, y1, x2, y2) {
+        const dx = Math.max(55, Math.abs(x2 - x1) * 0.5);
+        return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    }
+
+    function renderGraphEdges() {
+        const g = document.getElementById('agent-graph-edges-group');
+        if (!g) return;
+        g.innerHTML = '';
+        if (!currentApp || !Array.isArray(currentApp.edges)) return;
+
+        const nodeMap = new Map((currentApp.nodes || []).map(n => [n.node_id, n]));
+        for (const e of currentApp.edges) {
+            const fn = nodeMap.get(e.from_node);
+            const tn = nodeMap.get(e.to_node);
+            if (!fn || !tn) continue;
+
+            const fx = (Number(fn.x) || 40) + 208;
+            const fy = (Number(fn.y) || 40) + 33;
+            const tx = (Number(tn.x) || 40);
+            const ty = (Number(tn.y) || 40) + 33;
+            const isOrchEdge = e.condition === 'on_dispatch';
+
+            let d = '';
+            let lx = (fx + tx) / 2;
+            let ly = (fy + ty) / 2 - 6;
+            if (e.from_node === e.to_node) {
+                // Self-iteration feedback arc above the node
+                const nx = Number(fn.x) || 40;
+                const ny = Number(fn.y) || 40;
+                d = `M ${nx + 208} ${ny + 28} C ${nx + 255} ${ny - 38}, ${nx - 45} ${ny - 38}, ${nx} ${ny + 28}`;
+                lx = nx + 104;
+                ly = ny - 24;
+            } else {
+                d = buildBezierPath(fx, fy, tx, ty);
+            }
+
+            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            path.setAttribute('d', d);
+            path.setAttribute('class', `ag-edge-path${isOrchEdge ? ' orch-edge' : ''}`);
+            path.setAttribute('marker-end', isOrchEdge ? 'url(#ag-arrow-orch)' : 'url(#ag-arrow)');
+            path.addEventListener('click', () => {
+                selectGraphNode(e.from_node);
+            });
+            g.appendChild(path);
+
+            const lblTxt = e.label || (e.condition && e.condition !== 'always' ? e.condition : '');
+            if (lblTxt) {
+                const txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                txt.setAttribute('x', String(lx));
+                txt.setAttribute('y', String(ly));
+                txt.setAttribute('text-anchor', 'middle');
+                txt.setAttribute('class', 'ag-edge-label');
+                txt.textContent = lblTxt;
+                g.appendChild(txt);
+            }
+        }
+    }
+
+    function setupGraphMouseHandlers() {
+        window.addEventListener('mousemove', (ev) => {
+            if (!dragState || !currentApp) return;
+            const stage = document.getElementById('agent-graph-stage');
+            if (!stage) return;
+            if (dragState.type === 'node') {
+                const n = currentApp.nodes.find(x => x.node_id === dragState.nodeId);
+                if (!n) return;
+                const curX = ev.clientX + stage.scrollLeft;
+                const curY = ev.clientY + stage.scrollTop;
+                n.x = Math.max(12, Math.round(dragState.origX + (curX - dragState.startX)));
+                n.y = Math.max(12, Math.round(dragState.origY + (curY - dragState.startY)));
+                const domNode = document.querySelector(`.ag-graph-node[data-node-id="${n.node_id}"]`);
+                if (domNode) {
+                    domNode.style.left = `${n.x}px`;
+                    domNode.style.top = `${n.y}px`;
+                }
+                renderGraphEdges();
+            } else if (dragState.type === 'wire') {
+                const rect = stage.getBoundingClientRect();
+                const cx = ev.clientX - rect.left + stage.scrollLeft;
+                const cy = ev.clientY - rect.top + stage.scrollTop;
+                const preview = document.getElementById('agent-graph-wire-preview');
+                if (preview) {
+                    preview.classList.remove('hidden');
+                    preview.setAttribute('d', buildBezierPath(dragState.startX, dragState.startY, cx, cy));
+                }
+            }
+        });
+
+        window.addEventListener('mouseup', (ev) => {
+            if (!dragState) return;
+            if (dragState.type === 'wire' && currentApp) {
+                const preview = document.getElementById('agent-graph-wire-preview');
+                if (preview) preview.classList.add('hidden');
+                const portEl = ev.target && ev.target.closest ? ev.target.closest('.ag-port.port-in') : null;
+                if (portEl) {
+                    const toNodeId = portEl.getAttribute('data-node');
+                    const fromNodeId = dragState.fromNodeId;
+                    if (toNodeId && fromNodeId) {
+                        if (toNodeId === fromNodeId) {
+                            const fn = currentApp.nodes.find(x => x.node_id === fromNodeId);
+                            if (fn) {
+                                fn.self_loop_enabled = !fn.self_loop_enabled;
+                                notifyToast(fn.self_loop_enabled
+                                    ? `Enabled Self-Iteration loop (Output → Own Input) on "${fn.label}"`
+                                    : `Disabled Self-Iteration loop on "${fn.label}"`);
+                            }
+                        } else if (!currentApp.edges.some(e => e.from_node === fromNodeId && e.to_node === toNodeId)) {
+                            const fn = currentApp.nodes.find(x => x.node_id === fromNodeId);
+                            const defaultCond = (fn && fn.is_orchestrator) ? 'on_dispatch' : 'always';
+                            currentApp.edges.push({
+                                edge_id: `e_${Date.now().toString(36)}`,
+                                from_node: fromNodeId,
+                                to_node: toNodeId,
+                                condition: defaultCond,
+                                label: defaultCond === 'on_dispatch' ? 'dispatch' : ''
+                            });
+                        }
+                        renderGraph();
+                        renderNodeInspector();
+                    }
+                }
+            }
+            dragState = null;
+        });
+    }
+
+    function selectGraphNode(nodeId) {
+        selectedNodeId = nodeId;
+        document.querySelectorAll('.ag-graph-node').forEach(el => {
+            el.classList.toggle('selected', el.dataset.nodeId === nodeId);
+        });
+        renderNodeInspector();
+    }
+
+    function setupGraphSplitResizers() {
+        const graphPane = document.getElementById('agents-pane-graph');
+        const bottomSplit = document.getElementById('agent-graph-bottom-split');
+        const vResizer = document.getElementById('agent-graph-v-resizer');
+        const hResizer = document.getElementById('agent-graph-h-resizer');
+
+        if (bottomSplit) {
+            const savedH = parseInt(localStorage.getItem('moecher_ag_bottom_h') || '', 10);
+            if (!isNaN(savedH) && savedH >= 135 && savedH <= 1100) {
+                bottomSplit.style.height = `${savedH}px`;
+            }
+            const savedPct = parseFloat(localStorage.getItem('moecher_ag_left_pct') || '');
+            if (!isNaN(savedPct) && savedPct >= 20 && savedPct <= 80) {
+                bottomSplit.style.setProperty('--ag-left-pct', `${savedPct.toFixed(1)}%`);
+            }
+        }
+
+        if (vResizer && bottomSplit && graphPane) {
+            let draggingV = false;
+            let startY = 0;
+            let startH = 0;
+            vResizer.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                if (bottomSplit.classList.contains('maximized')) {
+                    bottomSplit.classList.remove('maximized');
+                    syncMaximizeBtnUI(false);
+                }
+                draggingV = true;
+                startY = e.clientY;
+                startH = bottomSplit.getBoundingClientRect().height;
+                vResizer.classList.add('dragging');
+                vResizer.setPointerCapture(e.pointerId);
+            });
+            vResizer.addEventListener('pointermove', (e) => {
+                if (!draggingV) return;
+                const paneH = graphPane.getBoundingClientRect().height || window.innerHeight;
+                const maxH = Math.max(220, paneH - 145);
+                const nextH = Math.round(Math.max(135, Math.min(maxH, startH + (startY - e.clientY))));
+                bottomSplit.style.height = `${nextH}px`;
+            });
+            const endDragV = (e) => {
+                if (!draggingV) return;
+                draggingV = false;
+                vResizer.classList.remove('dragging');
+                try { vResizer.releasePointerCapture(e.pointerId); } catch (_) { }
+                const curH = Math.round(bottomSplit.getBoundingClientRect().height);
+                if (curH >= 135) localStorage.setItem('moecher_ag_bottom_h', String(curH));
+            };
+            vResizer.addEventListener('pointerup', endDragV);
+            vResizer.addEventListener('pointercancel', endDragV);
+            vResizer.addEventListener('dblclick', () => {
+                bottomSplit.classList.remove('maximized');
+                bottomSplit.style.height = '';
+                localStorage.removeItem('moecher_ag_bottom_h');
+                syncMaximizeBtnUI(false);
+            });
+        }
+
+        if (hResizer && bottomSplit) {
+            let draggingH = false;
+            hResizer.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                draggingH = true;
+                hResizer.classList.add('dragging');
+                hResizer.setPointerCapture(e.pointerId);
+            });
+            hResizer.addEventListener('pointermove', (e) => {
+                if (!draggingH) return;
+                const rect = bottomSplit.getBoundingClientRect();
+                if (!rect.width) return;
+                const pct = Math.max(22, Math.min(78, ((e.clientX - rect.left) / rect.width) * 100));
+                bottomSplit.style.setProperty('--ag-left-pct', `${pct.toFixed(1)}%`);
+            });
+            const endDragH = (e) => {
+                if (!draggingH) return;
+                draggingH = false;
+                hResizer.classList.remove('dragging');
+                try { hResizer.releasePointerCapture(e.pointerId); } catch (_) { }
+                const raw = bottomSplit.style.getPropertyValue('--ag-left-pct');
+                const val = parseFloat(raw);
+                if (!isNaN(val)) localStorage.setItem('moecher_ag_left_pct', val.toFixed(1));
+            };
+            hResizer.addEventListener('pointerup', endDragH);
+            hResizer.addEventListener('pointercancel', endDragH);
+            hResizer.addEventListener('dblclick', () => {
+                bottomSplit.style.setProperty('--ag-left-pct', '50%');
+                localStorage.removeItem('moecher_ag_left_pct');
+            });
+        }
+    }
+
+    function syncMaximizeBtnUI(isMax) {
+        const icon = document.getElementById('ag-bottom-maximize-icon');
+        const lbl = document.getElementById('ag-bottom-maximize-lbl');
+        if (icon) icon.textContent = isMax ? 'close_fullscreen' : 'open_in_full';
+        if (lbl) lbl.textContent = isMax ? 'Restore Split' : 'Expand';
+    }
+
+    function toggleBottomSplitMaximize() {
+        const bottomSplit = document.getElementById('agent-graph-bottom-split');
+        if (!bottomSplit) return;
+        const isMax = bottomSplit.classList.toggle('maximized');
+        syncMaximizeBtnUI(isMax);
+    }
+
+    function runGraphNodeStandalone(nodeId) {
+        if (!currentApp) return;
+        const n = (currentApp.nodes || []).find(x => x.node_id === nodeId);
+        if (!n) return;
+        const ag = agents.find(x => x.id === n.agent_id);
+        if (!ag) {
+            notifyToast('Backing Agent definition not found in My Agents.');
+            return;
+        }
+        // Resolve upstream input automatically from last node run OR incoming connected upstream node's saved output!
+        const ownRes = latestNodeResults[n.node_id] || null;
+        let prefillInput = '';
+        let sourceNote = '';
+        const incomingEdges = (currentApp.edges || []).filter(e => e.to_node === n.node_id);
+        for (const edge of incomingEdges) {
+            const upRes = latestNodeResults[edge.from_node];
+            if (upRes && upRes.output) {
+                prefillInput = String(upRes.output);
+                const upNode = (currentApp.nodes || []).find(x => x.node_id === edge.from_node);
+                sourceNote = `Pre-filled from upstream "${(upNode && upNode.label) || edge.from_node}" output`;
+                break;
+            }
+        }
+        if (!prefillInput && ownRes && ownRes.input) {
+            prefillInput = String(ownRes.input);
+            sourceNote = 'Pre-filled with previous input received by this node';
+        }
+        let stateObj = currentApp.initial_global_state || {};
+        try {
+            const rawSt = (document.getElementById('agent-app-global-state-input')?.value || '').trim();
+            if (rawSt) stateObj = JSON.parse(rawSt);
+        } catch (_) { }
+        openRunModal('agent', ag, {
+            input: prefillInput,
+            initialState: stateObj,
+            fromGraphNodeId: n.node_id,
+            note: sourceNote
+        });
+    }
+
+    function renderNodeInspector() {
+        const body = document.getElementById('ag-node-inspector-body');
+        if (!body || !currentApp) return;
+        const n = (currentApp.nodes || []).find(x => x.node_id === selectedNodeId);
+        if (!n) {
+            body.innerHTML = '<div class="ag-muted-note">Select a node on the canvas above to inspect its final output, preview deliverables, run that node standalone, or configure connections.</div>';
+            return;
+        }
+        const outEdges = (currentApp.edges || []).filter(e => e.from_node === n.node_id);
+        const existingRes = latestNodeResults[n.node_id] || (n.agent_id ? latestAgentResults[n.agent_id] : null);
+        const hasOutput = Boolean(existingRes && (existingRes.output || existingRes.live_streaming));
+
+        body.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                <div style="font-weight:700; font-size:12.5px; color:var(--text-primary); display:flex; align-items:center; gap:6px;">
+                    <span class="material-symbols-outlined" style="font-size:15px; color:#818cf8;">hub</span>
+                    <span>${escapeHtml(n.label || n.node_id)}</span>
+                </div>
+                <div style="display:flex; gap:6px; align-items:center;">
+                    <button type="button" class="ag-btn ag-btn-primary" id="agni-run-single-node" style="padding:3px 9px; font-size:11px;"
+                        title="Run ONLY this node (automatically pre-filled with upstream node's saved output)">
+                        <span class="material-symbols-outlined" style="font-size:13px;">play_arrow</span>
+                        <span>Run Only This Node</span>
+                    </button>
+                    <button type="button" class="ag-btn ag-btn-danger" id="agni-del-node" style="padding:3px 8px; font-size:10.5px;">Remove</button>
+                </div>
+            </div>
+            <div id="agni-live-result-container"></div>
+            <details class="ag-node-cfg-details" ${hasOutput ? '' : 'open'}>
+                <summary>⚙️ Node Settings &amp; Outgoing Connections (${outEdges.length})</summary>
+                <div class="ag-form-grid-2">
+                    <div class="ag-field">
+                        <label>Node Label</label>
+                        <input type="text" id="agni-label" class="text-input ag-compact-input" value="${escapeHtml(n.label || '')}">
+                    </div>
+                    <div class="ag-field">
+                        <label>Write Output to Global State Key</label>
+                        <input type="text" id="agni-state-key" class="text-input ag-compact-input" value="${escapeHtml(n.state_write_key || '')}" placeholder="e.g. plan_json">
+                    </div>
+                </div>
+                <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin:6px 0 8px;">
+                    <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                        <input type="checkbox" id="agni-entry" ${currentApp.entry_node_id === n.node_id ? 'checked' : ''}>
+                        <span>★ Entry Start Node</span>
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                        <input type="checkbox" id="agni-orch" ${n.is_orchestrator ? 'checked' : ''}>
+                        <span>✦ Orchestrator</span>
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                        <input type="checkbox" id="agni-loop" ${n.self_loop_enabled ? 'checked' : ''}>
+                        <span>↻ Self-Loop</span>
+                    </label>
+                    <input type="number" id="agni-loop-max" class="text-input ag-compact-input" value="${n.self_loop_max || 3}" min="1" max="20" style="width:58px;" title="Max self-iterations">
+                </div>
+                <div>
+                    <div style="font-weight:600; margin-bottom:4px; color:var(--text-secondary);">Outgoing Connections (${outEdges.length}):</div>
+                    ${outEdges.length === 0
+                        ? '<div style="color:var(--text-muted); font-size:11px;">Drag from this node\'s right <b>OUT</b> port to another node\'s left <b>IN</b> port to connect.</div>'
+                        : outEdges.map((e, idx) => {
+                            const tgt = currentApp.nodes.find(x => x.node_id === e.to_node);
+                            return `<div style="display:flex; gap:5px; align-items:center; margin-bottom:4px;">
+                                <span style="font-family:var(--font-mono); font-size:11px;">→ ${escapeHtml(tgt ? tgt.label : e.to_node)}</span>
+                                <input type="text" data-edge-idx="${idx}" class="text-input ag-compact-input agni-edge-cond" style="flex:1;"
+                                    value="${escapeHtml(e.condition || 'always')}" title="always | on_dispatch | contains:TEXT | state_eq:KEY=VAL">
+                                <button type="button" class="ag-icon-btn agni-edge-del" data-edge-id="${escapeHtml(e.edge_id)}" title="Delete connection">✕</button>
+                            </div>`;
+                        }).join('')}
+                </div>
+            </details>
+        `;
+
+        body.querySelector('#agni-run-single-node')?.addEventListener('click', () => runGraphNodeStandalone(n.node_id));
+        body.querySelector('#agni-label').addEventListener('input', (ev) => { n.label = ev.target.value; renderGraph(); });
+        body.querySelector('#agni-state-key').addEventListener('input', (ev) => { n.state_write_key = ev.target.value.trim(); renderGraph(); });
+        body.querySelector('#agni-entry').addEventListener('change', (ev) => {
+            if (ev.target.checked) currentApp.entry_node_id = n.node_id;
+            renderGraph();
+        });
+        body.querySelector('#agni-orch').addEventListener('change', (ev) => { n.is_orchestrator = ev.target.checked; renderGraph(); });
+        body.querySelector('#agni-loop').addEventListener('change', (ev) => { n.self_loop_enabled = ev.target.checked; renderGraph(); });
+        body.querySelector('#agni-loop-max').addEventListener('change', (ev) => { n.self_loop_max = parseInt(ev.target.value, 10) || 3; renderGraph(); });
+        body.querySelector('#agni-del-node').addEventListener('click', () => {
+            currentApp.nodes = currentApp.nodes.filter(x => x.node_id !== n.node_id);
+            currentApp.edges = currentApp.edges.filter(e => e.from_node !== n.node_id && e.to_node !== n.node_id);
+            if (currentApp.entry_node_id === n.node_id) {
+                currentApp.entry_node_id = currentApp.nodes[0] ? currentApp.nodes[0].node_id : '';
+            }
+            selectedNodeId = null;
+            renderGraph();
+            renderNodeInspector();
+        });
+        body.querySelectorAll('.agni-edge-cond').forEach((inp, i) => {
+            inp.addEventListener('change', (ev) => {
+                outEdges[i].condition = ev.target.value.trim() || 'always';
+                renderGraphEdges();
+            });
+        });
+        body.querySelectorAll('.agni-edge-del').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const eid = btn.getAttribute('data-edge-id');
+                currentApp.edges = currentApp.edges.filter(e => e.edge_id !== eid);
+                renderGraphEdges();
+                renderNodeInspector();
+            });
+        });
+        refreshSelectedNodeResultBox();
+    }
+
+    function openAgentOutputInPreview(title, outputText, meta = {}) {
+        const raw = String(outputText || '');
+        if (!raw.trim()) {
+            notifyToast('No output produced yet for this node.');
+            return;
+        }
+        // 1) If output itself is HTML (or wraps a complete ```html document), render live HTML directly!
+        let directHtml = '';
+        if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(raw)) {
+            directHtml = raw;
+        } else {
+            const fenceM = raw.match(/```html\s*\n([\s\S]*?)```/i);
+            if (fenceM && /(?:<!doctype\s+html|<html[\s>]|<body[\s>]|<canvas[\s>])/i.test(fenceM[1])) {
+                directHtml = fenceM[1];
+            }
+        }
+        if (directHtml && typeof loadHtmlIntoPreview === 'function') {
+            loadHtmlIntoPreview(directHtml, true);
+            if (typeof switchPreviewTab === 'function') switchPreviewTab('tab-preview');
+            return;
+        }
+
+        // 2) Render rich interactive Markdown/JSON Agent Deliverable Viewer inside Minnie's Live Preview tab
+        const parsedBody = (typeof marked !== 'undefined' && typeof marked.parse === 'function')
+            ? marked.parse(raw)
+            : `<pre>${escapeHtml(raw)}</pre>`;
+        const durBadge = meta.durationMs ? `${(meta.durationMs / 1000).toFixed(1)}s` : '';
+        const inSummary = meta.input ? String(meta.input).trim() : '';
+        const encodedFull = JSON.stringify(raw).replace(/<\//g, '<\\/');
+
+        const docHtml = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${escapeHtml(title || 'Agent Output')}</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1120; color: #e2e8f0; line-height: 1.65; }
+  .top-bar { position: sticky; top: 0; z-index: 20; background: rgba(15, 23, 42, 0.94); backdrop-filter: blur(10px); border-bottom: 1px solid rgba(148, 163, 184, 0.2); padding: 12px 22px; display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .top-title { font-size: 15px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 9px; }
+  .top-sub { font-size: 11.5px; color: #94a3b8; margin-top: 2px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(99, 102, 241, 0.18); border: 1px solid rgba(129, 140, 248, 0.4); color: #a5b4fc; font-weight: 600; }
+  .copy-btn { background: #4f46e5; color: #fff; border: none; border-radius: 7px; padding: 6px 13px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 0.15s; }
+  .copy-btn:hover { background: #6366f1; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 24px 26px 56px; }
+  details.in-box { margin-bottom: 18px; background: #111827; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 9px; padding: 8px 13px; font-size: 12.5px; color: #cbd5e1; }
+  details.in-box summary { cursor: pointer; font-weight: 600; color: #94a3b8; }
+  details.in-box pre { white-space: pre-wrap; word-break: break-word; margin: 8px 0 2px; font-size: 12px; color: #cbd5e1; }
+  h1, h2, h3 { color: #f8fafc; margin-top: 1.35em; margin-bottom: 0.45em; }
+  h2 { font-size: 1.22rem; border-bottom: 1px solid rgba(148, 163, 184, 0.16); padding-bottom: 6px; }
+  a { color: #38bdf8; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  hr { border: none; border-top: 1px solid rgba(148, 163, 184, 0.18); margin: 20px 0; }
+  code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.9em; background: rgba(30, 41, 59, 0.85); padding: 2px 5px; border-radius: 4px; color: #93c5fd; }
+  pre, blockquote { position: relative; background: #131c31; border: 1px solid rgba(99, 102, 241, 0.28); border-radius: 10px; padding: 14px 16px; margin: 14px 0; }
+  blockquote { border-left: 4px solid #6366f1; color: #f1f5f9; }
+  blockquote p { margin: 0.45em 0; }
+  blockquote p:first-child { margin-top: 0; }
+  blockquote p:last-child { margin-bottom: 0; }
+  pre code { background: none; padding: 0; color: #e2e8f0; white-space: pre-wrap; word-break: break-word; }
+  .draft-copy-chip { position: absolute; top: 8px; right: 8px; background: rgba(30, 41, 59, 0.92); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .draft-copy-chip:hover { background: #4f46e5; color: #fff; border-color: #6366f1; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; }
+  th, td { border: 1px solid rgba(148, 163, 184, 0.22); padding: 8px 10px; text-align: left; }
+  th { background: #1e293b; color: #f8fafc; }
+</style>
+</head>
+<body>
+  <div class="top-bar">
+    <div>
+      <div class="top-title">
+        <span>✦ ${escapeHtml(title || 'Agent Result')}</span>
+        ${durBadge ? `<span class="pill">${escapeHtml(durBadge)}</span>` : ''}
+      </div>
+      ${meta.subtitle ? `<div class="top-sub">${escapeHtml(meta.subtitle)}</div>` : ''}
+    </div>
+    <button type="button" class="copy-btn" id="copy-full-btn">Copy Full Markdown</button>
+  </div>
+  <div class="wrap">
+    ${inSummary ? `<details class="in-box"><summary>Received Agent Input (${inSummary.length.toLocaleString()} chars)</summary><pre>${escapeHtml(inSummary)}</pre></details>` : ''}
+    <div id="md-root">${parsedBody}</div>
+  </div>
+  <script>
+    const FULL_MD = ${encodedFull};
+    function copyText(txt, btn, label) {
+      navigator.clipboard.writeText(txt).then(() => {
+        const prev = btn.textContent;
+        btn.textContent = '✓ Copied!';
+        setTimeout(() => { btn.textContent = label || prev; }, 1600);
+      });
+    }
+    document.getElementById('copy-full-btn').addEventListener('click', function() {
+      copyText(FULL_MD, this, 'Copy Full Markdown');
+    });
+    document.querySelectorAll('#md-root a[href]').forEach(a => {
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', 'noopener noreferrer');
+    });
+    document.querySelectorAll('#md-root blockquote, #md-root pre').forEach(block => {
+      const text = block.innerText.trim();
+      if (text.length < 20) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'draft-copy-chip';
+      btn.textContent = block.tagName === 'BLOCKQUOTE' ? 'Copy Draft' : 'Copy Code';
+      btn.addEventListener('click', () => copyText(text, btn, btn.textContent));
+      block.appendChild(btn);
+    });
+  <\/script>
+</body>
+</html>`;
+
+        if (typeof loadHtmlIntoPreview === 'function') {
+            loadHtmlIntoPreview(docHtml, true);
+            if (typeof switchPreviewTab === 'function') switchPreviewTab('tab-preview');
+        }
+    }
+
+    function refreshSelectedNodeResultBox() {
+        const box = document.getElementById('agni-live-result-container');
+        if (!box || !currentApp || !selectedNodeId) return;
+        const n = (currentApp.nodes || []).find(x => x.node_id === selectedNodeId);
+        if (!n) {
+            box.innerHTML = '';
+            return;
+        }
+        const res = latestNodeResults[n.node_id] || (n.agent_id ? latestAgentResults[n.agent_id] : null);
+        if (!res || (!res.output && !res.live_streaming)) {
+            box.innerHTML = `
+                <div class="ag-node-result-box" style="opacity:0.75;">
+                    <div style="font-size:11.5px; color:var(--text-muted);">No recorded output for <b>${escapeHtml(n.label || n.node_id)}</b> yet. Run the application to inspect its result here and in UI Preview.</div>
+                </div>
+            `;
+            return;
+        }
+        const outTxt = String(res.output || '');
+        const durStr = res.duration_ms ? `${(res.duration_ms / 1000).toFixed(1)}s` : '';
+        box.innerHTML = `
+            <div class="ag-node-result-box">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <div style="display:flex; align-items:center; gap:6px; font-weight:600; font-size:11.5px;">
+                        <span style="color:#a5b4fc;">✦ Node Final Output</span>
+                        <span class="ag-status-pill ${escapeHtml(res.status || 'done')}">${escapeHtml(String(res.status || 'done').toUpperCase())}</span>
+                        ${durStr ? `<span style="font-size:10.5px; color:var(--text-muted); font-weight:400;">${escapeHtml(durStr)}</span>` : ''}
+                    </div>
+                    <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                        <button type="button" class="ag-btn ag-btn-primary" id="agni-open-preview-btn" style="padding:2px 8px; font-size:10.5px;" title="Render formatted result inside Minnie's UI Preview panel">
+                            <span class="material-symbols-outlined" style="font-size:13px;">visibility</span>
+                            <span>Open in Preview ↗</span>
+                        </button>
+                        <button type="button" class="ag-btn ag-btn-secondary" id="agni-copy-out-btn" style="padding:2px 8px; font-size:10.5px;">Copy</button>
+                        <button type="button" class="ag-btn ag-btn-secondary" id="agni-queue-oauth-btn" style="padding:2px 8px; font-size:10.5px;" title="Queue output or drafted messages into the OAuth Approval Queue">Queue OAuth</button>
+                    </div>
+                </div>
+                <div class="ag-node-result-pre">${escapeHtml(outTxt)}</div>
+            </div>
+        `;
+        box.querySelector('#agni-open-preview-btn')?.addEventListener('click', () => {
+            openAgentOutputInPreview(n.label || res.agent_title || 'Node Result', outTxt, {
+                subtitle: res._runTitle ? `Application: ${res._runTitle}` : (currentApp.title || ''),
+                input: res.input || '',
+                durationMs: res.duration_ms || 0
+            });
+        });
+        box.querySelector('#agni-copy-out-btn')?.addEventListener('click', () => {
+            navigator.clipboard.writeText(outTxt).then(() => notifyToast('Copied node output to clipboard!'));
+        });
+        box.querySelector('#agni-queue-oauth-btn')?.addEventListener('click', () => {
+            queueOutputOrExtractDraftsToOAuth(n.label || res.agent_title || 'Node Draft', outTxt, res.input || '');
+        });
+    }
+
+    function formatAppGlobalState() {
+        const ta = document.getElementById('agent-app-global-state-input');
+        if (!ta) return;
+        try {
+            const obj = JSON.parse(ta.value || '{}');
+            ta.value = JSON.stringify(obj, null, 2);
+            if (currentApp) currentApp.initial_global_state = obj;
+        } catch (e) {
+            notifyToast(`Invalid JSON in Global State: ${e.message}`);
+        }
+    }
+
+    async function saveCurrentApp(quiet = false) {
+        if (!currentApp) return null;
+        currentApp.title = (document.getElementById('agent-app-title-input')?.value || 'Untitled Agentic Application').trim();
+        try {
+            const rawSt = (document.getElementById('agent-app-global-state-input')?.value || '{}').trim();
+            currentApp.initial_global_state = rawSt ? JSON.parse(rawSt) : {};
+        } catch (e) {
+            notifyToast(`Global State JSON syntax error: ${e.message}`);
+            return null;
+        }
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-apps`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(currentApp)
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notifyToast(`Failed to save App: ${(data && data.error) || res.statusText}`);
+                return null;
+            }
+            currentApp = data.app;
+            await fetchApps();
+            fetchStatus();
+            if (!quiet) notifyToast(`Saved Multi-Agent Application "${currentApp.title}"`);
+            return currentApp;
+        } catch (e) {
+            notifyToast(`Save App error: ${e.message}`);
+            return null;
+        }
+    }
+
+    async function deleteCurrentApp() {
+        if (!currentApp || !currentApp.id) {
+            createNewApp();
+            return;
+        }
+        if (!confirm(`Delete Multi-Agent Application "${currentApp.title}"?`)) return;
+        await fetch(`${getApiBase()}/api/agent-apps/${encodeURIComponent(currentApp.id)}`, { method: 'DELETE' });
+        currentApp = null;
+        await fetchApps();
+        fetchStatus();
+        notifyToast('Application deleted.');
+    }
+
+    async function scheduleCurrentApp() {
+        const saved = await saveCurrentApp(true);
+        if (!saved) return;
+        switchSubtab('agents-pane-scheduler');
+        openScheduleForm({
+            title: `Run ${saved.title}`,
+            target_type: 'app',
+            target_id: saved.id,
+            prompt: ''
+        });
+    }
+
+    async function openPublishCurrentApp() {
+        const saved = await saveCurrentApp(true);
+        if (saved) openPublishModal(saved);
+    }
+
+    async function promptRunCurrentApp() {
+        if (!currentApp || !Array.isArray(currentApp.nodes) || currentApp.nodes.length === 0) {
+            notifyToast('Add at least one Agent node to the graph first.');
+            return;
+        }
+        const saved = await saveCurrentApp(true);
+        if (saved) openRunModal('app', saved);
+    }
+
+    function detachLiveChatMirror() {
+        liveChatMirror.runId = null;
+        liveChatMirror.renderedStepsCount = 0;
+        liveChatMirror.activeTurnKey = '';
+        liveChatMirror.activeTurnDom = null;
+        liveChatMirror.bannerEl = null;
+    }
+
+    function renderRoundToolsIntoBox(toolsBox, tl, toolsArr) {
+        toolsBox.innerHTML = '';
+        const list = Array.isArray(toolsArr) ? toolsArr : [];
+        for (const toolRec of list) {
+            const isAct = toolRec.status === 'active';
+            const recLbl = toolRec.label || (isAct ? 'Running tool' : 'Completed');
+            const recSecCls = typeof classifySecurityAccentClass === 'function' ? classifySecurityAccentClass(recLbl) : '';
+            if (isAct) {
+                toolsBox.insertAdjacentHTML('beforeend', `
+                    <div class="tool-activity-block active">
+                        <span class="thinking-spinner">progress_activity</span>
+                        <span class="tool-action-label${recSecCls ? ' ' + recSecCls : ''}">${escapeHtml(recLbl)}</span>
+                        <span class="tool-target-subtle">${typeof formatToolTargetHtml === 'function' ? formatToolTargetHtml(toolRec.target || '') : escapeHtml(toolRec.target || '')}</span>
+                    </div>
+                `);
+            } else {
+                toolsBox.insertAdjacentHTML('beforeend', `
+                    <div class="tool-activity-block completed">
+                        <span class="material-symbols-outlined tool-done-icon">${escapeHtml(toolRec.icon || 'done')}</span>
+                        <span class="tool-action-label${recSecCls ? ' ' + recSecCls : ''}">${escapeHtml(recLbl)}</span>
+                        <span class="tool-target-subtle">${typeof formatToolTargetHtml === 'function' ? formatToolTargetHtml(toolRec.target || '') : escapeHtml(toolRec.target || '')}</span>
+                    </div>
+                `);
+            }
+        }
+    }
+
+    function renderCompletedStepIntoChat(st) {
+        const uText = st.user_label ||
+            `✦ ${st.node_label || st.agent_title || 'Agent'}${st.iteration > 1 ? ` (Cycle ${st.iteration})` : ''}${st.input ? '\n' + st.input : ''}`;
+        appendMessage('user', uText);
+        const aDiv = createMessageContainer('assistant');
+        messagesContainer.appendChild(aDiv);
+        const stepMode = st.mode === 'chat' ? 'chat' : 'agentic';
+        const roundsArr = Array.isArray(st.rounds) ? st.rounds : [];
+        const tl = createAgenticTimelineDOM(aDiv, false, stepMode);
+        let stepToolCount = st.tool_calls_count || 0;
+        if (roundsArr.length > 0) {
+            let counted = 0;
+            for (const rItem of roundsArr) {
+                const rc = createRoundCardDOM(tl, rItem.round || 1, rItem.title || `Round ${rItem.round || 1}`);
+                if (rItem.thinking) rc.setThinking(rItem.thinking);
+                if (rItem.note) rc.setNote(rItem.note);
+                const rTools = Array.isArray(rItem.tools) ? rItem.tools : [];
+                counted += rTools.length;
+                renderRoundToolsIntoBox(rc.toolsBox, tl, rTools);
+                for (const tr of rTools) {
+                    if (typeof tl.markToolActivity === 'function') {
+                        tl.markToolActivity(tr.name || '', tr.label || 'Completed', tr.target || '');
+                    }
+                    if (tr.outputPreview) {
+                        rc.appendToolOutputPreview(`${tr.name || 'tool'} output`, tr.outputPreview);
+                    }
+                }
+                rc.complete(rItem.status || 'done', rItem.title || `Round ${rItem.round || 1}`, rItem.durationMs || 0);
+                rc.card.open = false;
+            }
+            if (!stepToolCount) stepToolCount = counted;
+            tl.updateHeader({
+                state: st.status === 'cancelled' ? 'interrupted' : 'completed',
+                round: roundsArr.length,
+                filesCount: 0,
+                toolCalls: stepToolCount,
+                elapsedSec: (st.duration_ms || 0) / 1000
+            });
+        } else if (st.reasoning_preview) {
+            const rc = createRoundCardDOM(tl, 1, st.node_label || st.agent_title || 'Agent Execution');
+            rc.setThinking(st.reasoning_preview);
+            rc.complete('done', st.node_label || st.agent_title || 'Agent Execution', st.duration_ms || 0);
+            rc.card.open = false;
+            tl.updateHeader({
+                state: 'completed',
+                round: 1,
+                filesCount: 0,
+                toolCalls: stepToolCount,
+                elapsedSec: (st.duration_ms || 0) / 1000
+            });
+        }
+        const mainEl = document.createElement('div');
+        mainEl.className = 'final-response-container';
+        aDiv.querySelector('.msg-content').appendChild(mainEl);
+        if (st.output) {
+            renderMarkdownContent(st.output, mainEl);
+            if (typeof attachAssistantMessageActions === 'function') {
+                attachAssistantMessageActions(aDiv, st.output, {
+                    backend: 'Local GPU (Agent Runtime)',
+                    isCloud: false,
+                    provider: 'local',
+                    modelName: typeof currentModelName !== 'undefined' ? (currentModelName || 'Local Model') : 'Local Model',
+                    mode: stepMode === 'agentic' ? 'Agentic' : 'Chat',
+                    elapsedSec: Number(((st.duration_ms || 0) / 1000).toFixed(2))
+                });
+            }
+        }
+    }
+
+    function ensureLiveChatBanner(r) {
+        if (!messagesContainer) return;
+        const isRunning = (r.status === 'running' || r.status === 'queued');
+        if (!liveChatMirror.bannerEl || !liveChatMirror.bannerEl.isConnected) {
+            const b = document.createElement('div');
+            b.id = 'ag-live-chat-run-banner';
+            b.style.cssText = 'position:sticky; top:0; z-index:15; margin:0 0 14px 0; padding:10px 14px; border-radius:10px; background:rgba(15,23,42,0.92); backdrop-filter:blur(8px); border:1px solid rgba(99,102,241,0.38); display:flex; align-items:center; justify-content:space-between; gap:12px; box-shadow:0 6px 20px rgba(0,0,0,0.28);';
+            b.innerHTML = `
+                <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+                    <span class="thinking-spinner" id="ag-live-banner-spin" style="font-size:16px; color:#818cf8;">progress_activity</span>
+                    <div style="min-width:0;">
+                        <div style="font-size:12.5px; font-weight:600; color:#f8fafc; display:flex; align-items:center; gap:8px;">
+                            <span id="ag-live-banner-title"></span>
+                            <span id="ag-live-banner-badge" class="ag-status-pill running"></span>
+                        </div>
+                        <div id="ag-live-banner-note" style="font-size:11.5px; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
+                    </div>
+                </div>
+                <button type="button" id="ag-live-banner-stop" class="ag-btn ag-btn-danger" style="padding:4px 11px; font-size:11.5px; flex-shrink:0;">
+                    <span class="material-symbols-outlined" style="font-size:14px;">stop_circle</span>
+                    <span>Stop Run</span>
+                </button>
+            `;
+            b.querySelector('#ag-live-banner-stop').addEventListener('click', () => cancelActiveTrackedRun());
+            messagesContainer.insertBefore(b, messagesContainer.firstChild);
+            liveChatMirror.bannerEl = b;
+        }
+        const b = liveChatMirror.bannerEl;
+        const spin = b.querySelector('#ag-live-banner-spin');
+        const titleEl = b.querySelector('#ag-live-banner-title');
+        const badgeEl = b.querySelector('#ag-live-banner-badge');
+        const noteEl = b.querySelector('#ag-live-banner-note');
+        const stopBtn = b.querySelector('#ag-live-banner-stop');
+        if (spin) spin.style.display = isRunning ? '' : 'none';
+        if (titleEl) titleEl.textContent = r.title || r.id || 'Agent Execution';
+        if (badgeEl) {
+            badgeEl.className = `ag-status-pill ${r.status || 'running'}`;
+            badgeEl.textContent = String(r.status || 'running').toUpperCase();
+        }
+        if (noteEl) noteEl.textContent = r.status_note || '';
+        if (stopBtn) stopBtn.classList.toggle('hidden', !isRunning);
+    }
+
+    function syncLiveRunToChatPane(r) {
+        if (!r || liveChatMirror.runId !== r.id || !messagesContainer) return;
+        const wasNearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 180;
+
+        ensureLiveChatBanner(r);
+
+        const steps = Array.isArray(r.steps) ? r.steps : [];
+        if (steps.length > liveChatMirror.renderedStepsCount) {
+            if (liveChatMirror.activeTurnDom) {
+                liveChatMirror.activeTurnDom.userEl?.remove();
+                liveChatMirror.activeTurnDom.asstEl?.remove();
+                liveChatMirror.activeTurnDom = null;
+                liveChatMirror.activeTurnKey = '';
+            }
+            for (let i = liveChatMirror.renderedStepsCount; i < steps.length; i++) {
+                renderCompletedStepIntoChat(steps[i]);
+            }
+            liveChatMirror.renderedStepsCount = steps.length;
+        }
+
+        const isRunning = (r.status === 'running' || r.status === 'queued');
+        const lt = (isRunning && r.live_turn && r.live_turn.active) ? r.live_turn : null;
+        if (lt) {
+            const turnKey = `${steps.length}::${lt.node_id || ''}::${lt.agent_title || ''}::${lt.iteration || 1}`;
+            if (liveChatMirror.activeTurnKey !== turnKey || !liveChatMirror.activeTurnDom) {
+                if (liveChatMirror.activeTurnDom) {
+                    liveChatMirror.activeTurnDom.userEl?.remove();
+                    liveChatMirror.activeTurnDom.asstEl?.remove();
+                }
+                const uEl = appendMessage('user', lt.userText || `✦ ${lt.node_label || lt.agent_title || 'Agent'}`);
+                const aEl = createMessageContainer('assistant');
+                messagesContainer.appendChild(aEl);
+                const tl = createAgenticTimelineDOM(aEl, true, lt.mode === 'chat' ? 'chat' : 'agentic');
+                tl.show();
+                const mainEl = document.createElement('div');
+                mainEl.className = 'final-response-container';
+                aEl.querySelector('.msg-content').appendChild(mainEl);
+                liveChatMirror.activeTurnKey = turnKey;
+                liveChatMirror.activeTurnDom = {
+                    userEl: uEl,
+                    asstEl: aEl,
+                    tl,
+                    mainEl,
+                    roundCards: new Map(),
+                    lastContent: ''
+                };
+            }
+
+            const dom = liveChatMirror.activeTurnDom;
+            const liveRounds = Array.isArray(lt.rounds) ? lt.rounds : [];
+            if (liveRounds.length === 0) {
+                if (!dom.roundCards.has(1)) {
+                    const rc = createRoundCardDOM(dom.tl, 1, r.status_note || 'Starting agent round...');
+                    dom.roundCards.set(1, rc);
+                } else {
+                    dom.roundCards.get(1).setTitle(r.status_note || 'Running...');
+                }
+            } else {
+                for (const rItem of liveRounds) {
+                    const rNum = rItem.round || 1;
+                    let rc = dom.roundCards.get(rNum);
+                    if (!rc) {
+                        rc = createRoundCardDOM(dom.tl, rNum, rItem.title || `Round ${rNum}`);
+                        dom.roundCards.set(rNum, rc);
+                    }
+                    if (rItem.title && rc._lastTitle !== rItem.title) {
+                        rc._lastTitle = rItem.title;
+                        rc.setTitle(rItem.title);
+                    }
+                    if (rItem.thinking && rc._lastThinking !== rItem.thinking) {
+                        rc._lastThinking = rItem.thinking;
+                        rc.setThinking(rItem.thinking);
+                    }
+                    if (rItem.note && rc._lastNote !== rItem.note) {
+                        rc._lastNote = rItem.note;
+                        rc.setNote(rItem.note);
+                    }
+                    const rTools = Array.isArray(rItem.tools) ? rItem.tools : [];
+                    const toolsSig = JSON.stringify(rTools);
+                    if (rc._lastToolsSig !== toolsSig) {
+                        rc._lastToolsSig = toolsSig;
+                        renderRoundToolsIntoBox(rc.toolsBox, dom.tl, rTools);
+                        for (const tr of rTools) {
+                            if (tr.status === 'completed' && tr.outputPreview) {
+                                rc.appendToolOutputPreview(`${tr.name || 'tool'} output`, tr.outputPreview);
+                            }
+                        }
+                        if (rTools.length > 0 && typeof dom.tl.markToolActivity === 'function') {
+                            const lastT = rTools[rTools.length - 1];
+                            dom.tl.markToolActivity(lastT.name || '', lastT.label || '', lastT.target || '');
+                        }
+                    }
+                    if (rItem.status === 'done' && !rc._completed) {
+                        rc._completed = true;
+                        rc.complete('done', rItem.title || `Round ${rNum}`, rItem.durationMs || 0);
+                    }
+                }
+            }
+
+            dom.tl.updateHeader({
+                state: 'running',
+                round: Math.max(1, lt.round || liveRounds.length || 1),
+                filesCount: 0,
+                toolCalls: lt.tool_calls_count || 0,
+                elapsedSec: (lt.elapsed_ms || 0) / 1000
+            });
+
+            const liveTxt = lt.content || '';
+            if (dom.lastContent !== liveTxt) {
+                dom.lastContent = liveTxt;
+                if (liveTxt) {
+                    renderMarkdownContent(liveTxt, dom.mainEl);
+                } else {
+                    dom.mainEl.innerHTML = '';
+                }
+            }
+        } else if (!isRunning && liveChatMirror.activeTurnDom) {
+            // Run terminated before any live step finalized (e.g. cancelled mid-round)
+            const dom = liveChatMirror.activeTurnDom;
+            dom.tl.updateHeader({
+                state: 'interrupted',
+                round: Math.max(1, dom.roundCards.size || 1),
+                filesCount: 0,
+                toolCalls: 0
+            });
+            liveChatMirror.activeTurnDom = null;
+            liveChatMirror.activeTurnKey = '';
+        }
+
+        if (wasNearBottom) {
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        }
+    }
+
+    function followLiveRunInChat(runId) {
+        if (!runId) return;
+        if (isGenerating) {
+            notifyToast('Stop your active interactive chat stream first to attach live run view.');
+            return;
+        }
+        detachLiveChatMirror();
+        liveChatMirror.runId = runId;
+        if (messagesContainer) {
+            messagesContainer.innerHTML = '';
+            if (welcomeScreen) {
+                welcomeScreen.style.display = 'none';
+                messagesContainer.appendChild(welcomeScreen);
+            }
+        }
+        trackActiveRun(runId, true);
+    }
+
+    function trackActiveRun(runId, attachChat = false) {
+        trackedRunId = runId;
+        if (attachChat && !isGenerating) {
+            if (liveChatMirror.runId !== runId) {
+                detachLiveChatMirror();
+                liveChatMirror.runId = runId;
+                if (messagesContainer) {
+                    messagesContainer.innerHTML = '';
+                    if (welcomeScreen) {
+                        welcomeScreen.style.display = 'none';
+                        messagesContainer.appendChild(welcomeScreen);
+                    }
+                }
+            }
+        }
+        clearInterval(runPollTimer);
+        const pollOnce = async () => {
+            if (!trackedRunId) return;
+            try {
+                const res = await fetch(`${getApiBase()}/api/agent-runs/${encodeURIComponent(trackedRunId)}`);
+                if (!res.ok) return;
+                const data = await res.json();
+                if (!data || !data.ok || !data.run) return;
+                const r = data.run;
+                trackedRunSessionId = r.session_id || '';
+                if (liveChatMirror.runId === r.id && trackedRunSessionId) {
+                    currentSessionId = trackedRunSessionId;
+                    currentSessionTitle = r.title || 'Agent Execution';
+                }
+                activeNodeStatuses = r.node_statuses || {};
+                ingestRunStepsIntoLatestCache(r, Boolean(currentApp && (!r.app_id || r.app_id === currentApp.id)));
+                if (r.live_turn && r.live_turn.active) {
+                    let liveNid = r.live_turn.node_id || '';
+                    if (!liveNid && r.agent_id && currentApp && Array.isArray(currentApp.nodes)) {
+                        const matchedN = currentApp.nodes.find(x => x.agent_id === r.agent_id);
+                        if (matchedN) {
+                            liveNid = matchedN.node_id;
+                            activeNodeStatuses[liveNid] = 'running';
+                        }
+                    }
+                    if (liveNid) {
+                        latestNodeResults[liveNid] = {
+                            node_id: liveNid,
+                            agent_title: r.live_turn.agent_title || '',
+                            status: 'running',
+                            live_streaming: true,
+                            duration_ms: r.live_turn.elapsed_ms || 0,
+                            output: r.live_turn.content || `(Streaming Round ${r.live_turn.round || 1}/${r.live_turn.max_rounds || 35}...)`
+                        };
+                    }
+                }
+                renderGraph();
+                refreshSelectedNodeResultBox();
+
+                if (r.global_state && document.getElementById('agent-app-global-state-input')) {
+                    document.getElementById('agent-app-global-state-input').value = JSON.stringify(r.global_state, null, 2);
+                }
+
+                const cancelBtn = document.getElementById('ag-trace-cancel-btn');
+                const openSessBtn = document.getElementById('ag-trace-open-sess-btn');
+                const isRunning = (r.status === 'queued' || r.status === 'running');
+                if (cancelBtn) cancelBtn.classList.toggle('hidden', !isRunning);
+                if (openSessBtn) {
+                    openSessBtn.classList.toggle('hidden', !r.id && !trackedRunSessionId);
+                    openSessBtn.textContent = isRunning
+                        ? (liveChatMirror.runId === r.id ? 'Live in Chat ✓' : 'Watch Live in Chat 👁')
+                        : 'Open in Chat ↗';
+                }
+
+                if (liveChatMirror.runId === r.id) {
+                    syncLiveRunToChatPane(r);
+                }
+
+                const traceBox = document.getElementById('agent-graph-run-trace');
+                if (traceBox) {
+                    const steps = Array.isArray(r.steps) ? r.steps : [];
+                    const lt = (isRunning && r.live_turn && r.live_turn.active) ? r.live_turn : null;
+                    let liveStepHtml = '';
+                    if (lt) {
+                        const lRounds = Array.isArray(lt.rounds) ? lt.rounds : [];
+                        const lastR = lRounds.length > 0 ? lRounds[lRounds.length - 1] : null;
+                        const lastTools = (lastR && Array.isArray(lastR.tools)) ? lastR.tools : [];
+                        const activeTool = lastTools.length > 0 ? lastTools[lastTools.length - 1] : null;
+                        const thinkTail = (lastR && lastR.thinking) ? String(lastR.thinking).slice(-360) : '';
+                        const liveOut = lt.content ? String(lt.content).slice(-420) : '';
+                        liveStepHtml = `
+                            <div class="ag-trace-step" style="border-color:rgba(129,140,248,0.55); background:rgba(30,41,59,0.72);">
+                                <div class="ag-trace-step-hdr">
+                                    <span style="display:inline-flex; align-items:center; gap:5px; color:#a5b4fc;">
+                                        <span class="thinking-spinner" style="font-size:12px;">progress_activity</span>
+                                        <span>${escapeHtml(lt.node_label || lt.agent_title || 'Agent')} · Round ${lt.round || 1}/${lt.max_rounds || 35}</span>
+                                    </span>
+                                    <span style="color:var(--text-muted); font-weight:400;">${((lt.elapsed_ms || 0) / 1000).toFixed(1)}s · ${lt.tool_calls_count || 0} tools</span>
+                                </div>
+                                ${activeTool ? `<div style="font-size:11px; color:#38bdf8; margin:3px 0; font-family:var(--font-mono);">⚡ ${escapeHtml(activeTool.label || activeTool.name)}: ${escapeHtml((activeTool.target || '').slice(0, 90))}</div>` : ''}
+                                ${thinkTail ? `<div class="ag-trace-step-out" style="opacity:0.82; font-style:italic;">💭 ${escapeHtml(thinkTail)}</div>` : ''}
+                                ${liveOut ? `<div class="ag-trace-step-out">${escapeHtml(liveOut)}</div>` : ''}
+                            </div>
+                        `;
+                    }
+                    traceBox.innerHTML = `
+                        <div style="margin-bottom:7px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                            <span class="ag-status-pill ${escapeHtml(r.status)}">${escapeHtml(r.status.toUpperCase())}</span>
+                            <span style="color:var(--text-muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.status_note || '')}</span>
+                        </div>
+                        ${steps.map((st, sIdx) => `
+                            <div class="ag-trace-step">
+                                <div class="ag-trace-step-hdr">
+                                    <span>#${st.step} ${escapeHtml(st.node_label || st.agent_title || 'Agent')}${st.iteration > 1 ? ` (Cycle ${st.iteration})` : ''}${st.converged ? ' ✓ Converged' : ''}</span>
+                                    <span style="display:inline-flex; align-items:center; gap:7px; color:var(--text-muted); font-weight:400;">
+                                        <span>${((st.duration_ms || 0) / 1000).toFixed(1)}s${st.tool_calls_count ? ` · ${st.tool_calls_count} tools` : ''}</span>
+                                        <button type="button" class="ag-link-btn ag-step-preview-btn" data-step-idx="${sIdx}" title="View full formatted output in UI Preview">Preview ↗</button>
+                                    </span>
+                                </div>
+                                <div class="ag-trace-step-out">${escapeHtml(st.output || '')}</div>
+                            </div>
+                        `).join('')}
+                        ${liveStepHtml}
+                    `;
+                    traceBox.querySelectorAll('.ag-step-preview-btn').forEach(btn => {
+                        btn.addEventListener('click', () => {
+                            const idx = parseInt(btn.getAttribute('data-step-idx') || '0', 10);
+                            const st = steps[idx];
+                            if (st) {
+                                openAgentOutputInPreview(st.node_label || st.agent_title || `Step #${st.step}`, st.output || '', {
+                                    subtitle: r.title || '',
+                                    input: st.input || '',
+                                    durationMs: st.duration_ms || 0
+                                });
+                            }
+                        });
+                    });
+                }
+
+                if (!isRunning) {
+                    clearInterval(runPollTimer);
+                    fetchSessionsList();
+                    refreshSchedulesAndRuns();
+                    fetchOAuthQueue();
+                    fetchStatus();
+                    renderAgentsGallery();
+                    notifyToast(`Run "${r.title || r.id}" ${r.status}!`);
+                }
+            } catch (_) { }
+        };
+        pollOnce();
+        runPollTimer = setInterval(pollOnce, 650);
+    }
+
+    async function cancelActiveTrackedRun() {
+        if (!trackedRunId) return;
+        await fetch(`${getApiBase()}/api/agent-runs/${encodeURIComponent(trackedRunId)}/cancel`, { method: 'POST' });
+        notifyToast('Cancellation requested.');
+    }
+
+    function openTrackedRunSession() {
+        if (trackedRunId) {
+            const openBtn = document.getElementById('ag-trace-open-sess-btn');
+            const isLive = openBtn && (openBtn.textContent.includes('Watch Live') || openBtn.textContent.includes('Live in Chat'));
+            if (isLive) {
+                followLiveRunInChat(trackedRunId);
+                return;
+            }
+        }
+        if (trackedRunSessionId && typeof loadSavedSession === 'function') {
+            loadSavedSession(trackedRunSessionId);
+        } else if (trackedRunId) {
+            followLiveRunInChat(trackedRunId);
+        }
+    }
+
+    // ── 4.4: Scheduler (Una Tantum, Recurring Interval & 5-Field Cron) ──────────
+
+    async function refreshSchedulesAndRuns() {
+        try {
+            const [sRes, rRes] = await Promise.all([
+                fetch(`${getApiBase()}/api/schedules`),
+                fetch(`${getApiBase()}/api/agent-runs`)
+            ]);
+            if (sRes.ok) {
+                const sd = await sRes.json();
+                if (sd && Array.isArray(sd.schedules)) {
+                    schedules = sd.schedules;
+                    renderSchedulesList(sd.now_ms || Date.now());
+                }
+            }
+            if (rRes.ok) {
+                const rd = await rRes.json();
+                if (rd && Array.isArray(rd.runs)) {
+                    recentRuns = rd.runs;
+                    renderRunsList();
+                }
+            }
+        } catch (_) { }
+    }
+
+    function openScheduleForm(preset) {
+        const card = document.getElementById('schedule-editor-card');
+        if (!card) return;
+        const p = preset || {};
+        document.getElementById('schedule-form-heading').textContent = p.id ? `Edit Schedule: ${p.title}` : 'Create Scheduled Task';
+        document.getElementById('sch-edit-id').value = p.id || '';
+        document.getElementById('sch-title-input').value = p.title || '';
+        document.getElementById('sch-target-type').value = p.target_type || (agents.length > 0 ? 'agent' : 'prompt');
+        onScheduleTargetTypeChange(p.target_id);
+
+        document.getElementById('sch-kind-select').value = p.schedule_kind || 'once';
+        onScheduleKindChange();
+
+        // Pre-populate datetime-local 10 minutes in the future if new
+        const runAtMs = p.run_at_ms || (Date.now() + 10 * 60 * 1000);
+        const dtLocal = new Date(runAtMs - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        document.getElementById('sch-run-at-input').value = dtLocal;
+
+        const intSec = p.interval_seconds || 3600;
+        if (intSec % 86400 === 0) {
+            document.getElementById('sch-interval-unit').value = '86400';
+            document.getElementById('sch-interval-val').value = intSec / 86400;
+        } else if (intSec % 3600 === 0) {
+            document.getElementById('sch-interval-unit').value = '3600';
+            document.getElementById('sch-interval-val').value = intSec / 3600;
+        } else {
+            document.getElementById('sch-interval-unit').value = '60';
+            document.getElementById('sch-interval-val').value = Math.max(1, Math.round(intSec / 60));
+        }
+
+        document.getElementById('sch-cron-input').value = p.cron_expr || '0 9 * * *';
+        document.getElementById('sch-op-mode').value = p.operational_mode || 'agentic';
+        document.getElementById('sch-max-rounds').value = p.max_rounds || 30;
+        document.getElementById('sch-prompt-input').value = p.prompt || '';
+        card.classList.remove('hidden');
+    }
+
+    function closeScheduleForm() {
+        document.getElementById('schedule-editor-card')?.classList.add('hidden');
+    }
+
+    function onScheduleTargetTypeChange(selectedId) {
+        const ttype = document.getElementById('sch-target-type')?.value || 'agent';
+        const pickerWrap = document.getElementById('sch-target-picker-wrap');
+        const modeWrap = document.getElementById('sch-prompt-mode-wrap');
+        const sel = document.getElementById('sch-target-id');
+        const lbl = document.getElementById('sch-target-picker-label');
+        if (ttype === 'prompt') {
+            pickerWrap?.classList.add('hidden');
+            modeWrap?.classList.remove('hidden');
+        } else {
+            pickerWrap?.classList.remove('hidden');
+            modeWrap?.classList.add('hidden');
+            if (lbl) lbl.textContent = ttype === 'app' ? 'Target Agentic Application' : 'Target Agent';
+            if (sel) {
+                const list = ttype === 'app' ? apps : agents;
+                sel.innerHTML = list.map(x => `<option value="${escapeHtml(x.id)}" ${selectedId === x.id ? 'selected' : ''}>${escapeHtml(x.title)}</option>`).join('');
+            }
+        }
+    }
+
+    function onScheduleKindChange() {
+        const kind = document.getElementById('sch-kind-select')?.value || 'once';
+        document.getElementById('sch-once-wrap')?.classList.toggle('hidden', kind !== 'once');
+        document.getElementById('sch-interval-wrap')?.classList.toggle('hidden', kind !== 'interval');
+        document.getElementById('sch-cron-wrap')?.classList.toggle('hidden', kind !== 'cron');
+    }
+
+    async function saveScheduleForm() {
+        const title = (document.getElementById('sch-title-input')?.value || '').trim() || 'Scheduled Task';
+        const kind = document.getElementById('sch-kind-select')?.value || 'once';
+        const ttype = document.getElementById('sch-target-type')?.value || 'agent';
+        const dtStr = document.getElementById('sch-run-at-input')?.value || '';
+        const runAtMs = dtStr ? new Date(dtStr).getTime() : (Date.now() + 60000);
+        const intervalSec = (parseInt(document.getElementById('sch-interval-val')?.value || '1', 10) || 1) *
+            (parseInt(document.getElementById('sch-interval-unit')?.value || '3600', 10) || 3600);
+
+        const payload = {
+            id: document.getElementById('sch-edit-id')?.value || undefined,
+            title,
+            enabled: true,
+            schedule_kind: kind,
+            run_at_ms: runAtMs,
+            interval_seconds: intervalSec,
+            cron_expr: (document.getElementById('sch-cron-input')?.value || '0 9 * * *').trim(),
+            target_type: ttype,
+            target_id: ttype === 'prompt' ? '' : (document.getElementById('sch-target-id')?.value || ''),
+            operational_mode: document.getElementById('sch-op-mode')?.value || 'agentic',
+            max_rounds: parseInt(document.getElementById('sch-max-rounds')?.value || '30', 10) || 30,
+            prompt: (document.getElementById('sch-prompt-input')?.value || '').trim()
+        };
+
+        try {
+            const res = await fetch(`${getApiBase()}/api/schedules`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notifyToast(`Schedule error: ${(data && data.error) || res.statusText}`);
+                return;
+            }
+            closeScheduleForm();
+            await refreshSchedulesAndRuns();
+            fetchStatus();
+            notifyToast(`Saved schedule "${data.schedule.title}"`);
+        } catch (e) {
+            notifyToast(`Save schedule failed: ${e.message}`);
+        }
+    }
+
+    function formatScheduleCadence(s, nowMs) {
+        let cad = '';
+        if (s.schedule_kind === 'once') {
+            cad = `Una Tantum: ${s.run_at_ms ? new Date(s.run_at_ms).toLocaleString() : 'n/a'}`;
+        } else if (s.schedule_kind === 'cron') {
+            cad = `Cron (${s.cron_expr})`;
+        } else {
+            const sec = s.interval_seconds || 3600;
+            if (sec % 86400 === 0) cad = `Every ${sec / 86400} day(s)`;
+            else if (sec % 3600 === 0) cad = `Every ${sec / 3600} hr(s)`;
+            else cad = `Every ${Math.round(sec / 60)} min(s)`;
+        }
+        if (s.enabled && s.next_run_at > 0) {
+            const diffMin = Math.max(0, Math.round((s.next_run_at - nowMs) / 60000));
+            const nextStr = diffMin < 1 ? 'due <1m' : (diffMin < 120 ? `in ${diffMin}m` : new Date(s.next_run_at).toLocaleString());
+            cad += ` • Next: ${nextStr}`;
+        } else if (!s.enabled) {
+            cad += ' • Paused / Completed';
+        }
+        return cad;
+    }
+
+    function renderSchedulesList(nowMs) {
+        const box = document.getElementById('schedules-list-container');
+        if (!box) return;
+        if (!schedules || schedules.length === 0) {
+            box.innerHTML = '<div class="agent-empty-state">No scheduled jobs yet. Click <b>New Schedule</b> to run a prompt, Agent, or Multi-Agent Application <i>una tantum</i> or on recurring intervals.</div>';
+            return;
+        }
+        box.innerHTML = '';
+        for (const s of schedules) {
+            const row = document.createElement('div');
+            row.className = 'ag-schedule-row';
+            const st = s.last_status || 'idle';
+            row.innerHTML = `
+                <div class="ag-schedule-info">
+                    <div class="ag-schedule-name">
+                        <span>${escapeHtml(s.title)}</span>
+                        <span class="ag-status-pill ${escapeHtml(st)}">${escapeHtml(st)}</span>
+                        <span class="agent-tag-chip">${escapeHtml(s.target_type)}</span>
+                    </div>
+                    <div class="ag-schedule-meta">${escapeHtml(formatScheduleCadence(s, nowMs))} • Runs: ${s.run_count || 0}</div>
+                    ${s.last_output_preview ? `<div class="ag-schedule-meta" style="font-family:var(--font-mono); opacity:0.85;">${escapeHtml(s.last_output_preview.slice(0, 130))}</div>` : ''}
+                </div>
+                <div style="display:flex; gap:5px; align-items:center;">
+                    <button type="button" class="ag-btn ag-btn-secondary" data-act="run-now" title="Trigger immediately"><span class="material-symbols-outlined">play_arrow</span><span>Run Now</span></button>
+                    <button type="button" class="ag-icon-btn" data-act="toggle" title="${s.enabled ? 'Pause schedule' : 'Enable schedule'}"><span class="material-symbols-outlined">${s.enabled ? 'pause_circle' : 'play_circle'}</span></button>
+                    <button type="button" class="ag-icon-btn" data-act="edit" title="Edit schedule"><span class="material-symbols-outlined">edit</span></button>
+                    ${s.last_session_id ? '<button type="button" class="ag-icon-btn" data-act="open-sess" title="Open last run in Chat"><span class="material-symbols-outlined">open_in_new</span></button>' : ''}
+                    <button type="button" class="ag-icon-btn" data-act="delete" title="Delete schedule"><span class="material-symbols-outlined">delete</span></button>
+                </div>
+            `;
+            row.querySelector('[data-act="run-now"]').addEventListener('click', () => runScheduleNow(s.id));
+            row.querySelector('[data-act="toggle"]').addEventListener('click', () => toggleSchedule(s.id, !s.enabled));
+            row.querySelector('[data-act="edit"]').addEventListener('click', () => openScheduleForm(s));
+            row.querySelector('[data-act="open-sess"]')?.addEventListener('click', () => loadSavedSession(s.last_session_id));
+            row.querySelector('[data-act="delete"]').addEventListener('click', () => deleteSchedule(s.id));
+            box.appendChild(row);
+        }
+    }
+
+    function renderRunsList() {
+        const box = document.getElementById('platform-runs-list');
+        if (!box) return;
+        if (!recentRuns || recentRuns.length === 0) {
+            box.innerHTML = '<div class="ag-muted-note">No background runs recorded yet.</div>';
+            return;
+        }
+        box.innerHTML = '';
+        for (const r of recentRuns.slice(0, 15)) {
+            const row = document.createElement('div');
+            row.className = 'ag-run-row';
+            const dur = r.duration_ms ? `${(r.duration_ms / 1000).toFixed(1)}s` : '';
+            row.innerHTML = `
+                <div class="ag-schedule-info">
+                    <div class="ag-schedule-name">
+                        <span>${escapeHtml(r.title || r.id)}</span>
+                        <span class="ag-status-pill ${escapeHtml(r.status)}">${escapeHtml(r.status)}</span>
+                    </div>
+                    <div class="ag-schedule-meta">${escapeHtml(r.kind || 'run')} • ${r.steps_count || 0} step(s) ${dur ? `• ${dur}` : ''} • ${r.updated_at ? new Date(r.updated_at).toLocaleTimeString() : ''}</div>
+                </div>
+                <div style="display:flex; gap:6px;">
+                    ${(r.status === 'running' || r.status === 'queued')
+                        ? '<button type="button" class="ag-btn ag-btn-primary" data-act="watch">Watch Live 👁</button><button type="button" class="ag-btn ag-btn-danger" data-act="cancel">Stop</button>'
+                        : (r.session_id ? '<button type="button" class="ag-btn ag-btn-secondary" data-act="open">Open in Chat ↗</button>' : '')}
+                </div>
+            `;
+            row.querySelector('[data-act="watch"]')?.addEventListener('click', () => followLiveRunInChat(r.id));
+            row.querySelector('[data-act="cancel"]')?.addEventListener('click', async () => {
+                await fetch(`${getApiBase()}/api/agent-runs/${encodeURIComponent(r.id)}/cancel`, { method: 'POST' });
+                refreshSchedulesAndRuns();
+            });
+            row.querySelector('[data-act="open"]')?.addEventListener('click', () => loadSavedSession(r.session_id));
+            box.appendChild(row);
+        }
+    }
+
+    async function toggleSchedule(id, enabled) {
+        await fetch(`${getApiBase()}/api/schedules/${encodeURIComponent(id)}/toggle`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled })
+        });
+        await refreshSchedulesAndRuns();
+        fetchStatus();
+    }
+
+    async function runScheduleNow(id) {
+        const res = await fetch(`${getApiBase()}/api/schedules/${encodeURIComponent(id)}/run-now`, { method: 'POST' });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+            notifyToast(`Queued scheduled job (Run ${data.run_id})`);
+            trackActiveRun(data.run_id);
+            refreshSchedulesAndRuns();
+            fetchStatus();
+        }
+    }
+
+    async function deleteSchedule(id) {
+        if (!confirm('Delete this scheduled task?')) return;
+        await fetch(`${getApiBase()}/api/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        await refreshSchedulesAndRuns();
+        fetchStatus();
+    }
+
+    // ── 4.5: Outbound OAuth2 PKCE Connectors & Human-in-the-Loop Approval Queue ─
+
+    async function fetchOAuthProviders() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/oauth/providers`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (d && d.ok && Array.isArray(d.providers)) {
+                oauthProviders = d.providers;
+                renderOAuthProvidersStrip();
+            }
+        } catch (_) { }
+    }
+
+    function renderOAuthProvidersStrip() {
+        const strip = document.getElementById('oauth-providers-strip');
+        if (!strip) return;
+        strip.innerHTML = oauthProviders.map(p => {
+            const conn = Boolean(p.authenticated);
+            const acct = p.account_label ? ` (${p.account_label})` : (p.configured ? ' (Sign In)' : ' (Setup)');
+            return `
+                <button type="button" class="ag-oauth-prov-pill${conn ? ' connected' : ''}" data-prov="${escapeHtml(p.id)}"
+                    title="${conn ? `Connected as ${escapeHtml(p.account_label || p.label)} — click to manage` : `Configure or sign in to ${escapeHtml(p.label)}`}">
+                    <span class="ag-oauth-dot"></span>
+                    <span>${escapeHtml(p.label)}</span>
+                    <span style="font-weight:400; opacity:0.82;">${escapeHtml(acct)}</span>
+                </button>
+            `;
+        }).join('');
+        strip.querySelectorAll('.ag-oauth-prov-pill').forEach(btn => {
+            btn.addEventListener('click', () => openOAuthProviderConfig(btn.getAttribute('data-prov')));
+        });
+    }
+
+    function openOAuthProviderConfig(providerId) {
+        const p = oauthProviders.find(x => x.id === providerId);
+        const card = document.getElementById('oauth-provider-config-card');
+        if (!p || !card) return;
+        document.getElementById('oauth-cfg-provider-id').value = p.id;
+        document.getElementById('oauth-cfg-heading').textContent = `${p.label} OAuth2 Connector${p.authenticated && p.account_label ? ` — Signed in as ${p.account_label}` : ''}`;
+        const helpEl = document.getElementById('oauth-cfg-help');
+        if (helpEl) {
+            if (p.id === 'reddit') {
+                helpEl.innerHTML = `1. Open <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener" style="color:#38bdf8;">reddit.com/prefs/apps</a> → click <b>create another app...</b> → select <b>installed app</b> (or <b>web app</b>) → set <b>redirect uri</b> to the exact callback URL below.<br>2. Paste the <b>Client ID</b> (shown right under your app name) and click <b>Save &amp; Sign In via OAuth2</b>.`;
+            } else if (p.id === 'github') {
+                helpEl.innerHTML = `Create an OAuth App at <a href="https://github.com/settings/developers" target="_blank" rel="noopener" style="color:#38bdf8;">github.com/settings/developers</a> with the Authorization callback URL below, or paste a Personal Access Token directly.`;
+            } else if (p.supports_webhook) {
+                helpEl.innerHTML = `Paste an incoming ${escapeHtml(p.label)} <b>Webhook URL</b> for zero-login channel publishing, or configure an OAuth2 Client ID.`;
+            } else if (p.docs_url) {
+                helpEl.innerHTML = `Register the Redirect URI below in your <a href="${escapeHtml(p.docs_url)}" target="_blank" rel="noopener" style="color:#38bdf8;">${escapeHtml(p.label)} Developer Console</a> and paste your Client ID.`;
+            } else {
+                helpEl.textContent = 'Configure your OAuth2 Authorization, Token, and REST Publish endpoints below.';
+            }
+        }
+        document.getElementById('oauth-cfg-redirect-uri').value = p.redirect_uri || '';
+        document.getElementById('oauth-cfg-client-id').value = p.client_id || '';
+        document.getElementById('oauth-cfg-client-secret').value = '';
+        document.getElementById('oauth-cfg-client-secret').placeholder = p.has_client_secret ? '(Encrypted secret saved — leave blank to keep)' : 'Optional Client Secret...';
+        document.getElementById('oauth-cfg-scopes').value = p.scopes || '';
+        document.getElementById('oauth-cfg-extra-label').textContent = p.supports_webhook ? `${p.label} Webhook URL (or Bot Token)` : 'Optional Direct Personal Access Token';
+        document.getElementById('oauth-cfg-extra-secret').value = '';
+        document.getElementById('oauth-cfg-extra-secret').placeholder = p.has_webhook ? '(Encrypted webhook saved)' : (p.supports_webhook ? 'https://discord.com/api/webhooks/...' : 'Optional direct token...');
+
+        const isCustom = (p.id === 'custom_oauth2');
+        document.getElementById('oauth-cfg-custom-urls')?.classList.toggle('hidden', !isCustom);
+        if (isCustom) {
+            document.getElementById('oauth-cfg-auth-url').value = p.authorize_url || '';
+            document.getElementById('oauth-cfg-token-url').value = p.token_url || '';
+            document.getElementById('oauth-cfg-publish-url').value = p.publish_url || '';
+        }
+        document.getElementById('oauth-cfg-disconnect-btn')?.classList.toggle('hidden', !p.authenticated);
+        card.classList.remove('hidden');
+    }
+
+    function closeOAuthProviderConfig() {
+        document.getElementById('oauth-provider-config-card')?.classList.add('hidden');
+    }
+
+    function copyOAuthRedirectUri() {
+        const val = document.getElementById('oauth-cfg-redirect-uri')?.value || '';
+        if (val) navigator.clipboard.writeText(val).then(() => notifyToast('Copied OAuth Redirect URI!'));
+    }
+
+    async function saveOAuthProviderConfig(andStartSignIn = false) {
+        const pid = document.getElementById('oauth-cfg-provider-id')?.value;
+        if (!pid) return;
+        const p = oauthProviders.find(x => x.id === pid);
+        const extraVal = (document.getElementById('oauth-cfg-extra-secret')?.value || '').trim();
+        const payload = {
+            client_id: (document.getElementById('oauth-cfg-client-id')?.value || '').trim(),
+            scopes: (document.getElementById('oauth-cfg-scopes')?.value || '').trim()
+        };
+        const secVal = (document.getElementById('oauth-cfg-client-secret')?.value || '').trim();
+        if (secVal) payload.client_secret = secVal;
+        if (extraVal) {
+            if (p && p.supports_webhook && /^https?:\/\//i.test(extraVal)) {
+                payload.webhook_url = extraVal;
+            } else {
+                payload.manual_access_token = extraVal;
+            }
+        }
+        if (pid === 'custom_oauth2') {
+            payload.authorize_url = (document.getElementById('oauth-cfg-auth-url')?.value || '').trim();
+            payload.token_url = (document.getElementById('oauth-cfg-token-url')?.value || '').trim();
+            payload.publish_url = (document.getElementById('oauth-cfg-publish-url')?.value || '').trim();
+        }
+        try {
+            const res = await fetch(`${getApiBase()}/api/oauth/providers/${encodeURIComponent(pid)}/config`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const d = await res.json();
+            if (!res.ok || !d.ok) {
+                notifyToast(`OAuth config error: ${(d && d.error) || res.statusText}`);
+                return;
+            }
+            await fetchOAuthProviders();
+            if (andStartSignIn && !payload.webhook_url && !payload.manual_access_token) {
+                await launchOAuthSignInPopup(pid);
+            } else {
+                closeOAuthProviderConfig();
+                notifyToast(`Saved ${pid} connector settings!`);
+            }
+        } catch (e) {
+            notifyToast(`Save OAuth config failed: ${e.message}`);
+        }
+    }
+
+    async function launchOAuthSignInPopup(providerId) {
+        try {
+            const res = await fetch(`${getApiBase()}/api/oauth/providers/${encodeURIComponent(providerId)}/start`, { method: 'POST' });
+            const d = await res.json();
+            if (!res.ok || !d.ok) {
+                openAgentStudioPanel('agents-pane-oauth');
+                await fetchOAuthProviders();
+                openOAuthProviderConfig(providerId);
+                notifyToast((d && d.error) || `Configure ${providerId} Client ID to sign in.`);
+                return false;
+            }
+            const w = 600, h = 720;
+            const left = Math.max(40, Math.round((window.screen.width - w) / 2));
+            const top = Math.max(40, Math.round((window.screen.height - h) / 2));
+            const popup = window.open(d.authorize_url, `moecher_oauth_${providerId}`, `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`);
+            if (!popup) {
+                window.open(d.authorize_url, '_blank');
+            }
+            notifyToast(`Opened ${providerId} OAuth2 sign-in window...`);
+            return true;
+        } catch (e) {
+            notifyToast(`OAuth start error: ${e.message}`);
+            return false;
+        }
+    }
+
+    async function disconnectOAuthProvider() {
+        const pid = document.getElementById('oauth-cfg-provider-id')?.value;
+        if (!pid) return;
+        await fetch(`${getApiBase()}/api/oauth/providers/${encodeURIComponent(pid)}/disconnect`, { method: 'POST' });
+        await fetchOAuthProviders();
+        closeOAuthProviderConfig();
+        notifyToast(`Disconnected ${pid} OAuth token.`);
+    }
+
+    async function fetchOAuthQueue() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/oauth/queue`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (d && d.ok && Array.isArray(d.items)) {
+                oauthQueueItems = d.items;
+                const oaBadge = document.getElementById('oauth-queue-count-badge');
+                if (oaBadge) {
+                    const cnt = d.pending_count || 0;
+                    oaBadge.textContent = String(cnt);
+                    oaBadge.classList.toggle('hidden', cnt === 0);
+                }
+                renderOAuthQueue();
+            }
+        } catch (_) { }
+    }
+
+    function toggleSelectAllOAuth(checked) {
+        selectedOAuthIds.clear();
+        if (checked) {
+            for (const it of oauthQueueItems) {
+                if (it.status === 'pending' || it.status === 'failed') {
+                    selectedOAuthIds.add(it.id);
+                }
+            }
+        }
+        renderOAuthQueue();
+    }
+
+    function extractStructuredOAuthDraft(rawText, fallbackTitle = '') {
+        let text = String(rawText || '').replace(/\r\n/g, '\n').trim();
+        let extractedTitle = '';
+        let suggestedAction = '';
+        let wasCleaned = false;
+
+        // 1. If wrapped between --- dividers (typical LLM preamble --- draft --- notes pattern), isolate the draft block
+        const hrParts = text.split(/\n\s*---+\s*\n/);
+        if (hrParts.length >= 3) {
+            const midIdx = hrParts.findIndex((p, idx) => idx > 0 && (/\*\*Title:?\*\*|\*\*Body:?\*\*/i.test(p) || (idx < hrParts.length - 1 && p.trim().length > 140)));
+            if (midIdx > 0) {
+                text = hrParts[midIdx].trim();
+                wasCleaned = true;
+            }
+        } else if (hrParts.length === 2) {
+            if (/\*\*Title:?\*\*|\*\*Body:?\*\*/i.test(hrParts[1]) && hrParts[0].length < 700) {
+                text = hrParts[1].trim();
+                wasCleaned = true;
+            } else if (/(?:notes on the draft|want me to save|let me know if you)/i.test(hrParts[1]) && hrParts[0].length > 120) {
+                text = hrParts[0].trim();
+                wasCleaned = true;
+            }
+        }
+
+        // 2. Extract explicit **Title:** / Title: header and **Body:** marker if present
+        const titleMatch = text.match(/(?:^|\n)\s*(?:\*\*Title\s*:?\*\*|\*\*Post Title\s*:?\*\*|Title\s*:)\s*\*?\*?([^\n]+)\n/i);
+        if (titleMatch) {
+            extractedTitle = titleMatch[1].replace(/\*\*$/g, '').trim();
+            const afterTitleIdx = titleMatch.index + titleMatch[0].length;
+            text = text.slice(afterTitleIdx).trim();
+            text = text.replace(/^(?:\*\*Body\s*:?\*\*|Body\s*:)\s*/i, '').trim();
+            suggestedAction = 'submit_post';
+            wasCleaned = true;
+        } else {
+            const bodyOnlyMatch = text.match(/(?:^|\n)\s*(?:\*\*Body\s*:?\*\*|\*\*Draft\s*:?\*\*)\s*\n/i);
+            if (bodyOnlyMatch && bodyOnlyMatch.index < 500) {
+                text = text.slice(bodyOnlyMatch.index + bodyOnlyMatch[0].length).trim();
+                wasCleaned = true;
+            }
+        }
+
+        // 3. Strip trailing conversational offer if still attached
+        const tailMatch = text.match(/\n+(?:---\n+)?(?:A few notes on the draft:|Want me to save this to a file|Would you like me to tweak|Let me know if you'd like me to adjust)[\s\S]*$/i);
+        if (tailMatch && tailMatch.index > 100) {
+            text = text.slice(0, tailMatch.index).trim();
+            wasCleaned = true;
+        }
+
+        return {
+            title: extractedTitle || fallbackTitle,
+            content: text,
+            action_type: suggestedAction,
+            wasCleaned
+        };
+    }
+
+    function autoFitOAuthTextarea(ta) {
+        if (!ta) return;
+        const grid = ta.closest('.ag-oauth-review-grid');
+        if (grid && grid.classList.contains('mode-compact')) return;
+        ta.style.height = 'auto';
+        const targetH = Math.max(260, Math.min(780, ta.scrollHeight + 8));
+        ta.style.height = `${targetH}px`;
+    }
+
+    function renderOAuthMarkdownPreviewHtml(titleVal, bodyVal) {
+        const raw = String(bodyVal || '');
+        const bodyHtml = (typeof marked !== 'undefined' && typeof marked.parse === 'function')
+            ? marked.parse(raw)
+            : `<pre style="white-space:pre-wrap; margin:0;">${escapeHtml(raw)}</pre>`;
+        const titleHdr = titleVal
+            ? `<div style="font-size:14.5px; font-weight:700; color:var(--text-primary); margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--border-subtle);">${escapeHtml(titleVal)}</div>`
+            : '';
+        return titleHdr + bodyHtml;
+    }
+
+    function renderOAuthQueue() {
+        const box = document.getElementById('oauth-queue-list');
+        if (!box) return;
+        const filter = document.getElementById('oauth-queue-filter')?.value || 'all';
+        const savedViewMode = localStorage.getItem('moecher_oauth_review_mode') || 'split';
+        const filtered = oauthQueueItems.filter(it => {
+            if (filter === 'pending') return it.status === 'pending' || it.status === 'failed' || it.status === 'manual_copied';
+            if (filter === 'committed') return it.status === 'committed';
+            return true;
+        });
+
+        if (filtered.length === 0) {
+            box.innerHTML = `<div class="agent-empty-state">${oauthQueueItems.length === 0
+                ? 'No outbound OAuth actions queued yet. Enable <b>OAuth External Publishing</b> on an Agent (e.g. Reddit or GitHub) or click <b>Queue OAuth</b> on any Node Result to review, edit, authenticate, and commit posts here!'
+                : 'No queued items match this status filter.'}</div>`;
+            return;
+        }
+
+        box.innerHTML = '';
+        for (const it of filtered) {
+            const isEditable = (it.status !== 'committed');
+            const isChecked = selectedOAuthIds.has(it.id);
+            const rawContent = String(it.content || '');
+            const cleanProbe = extractStructuredOAuthDraft(rawContent, it.title || '');
+            const hasCleanableWrapper = isEditable && cleanProbe.wasCleaned && cleanProbe.content !== rawContent.trim();
+            const actType = it.action_type || 'post_comment';
+            const wordCount = rawContent.trim() ? rawContent.trim().split(/\s+/).length : 0;
+
+            const card = document.createElement('div');
+            card.className = `ag-oauth-card ${escapeHtml(it.status || 'pending')}`;
+            card.dataset.actId = it.id;
+            const gridModeClass = savedViewMode === 'edit' ? ' mode-edit' : (savedViewMode === 'compact' ? ' mode-compact' : '');
+
+            card.innerHTML = `
+                <div class="ag-oauth-card-hdr">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        ${isEditable ? `<input type="checkbox" class="oa-sel-chk" ${isChecked ? 'checked' : ''} title="Select for batch commit">` : ''}
+                        <span class="agent-tag-chip" style="font-weight:700; text-transform:uppercase; color:#38bdf8;">${escapeHtml(it.provider || 'reddit')}</span>
+                        ${isEditable
+                            ? `<select class="select-input ag-compact-select oa-action-sel" style="padding:2px 8px; font-size:11px; height:24px;" title="Publishing action type">
+                                <option value="post_comment" ${actType === 'post_comment' ? 'selected' : ''}>post_comment (Thread Reply)</option>
+                                <option value="submit_post" ${actType === 'submit_post' ? 'selected' : ''}>submit_post (New Post)</option>
+                                <option value="create_issue" ${actType === 'create_issue' ? 'selected' : ''}>create_issue (GitHub Issue)</option>
+                                <option value="post_message" ${actType === 'post_message' ? 'selected' : ''}>post_message (Channel/Tweet)</option>
+                               </select>`
+                            : `<span class="agent-io-pill">${escapeHtml(actType)}</span>`}
+                        <span class="ag-status-pill ${escapeHtml(it.status || 'pending')}">${escapeHtml(String(it.status || 'pending').toUpperCase())}</span>
+                        ${it.agent_title ? `<span style="font-size:11px; color:var(--text-muted);">by ${escapeHtml(it.agent_title)}</span>` : ''}
+                    </div>
+                    <div style="font-size:11px; color:var(--text-muted);">
+                        ${it.created_at ? new Date(it.created_at).toLocaleString() : ''}
+                    </div>
+                </div>
+                <div class="ag-oauth-meta-grid">
+                    <div class="ag-field" style="margin:0;">
+                        <label style="font-size:11px;">Target Thread / Subreddit / Repo URL</label>
+                        <div class="ag-oauth-url-row">
+                            <input type="text" class="text-input ag-compact-input oa-url-inp" value="${escapeHtml(it.target_url || '')}" ${isEditable ? '' : 'readonly'} placeholder="https://www.reddit.com/r/LocalLLaMA/...">
+                            ${it.target_url ? `<a href="${escapeHtml(it.target_url)}" target="_blank" rel="noopener" class="ag-btn ag-btn-secondary" style="padding:4px 9px; text-decoration:none; flex-shrink:0;" title="Open target URL in browser">Open ↗</a>` : ''}
+                        </div>
+                    </div>
+                    <div class="ag-field" style="margin:0;">
+                        <label style="font-size:11px;">Post Title / Thread Subject</label>
+                        <input type="text" class="text-input ag-compact-input oa-title-inp" value="${escapeHtml(it.title || '')}" ${isEditable ? '' : 'readonly'} placeholder="Post/Issue title or thread note...">
+                    </div>
+                </div>
+                <div class="ag-field" style="margin:0;">
+                    <div class="ag-oauth-editor-bar">
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <label style="font-size:11.5px; font-weight:600; color:var(--text-primary); margin:0;">Drafted Message / Body ${isEditable ? '(Editable before commit)' : ''}</label>
+                            <span class="oa-stats-lbl" style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">${wordCount} words · ${rawContent.length.toLocaleString()} chars</span>
+                            ${hasCleanableWrapper ? `<button type="button" class="ag-btn ag-btn-secondary oa-clean-ai-btn" style="padding:2px 8px; font-size:11px; color:#fbbf24; border-color:rgba(251,191,36,0.4);" title="Automatically extract Title & Body and strip AI preamble/notes">✂️ Strip AI Preamble &amp; Notes</button>` : ''}
+                        </div>
+                        <div class="ag-oauth-view-pills">
+                            <button type="button" class="ag-oauth-view-pill ${savedViewMode === 'split' ? 'active' : ''}" data-vmode="split" title="Side-by-side Editable Markdown + Live Formatted Preview">Split Edit + Preview</button>
+                            <button type="button" class="ag-oauth-view-pill ${savedViewMode === 'edit' ? 'active' : ''}" data-vmode="edit" title="Full-width spacious Markdown Editor">Full-Width Editor</button>
+                            <button type="button" class="ag-oauth-view-pill ${savedViewMode === 'compact' ? 'active' : ''}" data-vmode="compact" title="Compact height for scanning large queues">Compact</button>
+                        </div>
+                    </div>
+                    <div class="ag-oauth-review-grid${gridModeClass}">
+                        <textarea class="ag-code-textarea oa-body-inp" ${isEditable ? '' : 'readonly'}>${escapeHtml(rawContent)}</textarea>
+                        <div class="ag-oauth-live-md">
+                            <div class="ag-oauth-live-md-hdr">
+                                <span>👁 Live Formatted Preview</span>
+                                <span style="font-weight:400; text-transform:none; opacity:0.8;">Updates as you type</span>
+                            </div>
+                            <div class="oa-live-md-body">${renderOAuthMarkdownPreviewHtml(it.title || '', rawContent)}</div>
+                        </div>
+                    </div>
+                </div>
+                ${it.error ? `<div style="font-size:11.5px; color:#f87171; background:rgba(239,68,68,0.1); padding:6px 10px; border-radius:6px;">⚠ ${escapeHtml(it.error)}</div>` : ''}
+                ${it.remote_post_url ? `<div style="font-size:11.5px; color:#34d399;">✓ Published: <a href="${escapeHtml(it.remote_post_url)}" target="_blank" rel="noopener" style="color:#38bdf8;">${escapeHtml(it.remote_post_url)}</a></div>` : ''}
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:2px;">
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        <button type="button" class="ag-btn ag-btn-secondary" data-act="preview" title="Open full-screen formatted draft in Minnie UI Preview">Open in Right Preview ↗</button>
+                        <button type="button" class="ag-btn ag-btn-secondary" data-act="copy-open" title="Copy edited text & open target URL in browser (zero-OAuth manual post)">Copy &amp; Open Target ↗</button>
+                        ${isEditable ? '<button type="button" class="ag-btn ag-btn-secondary" data-act="save">Save Edits</button>' : ''}
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        <button type="button" class="ag-btn ag-btn-danger" data-act="delete">${isEditable ? 'Reject' : 'Remove'}</button>
+                        ${isEditable ? `<button type="button" class="ag-btn ag-btn-accent" data-act="commit-browser" title="Submit directly through Minnie's logged-in 🌐 Browser profile (zero OAuth Client ID needed!)"><span class="material-symbols-outlined" style="font-size:14px;">language</span><span>Post via Live Browser</span></button>` : ''}
+                        ${isEditable && it.provider !== 'browser_session' ? `<button type="button" class="ag-btn ag-btn-primary" data-act="commit"><span class="material-symbols-outlined" style="font-size:14px;">send</span><span>Approve &amp; Post (OAuth)</span></button>` : ''}
+                    </div>
+                </div>
+            `;
+
+            const ta = card.querySelector('.oa-body-inp');
+            const titleInp = card.querySelector('.oa-title-inp');
+            const actionSel = card.querySelector('.oa-action-sel');
+            const mdBody = card.querySelector('.oa-live-md-body');
+            const statsLbl = card.querySelector('.oa-stats-lbl');
+            const reviewGrid = card.querySelector('.ag-oauth-review-grid');
+
+            const getEdits = () => ({
+                action_type: (actionSel?.value || it.action_type || 'post_comment').trim(),
+                target_url: (card.querySelector('.oa-url-inp')?.value || '').trim(),
+                title: (titleInp?.value || '').trim(),
+                content: ta?.value || ''
+            });
+
+            const syncLivePreviewAndStats = () => {
+                const curTxt = ta?.value || '';
+                const curTitle = titleInp?.value || '';
+                if (mdBody) {
+                    mdBody.innerHTML = renderOAuthMarkdownPreviewHtml(curTitle, curTxt);
+                    mdBody.querySelectorAll('a[href]').forEach(a => {
+                        a.setAttribute('target', '_blank');
+                        a.setAttribute('rel', 'noopener noreferrer');
+                    });
+                }
+                if (statsLbl) {
+                    const wc = curTxt.trim() ? curTxt.trim().split(/\s+/).length : 0;
+                    statsLbl.textContent = `${wc} words · ${curTxt.length.toLocaleString()} chars`;
+                }
+                autoFitOAuthTextarea(ta);
+            };
+
+            ta?.addEventListener('input', syncLivePreviewAndStats);
+            titleInp?.addEventListener('input', syncLivePreviewAndStats);
+
+            card.querySelectorAll('.ag-oauth-view-pill').forEach(pill => {
+                pill.addEventListener('click', () => {
+                    const vmode = pill.getAttribute('data-vmode') || 'split';
+                    localStorage.setItem('moecher_oauth_review_mode', vmode);
+                    box.querySelectorAll('.ag-oauth-card').forEach(c => {
+                        const g = c.querySelector('.ag-oauth-review-grid');
+                        if (g) {
+                            g.classList.toggle('mode-edit', vmode === 'edit');
+                            g.classList.toggle('mode-compact', vmode === 'compact');
+                        }
+                        c.querySelectorAll('.ag-oauth-view-pill').forEach(p => {
+                            p.classList.toggle('active', p.getAttribute('data-vmode') === vmode);
+                        });
+                        autoFitOAuthTextarea(c.querySelector('.oa-body-inp'));
+                    });
+                });
+            });
+
+            card.querySelector('.oa-clean-ai-btn')?.addEventListener('click', async (ev) => {
+                const parsed = extractStructuredOAuthDraft(ta?.value || '', titleInp?.value || '');
+                if (ta) ta.value = parsed.content;
+                if (titleInp && parsed.title) titleInp.value = parsed.title;
+                if (actionSel && parsed.action_type) actionSel.value = parsed.action_type;
+                ev.currentTarget.remove();
+                syncLivePreviewAndStats();
+                await fetch(`${getApiBase()}/api/oauth/queue/${encodeURIComponent(it.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(Object.assign({}, getEdits(), { status: 'pending' }))
+                });
+                notifyToast('✓ Extracted clean Title & Body and stripped AI notes!');
+            });
+
+            card.querySelector('.oa-sel-chk')?.addEventListener('change', (ev) => {
+                if (ev.target.checked) selectedOAuthIds.add(it.id);
+                else selectedOAuthIds.delete(it.id);
+            });
+            card.querySelector('[data-act="preview"]')?.addEventListener('click', () => {
+                const ed = getEdits();
+                openAgentOutputInPreview(ed.title || `${it.provider} ${ed.action_type}`, ed.content, {
+                    subtitle: ed.target_url ? `Target: ${ed.target_url}` : `Provider: ${it.provider}`
+                });
+            });
+            card.querySelector('[data-act="copy-open"]')?.addEventListener('click', async () => {
+                const ed = getEdits();
+                await navigator.clipboard.writeText(ed.content);
+                if (ed.target_url) window.open(ed.target_url, '_blank');
+                await fetch(`${getApiBase()}/api/oauth/queue/${encodeURIComponent(it.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(Object.assign({}, ed, { status: 'manual_copied' }))
+                });
+                notifyToast('Copied message to clipboard & opened target thread!');
+                fetchOAuthQueue();
+                fetchStatus();
+            });
+            card.querySelector('[data-act="save"]')?.addEventListener('click', async () => {
+                const ed = getEdits();
+                const nextStatus = it.status === 'manual_copied' ? 'pending' : (it.status || 'pending');
+                await fetch(`${getApiBase()}/api/oauth/queue/${encodeURIComponent(it.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(Object.assign({}, ed, { status: nextStatus }))
+                });
+                notifyToast('Saved draft edits.');
+                fetchOAuthQueue();
+            });
+            card.querySelector('[data-act="delete"]')?.addEventListener('click', async () => {
+                selectedOAuthIds.delete(it.id);
+                await fetch(`${getApiBase()}/api/oauth/queue/${encodeURIComponent(it.id)}`, { method: 'DELETE' });
+                fetchOAuthQueue();
+                fetchStatus();
+            });
+            card.querySelector('[data-act="commit-browser"]')?.addEventListener('click', async () => {
+                await commitSingleOAuthItem(it.id, Object.assign({}, getEdits(), { use_browser_session: true }));
+            });
+            card.querySelector('[data-act="commit"]')?.addEventListener('click', async () => {
+                await commitSingleOAuthItem(it.id, getEdits());
+            });
+
+            box.appendChild(card);
+            requestAnimationFrame(() => autoFitOAuthTextarea(ta));
+        }
+    }
+
+    async function commitSingleOAuthItem(itemId, inlineEdits = null) {
+        try {
+            const res = await fetch(`${getApiBase()}/api/oauth/queue/${encodeURIComponent(itemId)}/commit`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: inlineEdits ? JSON.stringify(inlineEdits) : '{}'
+            });
+            const d = await res.json();
+            if (d && d.ok) {
+                selectedOAuthIds.delete(itemId);
+                notifyToast(`✓ Published to ${d.provider || 'service'}!`);
+                await fetchOAuthQueue();
+                fetchStatus();
+                return { ok: true };
+            }
+            if (d && d.needs_browser_login) {
+                if (typeof switchPreviewTab === 'function') switchPreviewTab('tab-browser');
+                onBrowserTabActivated(true);
+                notifyToast(d.error || 'Sign in once on the 🌐 Browser canvas, then click Post via Live Browser again!');
+                return { ok: false, needs_auth: true };
+            }
+            if (d && d.needs_auth) {
+                pendingCommitAfterOAuth = { mode: 'single', id: itemId };
+                await fetchOAuthProviders();
+                if (d.needs_config) {
+                    openOAuthProviderConfig(d.provider || 'reddit');
+                    notifyToast(`Configure ${d.provider} Client ID & click "Save & Sign In" — your post will publish automatically after login!`);
+                } else {
+                    await launchOAuthSignInPopup(d.provider || 'reddit');
+                }
+                return { ok: false, needs_auth: true };
+            }
+            notifyToast(`Publish failed: ${(d && d.error) || res.statusText}`);
+            await fetchOAuthQueue();
+            return { ok: false };
+        } catch (e) {
+            notifyToast(`Commit error: ${e.message}`);
+            return { ok: false };
+        }
+    }
+
+    async function batchCommitSelectedOAuth() {
+        if (batchCommitRunning) return;
+        let ids = Array.from(selectedOAuthIds).filter(id => {
+            const it = oauthQueueItems.find(x => x.id === id);
+            return it && (it.status === 'pending' || it.status === 'failed');
+        });
+        if (ids.length === 0) {
+            // If none explicitly checked, offer to commit all pending items
+            const allPending = oauthQueueItems.filter(x => x.status === 'pending').map(x => x.id);
+            if (allPending.length === 0) {
+                notifyToast('No pending items to commit.');
+                return;
+            }
+            if (!confirm(`Commit all ${allPending.length} pending queued item(s)?`)) return;
+            ids = allPending;
+        }
+        await executeBatchCommitIds(ids);
+    }
+
+    async function executeBatchCommitIds(ids) {
+        if (!Array.isArray(ids) || ids.length === 0) return;
+        const delayMs = parseInt(document.getElementById('oauth-batch-delay-select')?.value || '6000', 10) || 0;
+        const bar = document.getElementById('oauth-batch-progress-bar');
+        batchCommitRunning = true;
+        try {
+            for (let i = 0; i < ids.length; i++) {
+                const id = ids[i];
+                // Sync any unsaved textarea edits from DOM card if visible
+                let edits = null;
+                const domCard = document.querySelector(`.ag-oauth-card[data-act-id="${id}"]`);
+                if (domCard) {
+                    edits = {
+                        target_url: (domCard.querySelector('.oa-url-inp')?.value || '').trim(),
+                        title: (domCard.querySelector('.oa-title-inp')?.value || '').trim(),
+                        content: domCard.querySelector('.oa-body-inp')?.value || ''
+                    };
+                }
+                if (bar) {
+                    bar.classList.remove('hidden');
+                    bar.textContent = `⏳ Publishing item ${i + 1} of ${ids.length}...`;
+                }
+                const r = await commitSingleOAuthItem(id, edits);
+                if (r && r.needs_auth) {
+                    pendingCommitAfterOAuth = { mode: 'batch', ids: ids.slice(i) };
+                    if (bar) bar.textContent = `🔑 Waiting for OAuth2 sign-in to resume remaining ${ids.length - i} item(s)...`;
+                    return;
+                }
+                if (i + 1 < ids.length && delayMs > 0) {
+                    for (let rem = Math.ceil(delayMs / 1000); rem > 0; rem--) {
+                        if (bar) bar.textContent = `✓ Item ${i + 1}/${ids.length} committed — pacing next post in ${rem}s...`;
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                    }
+                }
+            }
+            if (bar) {
+                bar.textContent = `✓ Batch commit complete (${ids.length} item(s) processed).`;
+                setTimeout(() => bar.classList.add('hidden'), 4000);
+            }
+        } finally {
+            batchCommitRunning = false;
+        }
+    }
+
+    async function openManualOAuthDraft(prefill = {}) {
+        const body = {
+            provider: prefill.provider || 'reddit',
+            action_type: prefill.action_type || 'post_comment',
+            target_url: prefill.target_url || '',
+            title: prefill.title || 'Draft Reply',
+            content: prefill.content || 'Edit your post or comment here before committing...',
+            agent_title: prefill.agent_title || 'Manual Queue Draft'
+        };
+        await fetch(`${getApiBase()}/api/oauth/queue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        openAgentStudioPanel('agents-pane-oauth');
+        await fetchOAuthQueue();
+        fetchStatus();
+    }
+
+    // Smart extractor: converts Markdown blockquote drafts (or full node output) into individual Approval Queue cards!
+    async function queueOutputOrExtractDraftsToOAuth(agentTitle, outputText, inputText = '') {
+        const combinedUrls = [];
+        const urlRe = /https?:\/\/(?:www\.)?(?:reddit\.com\/r\/[^\s)>\]"']+|github\.com\/[^\s)>\]"']+)/gi;
+        let m;
+        while ((m = urlRe.exec(inputText + '\n' + outputText)) !== null) {
+            if (!combinedUrls.includes(m[0])) combinedUrls.push(m[0]);
+        }
+
+        // Extract distinct multi-line `> ...` blockquote drafts if present (like Minnie's Thread 1/2/3 drafts!)
+        const lines = String(outputText || '').split(/\r?\n/);
+        const quotes = [];
+        let curQ = [];
+        for (const ln of lines) {
+            if (/^\s*>\s?/.test(ln)) {
+                curQ.push(ln.replace(/^\s*>\s?/, ''));
+            } else if (curQ.length > 0) {
+                const joined = curQ.join('\n').trim();
+                if (joined.length >= 30) quotes.push(joined);
+                curQ = [];
+            }
+        }
+        if (curQ.length > 0) {
+            const joined = curQ.join('\n').trim();
+            if (joined.length >= 30) quotes.push(joined);
+        }
+
+        if (quotes.length > 0) {
+            for (let i = 0; i < quotes.length; i++) {
+                const targetUrl = combinedUrls[i] || combinedUrls[0] || '';
+                const prov = /github\.com/i.test(targetUrl) ? 'github' : 'reddit';
+                await fetch(`${getApiBase()}/api/oauth/queue`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        provider: prov,
+                        action_type: 'post_comment',
+                        target_url: targetUrl,
+                        title: `${agentTitle} — Draft #${i + 1}`,
+                        content: quotes[i],
+                        agent_title: agentTitle
+                    })
+                });
+            }
+            notifyToast(`Queued ${quotes.length} extracted draft message(s) into Approval Queue!`);
+        } else {
+            const targetUrl = combinedUrls[0] || '';
+            const prov = /github\.com/i.test(targetUrl) ? 'github' : 'reddit';
+            const parsed = extractStructuredOAuthDraft(outputText, agentTitle);
+            await fetch(`${getApiBase()}/api/oauth/queue`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    provider: prov,
+                    action_type: parsed.action_type || 'post_comment',
+                    target_url: targetUrl,
+                    title: parsed.title || agentTitle,
+                    content: parsed.content || outputText,
+                    agent_title: agentTitle
+                })
+            });
+            notifyToast(parsed.wasCleaned
+                ? 'Extracted clean draft Title & Body into OAuth Approval Queue!'
+                : 'Added node output to OAuth Approval Queue!');
+        }
+        openAgentStudioPanel('agents-pane-oauth');
+        await fetchOAuthQueue();
+        fetchStatus();
+    }
+
+    async function clearFinishedOAuthQueue() {
+        await fetch(`${getApiBase()}/api/oauth/queue/clear_finished`, { method: 'DELETE' });
+        await fetchOAuthQueue();
+        fetchStatus();
+        notifyToast('Cleared finished queue items.');
+    }
+
+    // ── 4.3: Public Agent Hub, Safe Import & Pre-Publish Scrubber ───────────────
+
+    async function fetchHubCatalog(forceRemote = false) {
+        const regUrl = (document.getElementById('hub-registry-url-input')?.value || '').trim();
+        if (regUrl) localStorage.setItem('moecher_agent_hub_registry_url', regUrl);
+        const qs = (forceRemote || regUrl) && regUrl ? `?registry_url=${encodeURIComponent(regUrl)}` : '';
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-hub/catalog${qs}`);
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && data.ok) {
+                hubCatalog = { agents: data.agents || [], apps: data.apps || [] };
+                const notice = document.getElementById('hub-remote-notice');
+                if (notice) {
+                    if (data.remote_notice) {
+                        notice.textContent = data.remote_notice;
+                        notice.classList.remove('hidden');
+                    } else if (data.remote_loaded) {
+                        notice.textContent = `✓ Synced remote community registry (${hubCatalog.agents.length} Agents, ${hubCatalog.apps.length} Multi-Agent Apps)`;
+                        notice.classList.remove('hidden');
+                    } else {
+                        notice.classList.add('hidden');
+                    }
+                }
+                renderHubCatalog();
+            }
+        } catch (_) { }
+    }
+
+    function renderHubCatalog() {
+        const grid = document.getElementById('hub-catalog-grid');
+        if (!grid) return;
+        const q = (document.getElementById('hub-search-input')?.value || '').trim().toLowerCase();
+        const combined = [
+            ...(hubCatalog.apps || []).map((x, idx) => ({ kind: 'app', idx, doc: x })),
+            ...(hubCatalog.agents || []).map((x, idx) => ({ kind: 'agent', idx, doc: x }))
+        ].filter(({ doc }) => {
+            if (!q) return true;
+            return `${doc.title || ''} ${doc.description || ''} ${(doc.tags || []).join(' ')}`.toLowerCase().includes(q);
+        });
+
+        if (combined.length === 0) {
+            grid.innerHTML = '<div class="agent-empty-state">No Hub items match your search.</div>';
+            return;
+        }
+        grid.innerHTML = '';
+        for (const entry of combined) {
+            const d = entry.doc;
+            const color = d.thumbnail_color || (entry.kind === 'app' ? '#f59e0b' : '#6366f1');
+            const icon = entry.kind === 'app' ? 'account_tree' : (d.thumbnail_icon || 'smart_toy');
+            const badge = entry.kind === 'app'
+                ? `🕸️ Multi-Agent App (${(d.nodes || []).length} nodes)`
+                : roleLabel(d.role_type, d.self_loop && d.self_loop.enabled);
+            const card = document.createElement('div');
+            card.className = 'agent-card';
+            card.innerHTML = `
+                <div class="agent-card-cover" style="background: linear-gradient(135deg, ${escapeHtml(color)}55, ${escapeHtml(color)}18);">
+                    ${d.thumbnail
+                        ? `<img src="${escapeHtml(d.thumbnail)}" alt="${escapeHtml(d.title)}">`
+                        : `<span class="material-symbols-outlined cover-icon" style="color:${escapeHtml(color)};">${escapeHtml(icon)}</span>`}
+                    <span class="agent-role-badge">${escapeHtml(badge)}</span>
+                </div>
+                <div class="agent-card-body">
+                    <div class="agent-card-title">${escapeHtml(d.title || 'Community Agent')}</div>
+                    <div class="agent-card-desc">${escapeHtml(d.description || '')}</div>
+                    <div class="agent-tags-row">
+                        ${(d.tags || []).slice(0, 4).map(t => `<span class="agent-tag-chip">#${escapeHtml(t)}</span>`).join('')}
+                    </div>
+                </div>
+                <div class="agent-card-footer">
+                    <span style="font-size:10.5px; color:var(--text-muted);">by ${escapeHtml(d.author || 'Community')}</span>
+                    <button type="button" class="ag-btn ag-btn-primary" style="padding:3px 10px; font-size:11px;">
+                        <span class="material-symbols-outlined" style="font-size:14px;">download</span>
+                        <span>Install &amp; Adapt</span>
+                    </button>
+                </div>
+            `;
+            card.querySelector('button').addEventListener('click', () => installHubItem(entry.kind, entry.idx));
+            grid.appendChild(card);
+        }
+    }
+
+    async function installHubItem(kind, idx) {
+        const manifest = kind === 'app' ? hubCatalog.apps[idx] : hubCatalog.agents[idx];
+        if (!manifest) return;
+        const res = await fetch(`${getApiBase()}/api/agent-hub/import`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ manifest, allow_host_exec: false })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+            await Promise.all([fetchAgents(), fetchApps(), fetchStatus()]);
+            if (data.kind === 'app') {
+                switchSubtab('agents-pane-graph');
+                selectApp(data.app.id);
+                notifyToast(`Installed Multi-Agent App "${data.app.title}"!`);
+            } else {
+                switchSubtab('agents-pane-gallery');
+                openAgentDesigner(data.agent, 'Cloned from Public Hub (sandboxed defaults) — adapt prompt or run directly!');
+            }
+        }
+    }
+
+    async function promptImportFromUrl() {
+        const url = prompt('Enter public HTTPS URL of a .moecher-agent.json or .moecher-app.json manifest:');
+        if (!url || !url.trim()) return;
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-hub/import`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: url.trim(), allow_host_exec: false })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notifyToast(`URL import failed: ${(data && data.error) || res.statusText}`);
+                return;
+            }
+            await Promise.all([fetchAgents(), fetchApps(), fetchStatus()]);
+            switchSubtab(data.kind === 'app' ? 'agents-pane-graph' : 'agents-pane-gallery');
+            notifyToast(`Imported "${(data.agent || data.app).title}" from URL!`);
+        } catch (e) {
+            notifyToast(`Import error: ${e.message}`);
+        }
+    }
+
+    async function openPublishModal(manifest) {
+        const modal = document.getElementById('agent-publish-modal');
+        if (!modal) return;
+        pendingScrubbedManifest = null;
+        document.getElementById('ag-scrub-summary-banner').textContent = 'Running secret, PII & local-path scrubber...';
+        document.getElementById('ag-publish-json-preview').value = '';
+        modal.classList.remove('hidden');
+
+        try {
+            const res = await fetch(`${getApiBase()}/api/agents/scrub`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(manifest)
+            });
+            const data = await res.json();
+            if (res.ok && data.ok) {
+                pendingScrubbedManifest = data.scrubbed;
+                const st = data.stats || {};
+                document.getElementById('ag-scrub-summary-banner').textContent = st.total > 0
+                    ? `🛡️ Auto-scrubbed ${st.total} item(s): ${st.secrets || 0} API key(s), ${st.paths || 0} local path(s), ${st.emails || 0} email(s), ${st.ips || 0} LAN IP(s).`
+                    : '✓ Security Scan Clean: 0 secrets, 0 local paths, 0 emails, and 0 private LAN IPs detected.';
+                document.getElementById('ag-publish-json-preview').value = JSON.stringify(pendingScrubbedManifest, null, 2);
+            }
+        } catch (e) {
+            document.getElementById('ag-scrub-summary-banner').textContent = `Scrubber error: ${e.message}`;
+        }
+    }
+
+    function closePublishModal() {
+        document.getElementById('agent-publish-modal')?.classList.add('hidden');
+    }
+
+    function downloadScrubbedManifest() {
+        if (!pendingScrubbedManifest) return;
+        const isApp = pendingScrubbedManifest.schema === 'moecher.app.v1';
+        const slug = String(pendingScrubbedManifest.title || 'agent').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'agent';
+        const ext = isApp ? '.moecher-app.json' : '.moecher-agent.json';
+        const blob = new Blob([JSON.stringify(pendingScrubbedManifest, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = slug + ext;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    }
+
+    async function confirmPublishToHub() {
+        if (!pendingScrubbedManifest) return;
+        const pubUrl = (document.getElementById('ag-publish-url')?.value || '').trim();
+        const pubTok = (document.getElementById('ag-publish-token')?.value || '').trim();
+        try {
+            const res = await fetch(`${getApiBase()}/api/agent-hub/publish`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    manifest: pendingScrubbedManifest,
+                    publish_endpoint_url: pubUrl,
+                    publish_token: pubTok
+                })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notifyToast(`Publish failed: ${(data && data.error) || res.statusText}`);
+                return;
+            }
+            closePublishModal();
+            await fetchHubCatalog(false);
+            switchSubtab('agents-pane-hub');
+            notifyToast(data.message || 'Published to Public Hub!');
+        } catch (e) {
+            notifyToast(`Publish error: ${e.message}`);
+        }
+    }
+
+    // ── Priority 5: Live Browser Canvas, Two-Tier Memory, SKILL.md IO & Mobile Gateway ──
+
+    let browserPollTimer = null;
+    let browserTabVisible = false;
+    let browserFrameBusy = false;
+    let browserState = { running: false, takeover_active: false, takeover_reason: '', width: 1280, height: 800 };
+
+    async function pollBrowserStatusBadge() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/browser/status`);
+            if (!res.ok) return;
+            const st = await res.json();
+            if (!st || !st.ok) return;
+            browserState = Object.assign(browserState, st);
+            const badge = document.getElementById('browser-takeover-badge');
+            if (badge) {
+                badge.style.display = st.takeover_active ? 'inline-block' : 'none';
+            }
+            syncBrowserChromeUI(st);
+        } catch (_) { }
+    }
+
+    function syncBrowserChromeUI(st) {
+        const urlInp = document.getElementById('agb-url-input');
+        if (urlInp && document.activeElement !== urlInp && st.url && st.url !== 'about:blank') {
+            urlInp.value = st.url;
+        }
+        const statusPill = document.getElementById('agb-status-pill');
+        if (statusPill) {
+            if (!st.running) {
+                statusPill.textContent = 'Idle (click a site or Go to launch)';
+                statusPill.style.color = 'var(--text-muted)';
+            } else {
+                statusPill.textContent = `${st.headless ? 'Live CDP Headless' : 'Native Window'} • ${st.title ? st.title.slice(0, 42) : 'Connected'}`;
+                statusPill.style.color = '#34d399';
+            }
+        }
+        const stopBtn = document.getElementById('agb-stop-btn');
+        if (stopBtn) stopBtn.classList.toggle('hidden', !st.running);
+
+        const banner = document.getElementById('agb-takeover-banner');
+        const reasonEl = document.getElementById('agb-takeover-reason');
+        const takeBtnLbl = document.getElementById('agb-takeover-lbl');
+        const canvas = document.getElementById('agb-live-canvas');
+        const emptyOv = document.getElementById('agb-empty-overlay');
+
+        if (banner) banner.classList.toggle('hidden', !st.takeover_active);
+        if (reasonEl && st.takeover_reason) reasonEl.textContent = st.takeover_reason;
+        if (takeBtnLbl) takeBtnLbl.textContent = st.takeover_active ? 'Release Control' : 'Take Control';
+        if (canvas) {
+            canvas.classList.toggle('hidden', !st.running);
+            canvas.classList.toggle('takeover-cursor', Boolean(st.takeover_active));
+        }
+        if (emptyOv) emptyOv.classList.toggle('hidden', Boolean(st.running));
+    }
+
+    function onBrowserTabActivated(active) {
+        browserTabVisible = Boolean(active);
+        clearInterval(browserPollTimer);
+        browserPollTimer = null;
+        if (browserTabVisible) {
+            if (typeof openPreviewPanel === 'function') openPreviewPanel();
+            pollBrowserFrameOnce();
+            browserPollTimer = setInterval(pollBrowserFrameOnce, 220);
+        }
+    }
+
+    async function pollBrowserFrameOnce() {
+        if (!browserTabVisible || browserFrameBusy) return;
+        browserFrameBusy = true;
+        try {
+            const res = await fetch(`${getApiBase()}/api/browser/frame`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !d.ok) return;
+            browserState = Object.assign(browserState, d);
+            syncBrowserChromeUI(d);
+            if (d.running && d.jpeg_base64) {
+                const canvas = document.getElementById('agb-live-canvas');
+                if (canvas) {
+                    if (d.width && d.height && (canvas.width !== d.width || canvas.height !== d.height)) {
+                        canvas.width = d.width;
+                        canvas.height = d.height;
+                    }
+                    const img = new Image();
+                    img.onload = () => {
+                        const ctx = canvas.getContext('2d');
+                        if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    };
+                    img.src = `data:image/jpeg;base64,${d.jpeg_base64}`;
+                }
+            }
+        } catch (_) {
+        } finally {
+            browserFrameBusy = false;
+        }
+    }
+
+    function setupLiveBrowserCanvasEvents() {
+        const canvas = document.getElementById('agb-live-canvas');
+        if (!canvas) return;
+        const mapCoords = (ev) => {
+            const r = canvas.getBoundingClientRect();
+            if (!r.width || !r.height) return { x: 0, y: 0 };
+            return {
+                x: Math.round(((ev.clientX - r.left) / r.width) * canvas.width),
+                y: Math.round(((ev.clientY - r.top) / r.height) * canvas.height)
+            };
+        };
+        const sendInput = async (payload) => {
+            if (!browserState.running) return;
+            try {
+                await fetch(`${getApiBase()}/api/browser/input`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                setTimeout(pollBrowserFrameOnce, 45);
+            } catch (_) { }
+        };
+
+        canvas.addEventListener('click', (ev) => {
+            canvas.focus();
+            const pt = mapCoords(ev);
+            sendInput({ kind: 'click', x: pt.x, y: pt.y, button: 'left', clickCount: ev.detail || 1 });
+        });
+        canvas.addEventListener('contextmenu', (ev) => {
+            ev.preventDefault();
+            const pt = mapCoords(ev);
+            sendInput({ kind: 'click', x: pt.x, y: pt.y, button: 'right', clickCount: 1 });
+        });
+        canvas.addEventListener('wheel', (ev) => {
+            ev.preventDefault();
+            const pt = mapCoords(ev);
+            sendInput({ kind: 'wheel', x: pt.x, y: pt.y, deltaX: ev.deltaX, deltaY: ev.deltaY });
+        }, { passive: false });
+
+        canvas.addEventListener('keydown', (ev) => {
+            if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
+                navigator.clipboard.readText().then(txt => {
+                    if (txt) sendInput({ kind: 'text', text: txt });
+                }).catch(() => {});
+                ev.preventDefault();
+                return;
+            }
+            if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+            if (ev.key.length === 1) {
+                ev.preventDefault();
+                sendInput({ kind: 'text', text: ev.key });
+            } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Delete'].includes(ev.key)) {
+                ev.preventDefault();
+                sendInput({ kind: 'key', key: ev.key });
+            }
+        });
+    }
+
+    async function browserNav(action) {
+        const url = (document.getElementById('agb-url-input')?.value || '').trim();
+        notifyToast(action === 'goto' ? `Navigating Browser to ${url || '...'}...` : `Browser ${action}...`);
+        try {
+            const res = await fetch(`${getApiBase()}/api/browser/navigate`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action, url })
+            });
+            const d = await res.json();
+            if (!res.ok || !d.ok) {
+                notifyToast(`Browser error: ${(d && d.error) || res.statusText}`);
+                return;
+            }
+            syncBrowserChromeUI(d);
+            pollBrowserFrameOnce();
+        } catch (e) {
+            notifyToast(`Browser navigation failed: ${e.message}`);
+        }
+    }
+
+    async function quickOpenBrowserSite(url) {
+        const inp = document.getElementById('agb-url-input');
+        if (inp) inp.value = url;
+        if (typeof switchPreviewTab === 'function') switchPreviewTab('tab-browser');
+        onBrowserTabActivated(true);
+        await fetch(`${getApiBase()}/api/browser/takeover`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: true, reason: `Interactive session on ${url} — click & type directly on the canvas below to sign in.` })
+        });
+        await browserNav('goto');
+    }
+
+    async function toggleBrowserTakeover() {
+        const next = !browserState.takeover_active;
+        const res = await fetch(`${getApiBase()}/api/browser/takeover`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                active: next,
+                reason: next ? 'Interactive Takeover Active — click & type on the live canvas below.' : ''
+            })
+        });
+        const d = await res.json();
+        if (d) {
+            browserState = Object.assign(browserState, d);
+            syncBrowserChromeUI(d);
+            pollBrowserStatusBadge();
+        }
+    }
+
+    async function resumeAgentFromTakeover() {
+        await fetch(`${getApiBase()}/api/browser/takeover`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: false, reason: '' })
+        });
+        await pollBrowserStatusBadge();
+        notifyToast('✓ Session saved in persistent profile — Agent control resumed!');
+    }
+
+    async function popOutNativeBrowserWindow() {
+        const url = (document.getElementById('agb-url-input')?.value || browserState.url || 'https://www.reddit.com').trim();
+        notifyToast('Launching native desktop browser window with persistent Agent profile...');
+        const res = await fetch(`${getApiBase()}/api/browser/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ headless: false, url })
+        });
+        const d = await res.json();
+        if (!res.ok || !d.ok) {
+            notifyToast(`Could not launch native window: ${(d && d.error) || res.statusText}`);
+            return;
+        }
+        syncBrowserChromeUI(d);
+    }
+
+    async function stopLiveBrowser() {
+        await fetch(`${getApiBase()}/api/browser/stop`, { method: 'POST' });
+        browserState.running = false;
+        syncBrowserChromeUI(browserState);
+        notifyToast('Stopped live Agent Browser instance (login cookies remain saved).');
+    }
+
+    // 5.2 Two-Tier Saved-Chat Recall & Distilled Global Memory UI
+    let memoryDoc = { enabled: true, auto_distill_idle: false, facts: [] };
+
+    async function fetchMemory() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/memory`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !d.ok) return;
+            memoryDoc = d;
+            const enChk = document.getElementById('ag-mem-enabled-chk');
+            const autoChk = document.getElementById('ag-mem-autodistill-chk');
+            if (enChk) enChk.checked = d.enabled !== false;
+            if (autoChk) autoChk.checked = Boolean(d.auto_distill_idle);
+
+            const undist = d.undistilled_sessions_count || 0;
+            const badge = document.getElementById('memory-undistilled-badge');
+            if (badge) {
+                badge.textContent = String(undist);
+                badge.classList.toggle('hidden', undist === 0);
+            }
+            const lbl = document.getElementById('ag-mem-distill-lbl');
+            if (lbl) {
+                lbl.textContent = undist > 0 ? `Distill Saved Chats (${undist} new)` : 'Distill Saved Chats';
+            }
+            renderMemoryFacts();
+        } catch (_) { }
+    }
+
+    function renderMemoryFacts() {
+        const box = document.getElementById('ag-mem-facts-list');
+        if (!box) return;
+        const facts = Array.isArray(memoryDoc.facts) ? memoryDoc.facts : [];
+        if (facts.length === 0) {
+            box.innerHTML = '<div class="agent-empty-state">No distilled Global Memory facts yet. Click <b>Distill Saved Chats</b> above to consolidate durable knowledge from your saved conversations, or add a fact manually.</div>';
+            return;
+        }
+        const catLabels = {
+            user_profile: '👤 User & Hardware',
+            projects: '🚀 Active Projects',
+            preferences: '⚙️ Preferences & Style',
+            lessons: '💡 Lessons & Corrections'
+        };
+        box.innerHTML = '';
+        for (const f of facts) {
+            const row = document.createElement('div');
+            row.className = 'ag-oauth-card';
+            row.style.padding = '10px 12px';
+            row.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <input type="checkbox" class="mem-en-chk" ${f.enabled !== false ? 'checked' : ''} title="Include in Global Memory context">
+                        <span class="agent-tag-chip" style="color:#c4b5fd;">${escapeHtml(catLabels[f.category] || f.category || 'General')}</span>
+                        ${f.pinned ? '<span class="agent-io-pill" style="color:#fbbf24;">📌 Pinned</span>' : ''}
+                        ${f.source_session_title ? `<button type="button" class="ag-link-btn mem-open-src" title="Open source saved chat">From: ${escapeHtml(f.source_session_title.slice(0, 48))} ↗</button>` : ''}
+                    </div>
+                    <div style="display:flex; gap:5px;">
+                        <button type="button" class="ag-btn ag-btn-secondary mem-pin-btn" style="padding:2px 7px; font-size:11px;">${f.pinned ? 'Unpin' : 'Pin 📌'}</button>
+                        <button type="button" class="ag-btn ag-btn-secondary mem-save-btn" style="padding:2px 7px; font-size:11px;">Save</button>
+                        <button type="button" class="ag-btn ag-btn-danger mem-del-btn" style="padding:2px 7px; font-size:11px;">Delete</button>
+                    </div>
+                </div>
+                <input type="text" class="text-input ag-compact-input mem-fact-inp" style="width:100%;" value="${escapeHtml(f.fact || '')}">
+            `;
+            row.querySelector('.mem-en-chk')?.addEventListener('change', async (ev) => {
+                await fetch(`${getApiBase()}/api/memory/facts/${encodeURIComponent(f.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: ev.target.checked })
+                });
+                fetchMemory();
+            });
+            row.querySelector('.mem-pin-btn')?.addEventListener('click', async () => {
+                await fetch(`${getApiBase()}/api/memory/facts/${encodeURIComponent(f.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pinned: !f.pinned })
+                });
+                fetchMemory();
+            });
+            row.querySelector('.mem-save-btn')?.addEventListener('click', async () => {
+                const val = (row.querySelector('.mem-fact-inp')?.value || '').trim();
+                await fetch(`${getApiBase()}/api/memory/facts/${encodeURIComponent(f.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ fact: val })
+                });
+                notifyToast('Updated Global Memory fact.');
+                fetchMemory();
+            });
+            row.querySelector('.mem-del-btn')?.addEventListener('click', async () => {
+                await fetch(`${getApiBase()}/api/memory/facts/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+                fetchMemory();
+            });
+            row.querySelector('.mem-open-src')?.addEventListener('click', () => {
+                if (f.source_session_id && typeof loadSavedSession === 'function') {
+                    loadSavedSession(f.source_session_id);
+                }
+            });
+            box.appendChild(row);
+        }
+    }
+
+    async function saveMemoryConfig() {
+        const enabled = Boolean(document.getElementById('ag-mem-enabled-chk')?.checked);
+        const auto_distill_idle = Boolean(document.getElementById('ag-mem-autodistill-chk')?.checked);
+        await fetch(`${getApiBase()}/api/memory/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled, auto_distill_idle })
+        });
+        notifyToast('Saved Global Memory configuration.');
+    }
+
+    async function addManualMemoryFact() {
+        const cat = document.getElementById('ag-mem-new-cat')?.value || 'projects';
+        const inp = document.getElementById('ag-mem-new-fact');
+        const fact = (inp?.value || '').trim();
+        if (!fact) return;
+        await fetch(`${getApiBase()}/api/memory/facts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category: cat, fact })
+        });
+        if (inp) inp.value = '';
+        notifyToast('Added fact to Global Memory!');
+        fetchMemory();
+    }
+
+    async function distillMemoryFromChats() {
+        const btn = document.getElementById('ag-mem-distill-btn');
+        if (btn) btn.disabled = true;
+        notifyToast('Distilling durable facts across saved chat sessions...');
+        try {
+            const res = await fetch(`${getApiBase()}/api/memory/distill`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ max_sessions: 8 })
+            });
+            const d = await res.json();
+            if (d && d.ok) {
+                notifyToast(`✓ Distilled ${d.processed_sessions || 0} chat(s) — added ${d.added_facts || 0} durable fact(s)!`);
+                await fetchMemory();
+            } else {
+                notifyToast(`Distillation note: ${(d && d.error) || 'Could not distill right now'}`);
+            }
+        } catch (e) {
+            notifyToast(`Distillation error: ${e.message}`);
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async function searchSavedChatsUI() {
+        const q = (document.getElementById('ag-mem-chat-search-inp')?.value || '').trim();
+        const box = document.getElementById('ag-mem-chat-search-results');
+        if (!box) return;
+        if (!q) {
+            box.innerHTML = '';
+            return;
+        }
+        try {
+            const res = await fetch(`${getApiBase()}/api/memory/search?q=${encodeURIComponent(q)}&limit=6`);
+            const d = await res.json();
+            const hits = (d && Array.isArray(d.results)) ? d.results : [];
+            if (hits.length === 0) {
+                box.innerHTML = `<div class="ag-muted-note">No saved chats matched "<b>${escapeHtml(q)}</b>".</div>`;
+                return;
+            }
+            box.innerHTML = hits.map(h => `
+                <div class="ag-trace-step" style="margin-bottom:6px;">
+                    <div class="ag-trace-step-hdr">
+                        <span>💬 ${escapeHtml(h.title || h.session_id)} <span style="color:var(--text-muted); font-weight:400;">(BM25 ${h.score})</span></span>
+                        <button type="button" class="ag-link-btn mem-hit-open" data-sid="${escapeHtml(h.session_id)}">Open Chat ↗</button>
+                    </div>
+                    <div style="font-size:11.5px; color:var(--text-secondary); white-space:pre-wrap;">${escapeHtml(h.snippet || '')}</div>
+                </div>
+            `).join('');
+            box.querySelectorAll('.mem-hit-open').forEach(b => {
+                b.addEventListener('click', () => {
+                    const sid = b.getAttribute('data-sid');
+                    if (sid && typeof loadSavedSession === 'function') loadSavedSession(sid);
+                });
+            });
+        } catch (e) {
+            box.innerHTML = `<div class="ag-muted-note">Search error: ${escapeHtml(e.message)}</div>`;
+        }
+    }
+
+    // 5.3 Open SKILL.md (agentskills.io) Import & Export
+    function triggerImportSkillMd() {
+        document.getElementById('agent-import-skillmd-input')?.click();
+    }
+
+    function handleImportSkillMdFile(event) {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+            try {
+                const res = await fetch(`${getApiBase()}/api/agents/import-skill-md`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        content: String(reader.result || ''),
+                        filename: file.name.replace(/\.md$/i, '')
+                    })
+                });
+                const d = await res.json();
+                if (res.ok && d.ok && d.agent) {
+                    notifyToast(`✓ Imported SKILL.md as Agent "${d.agent.title}"!`);
+                    await fetchAgents();
+                    fetchStatus();
+                } else {
+                    notifyToast(`SKILL.md import error: ${(d && d.error) || res.statusText}`);
+                }
+            } catch (e) {
+                notifyToast(`SKILL.md import failed: ${e.message}`);
+            }
+        };
+        reader.readAsText(file);
+        event.target.value = '';
+    }
+
+    async function exportAgentSkillMd(agentId) {
+        try {
+            const res = await fetch(`${getApiBase()}/api/agents/${encodeURIComponent(agentId)}/export-skill-md`);
+            const d = await res.json();
+            if (!res.ok || !d.ok) {
+                notifyToast(`SKILL.md export error: ${(d && d.error) || res.statusText}`);
+                return;
+            }
+            const blob = new Blob([d.skill_md || ''], { type: 'text/markdown;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const slug = String(d.title || 'agent').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'agent';
+            a.href = url;
+            a.download = `${slug}-SKILL.md`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+            notifyToast(`Exported scrubbed "${d.title}" as SKILL.md!`);
+        } catch (e) {
+            notifyToast(`Export failed: ${e.message}`);
+        }
+    }
+
+    // 5.4 Mobile Notifications & Two-Way Messaging Gateway (WhatsApp Web + Telegram)
+    async function fetchGatewayConfig() {
+        try {
+            const res = await fetch(`${getApiBase()}/api/gateway/config`);
+            if (!res.ok) return;
+            const d = await res.json();
+            if (!d || !d.ok) return;
+            const wa = d.whatsapp || {};
+            const tg = d.telegram || {};
+            const ev = d.events || {};
+            const waEn = document.getElementById('gw-wa-enabled');
+            const waCt = document.getElementById('gw-wa-contact');
+            const tgEn = document.getElementById('gw-tg-enabled');
+            const tgTok = document.getElementById('gw-tg-token');
+            const tgIds = document.getElementById('gw-tg-chat-ids');
+            if (waEn) waEn.checked = Boolean(wa.enabled);
+            if (waCt) waCt.value = wa.allowed_contact || 'Message yourself';
+            if (tgEn) tgEn.checked = Boolean(tg.enabled);
+            if (tgTok) {
+                tgTok.value = '';
+                tgTok.placeholder = tg.has_bot_token ? '(DPAPI-encrypted Bot Token saved — leave blank to keep)' : '123456789:ABCdefGHI...';
+            }
+            if (tgIds) tgIds.value = tg.allowed_chat_ids || '';
+            const evRun = document.getElementById('gw-ev-run-done');
+            const evQ = document.getElementById('gw-ev-queue');
+            const evTk = document.getElementById('gw-ev-takeover');
+            if (evRun) evRun.checked = ev.on_run_complete !== false;
+            if (evQ) evQ.checked = ev.on_approval_queued !== false;
+            if (evTk) evTk.checked = ev.on_browser_takeover !== false;
+        } catch (_) { }
+    }
+
+    async function saveGatewayConfig() {
+        const tokVal = (document.getElementById('gw-tg-token')?.value || '').trim();
+        const payload = {
+            whatsapp: {
+                enabled: Boolean(document.getElementById('gw-wa-enabled')?.checked),
+                allowed_contact: (document.getElementById('gw-wa-contact')?.value || 'Message yourself').trim()
+            },
+            telegram: {
+                enabled: Boolean(document.getElementById('gw-tg-enabled')?.checked),
+                allowed_chat_ids: (document.getElementById('gw-tg-chat-ids')?.value || '').trim()
+            },
+            events: {
+                on_run_complete: Boolean(document.getElementById('gw-ev-run-done')?.checked),
+                on_approval_queued: Boolean(document.getElementById('gw-ev-queue')?.checked),
+                on_browser_takeover: Boolean(document.getElementById('gw-ev-takeover')?.checked)
+            }
+        };
+        if (tokVal) payload.telegram.bot_token = tokVal;
+        const res = await fetch(`${getApiBase()}/api/gateway/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const d = await res.json();
+        if (res.ok && d.ok) {
+            notifyToast('✓ Saved Mobile Gateway settings (encrypted in local DPAPI vault)!');
+            fetchGatewayConfig();
+        } else {
+            notifyToast(`Save error: ${(d && d.error) || res.statusText}`);
+        }
+    }
+
+    async function testMobileGateway(channel = 'auto') {
+        await saveGatewayConfig();
+        notifyToast(`Sending test notification via ${channel}...`);
+        const res = await fetch(`${getApiBase()}/api/gateway/test`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel })
+        });
+        const d = await res.json();
+        if (res.ok && d.ok) {
+            notifyToast(`✓ Test notification sent (${d.sent_count} channel)!`);
+        } else {
+            const errTxt = (d && Array.isArray(d.errors) && d.errors.join(' | ')) || (d && d.error) || 'Check channel settings';
+            notifyToast(`Test notice: ${errTxt}`);
+        }
+    }
+
+    async function openWhatsAppQrInBrowser() {
+        await saveGatewayConfig();
+        if (typeof switchPreviewTab === 'function') switchPreviewTab('tab-browser');
+        onBrowserTabActivated(true);
+        notifyToast('Opening WhatsApp Web in persistent 🌐 Browser — scan the QR code once to link!');
+        const res = await fetch(`${getApiBase()}/api/gateway/whatsapp/open`, { method: 'POST' });
+        const d = await res.json();
+        if (d) syncBrowserChromeUI(d);
+        pollBrowserFrameOnce();
+    }
+
+    return {
+        init,
+        onTabActivated,
+        switchSubtab,
+        fetchStatus,
+        fetchAgents,
+        renderAgentsGallery,
+        openAgentDesigner,
+        closeAgentDesigner,
+        onDesignerRoleChange,
+        toggleDesignerSelfLoopUI,
+        toggleDesignerOAuthUI,
+        insertPromptToken,
+        capturePreviewThumbnail,
+        handleThumbnailUpload,
+        clearAgentThumbnail,
+        refreshThumbPreview,
+        saveAgentFromDesigner,
+        deleteAgent,
+        distillSessionToAgent,
+        distillActiveOrPickSession,
+        triggerImportFile,
+        handleImportFile,
+        openRunModal,
+        closeRunModal,
+        confirmRunModal,
+        runAgentLiveInChat,
+        fetchApps,
+        selectApp,
+        createNewApp,
+        addNodeToGraph,
+        renderGraph,
+        renderGraphEdges,
+        selectGraphNode,
+        renderNodeInspector,
+        refreshSelectedNodeResultBox,
+        openAgentOutputInPreview,
+        formatAppGlobalState,
+        saveCurrentApp,
+        deleteCurrentApp,
+        scheduleCurrentApp,
+        openPublishCurrentApp,
+        promptRunCurrentApp,
+        trackActiveRun,
+        followLiveRunInChat,
+        detachLiveChatMirror,
+        cancelActiveTrackedRun,
+        openTrackedRunSession,
+        refreshSchedulesAndRuns,
+        openScheduleForm,
+        closeScheduleForm,
+        onScheduleTargetTypeChange,
+        onScheduleKindChange,
+        saveScheduleForm,
+        toggleSchedule,
+        runScheduleNow,
+        deleteSchedule,
+        fetchHubCatalog,
+        renderHubCatalog,
+        promptImportFromUrl,
+        installHubItem,
+        openPublishModal,
+        closePublishModal,
+        downloadScrubbedManifest,
+        confirmPublishToHub,
+        fetchOAuthProviders,
+        openOAuthProviderConfig,
+        closeOAuthProviderConfig,
+        copyOAuthRedirectUri,
+        saveOAuthProviderConfig,
+        launchOAuthSignInPopup,
+        disconnectOAuthProvider,
+        fetchOAuthQueue,
+        renderOAuthQueue,
+        toggleSelectAllOAuth,
+        batchCommitSelectedOAuth,
+        openManualOAuthDraft,
+        queueOutputOrExtractDraftsToOAuth,
+        clearFinishedOAuthQueue,
+        toggleBottomSplitMaximize,
+        runGraphNodeStandalone,
+        onBrowserTabActivated,
+        browserNav,
+        quickOpenBrowserSite,
+        toggleBrowserTakeover,
+        resumeAgentFromTakeover,
+        popOutNativeBrowserWindow,
+        stopLiveBrowser,
+        fetchMemory,
+        saveMemoryConfig,
+        addManualMemoryFact,
+        distillMemoryFromChats,
+        searchSavedChatsUI,
+        triggerImportSkillMd,
+        handleImportSkillMdFile,
+        exportAgentSkillMd,
+        fetchGatewayConfig,
+        saveGatewayConfig,
+        testMobileGateway,
+        openWhatsAppQrInBrowser
+    };
+})();

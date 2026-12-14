@@ -39,6 +39,12 @@
                     <span class="material-symbols-outlined">delete_sweep</span>
                     <span>Clear Chat</span>
                 </button>
+                <button type="button" class="action-btn agent-studio-nav-btn" onclick="openAgentStudioPanel()"
+                    title="Open Agent Studio: Agents, Multi-Agent App Graph, Scheduler & Public Hub">
+                    <span class="material-symbols-outlined" style="color: #a78bfa;">hub</span>
+                    <span>Agent Studio</span>
+                    <span class="agent-nav-pill hidden" id="sidebar-agents-badge">0</span>
+                </button>
                 <button type="button" class="action-btn settings-nav-btn" onclick="openSettingsPanel()"
                     title="Open Settings & Configuration">
                     <span class="material-symbols-outlined">tune</span>
@@ -514,6 +520,16 @@
                             onclick="toggleSettingsPanel()" title="Toggle Settings Panel">
                             <span class="material-symbols-outlined">tune</span>
                         </button>
+                        <button type="button" class="topbar-icon-btn" id="distill-active-chat-btn"
+                            onclick="distillCurrentChatToAgent()"
+                            title="Distill & Convert Active Chat into a Reusable Agent">
+                            <span class="material-symbols-outlined" style="color: #fbbf24;">auto_awesome</span>
+                        </button>
+                        <button type="button" class="topbar-icon-btn" id="topbar-agents-btn"
+                            onclick="openAgentStudioPanel()"
+                            title="Open Agent Studio (Agents, Multi-Agent Graph, Scheduler & Hub)">
+                            <span class="material-symbols-outlined" style="color: #a78bfa;">hub</span>
+                        </button>
                         <button type="button" class="topbar-icon-btn preview-toggle-btn" id="preview-toggle-btn"
                             onclick="togglePreviewPanel()" title="Toggle Workspace & Studio Panel">
                             <span class="material-symbols-outlined">preview</span>
@@ -660,6 +676,18 @@
                         title="Interactive 3D Studio (View, Edit & Export 3D Models)">
                         <span class="material-symbols-outlined">view_in_ar</span>
                         <span>3D Studio</span>
+                    </button>
+                    <button type="button" class="preview-tab" data-tab="tab-agents" id="preview-tab-agents"
+                        title="Agent Studio: Agents, Multi-Agent Graphs, Scheduler & Public Hub">
+                        <span class="material-symbols-outlined" style="color: #a78bfa;">hub</span>
+                        <span>Agents</span>
+                        <span class="console-count-badge" id="agents-tab-badge" style="display:none; background:#7c3aed;">0</span>
+                    </button>
+                    <button type="button" class="preview-tab" data-tab="tab-browser" id="preview-tab-browser"
+                        title="Interactive Live Agent Browser: Zero-OAuth Login &amp; Remote Takeover">
+                        <span class="material-symbols-outlined" style="color: #38bdf8;">language</span>
+                        <span>Browser</span>
+                        <span class="console-count-badge" id="browser-takeover-badge" style="display:none; background:#f59e0b;">Login</span>
                     </button>
                     <button type="button" class="preview-tab" data-tab="tab-retrieved"
                         title="Retrieved Web Documents & Sources">
@@ -1250,6 +1278,723 @@
                     <div class="console-output" id="console-output">
                         <div class="console-empty">No console output yet. Logs, warnings, and errors from active
                             previews appear here.</div>
+                    </div>
+                </div>
+
+                <!-- Agent Studio Tab Pane (Agents, Multi-Agent Graph, Scheduler & Public Hub) -->
+                <div class="tab-pane" id="tab-agents">
+                    <div class="agent-studio-subnav">
+                        <div class="agent-subtabs">
+                            <button type="button" class="agent-subtab active" data-subtab="agents-pane-gallery"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-gallery')">
+                                <span class="material-symbols-outlined">smart_toy</span>
+                                <span>My Agents</span>
+                            </button>
+                            <button type="button" class="agent-subtab" data-subtab="agents-pane-graph"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-graph')">
+                                <span class="material-symbols-outlined">account_tree</span>
+                                <span>App Graph</span>
+                            </button>
+                            <button type="button" class="agent-subtab" data-subtab="agents-pane-scheduler"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-scheduler')">
+                                <span class="material-symbols-outlined">schedule</span>
+                                <span>Scheduler</span>
+                                <span class="agent-mini-badge hidden" id="scheduler-active-count-badge">0</span>
+                            </button>
+                            <button type="button" class="agent-subtab" data-subtab="agents-pane-oauth"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-oauth')">
+                                <span class="material-symbols-outlined">outbox</span>
+                                <span>Approval Queue</span>
+                                <span class="agent-mini-badge hidden" id="oauth-queue-count-badge">0</span>
+                            </button>
+                            <button type="button" class="agent-subtab" data-subtab="agents-pane-memory"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-memory')">
+                                <span class="material-symbols-outlined">psychology</span>
+                                <span>Memory</span>
+                                <span class="agent-mini-badge hidden" id="memory-undistilled-badge">0</span>
+                            </button>
+                            <button type="button" class="agent-subtab" data-subtab="agents-pane-gateway"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-gateway')">
+                                <span class="material-symbols-outlined">smartphone</span>
+                                <span>Mobile Gateway</span>
+                            </button>
+                            <button type="button" class="agent-subtab" data-subtab="agents-pane-hub"
+                                onclick="AgentPlatform.switchSubtab('agents-pane-hub')">
+                                <span class="material-symbols-outlined">public</span>
+                                <span>Public Hub</span>
+                            </button>
+                        </div>
+                        <div class="agent-runtime-pill" id="agent-runtime-status-pill" title="Local GPU Agentic Runtime Status">
+                            <span class="rt-dot"></span>
+                            <span id="agent-runtime-status-text">Runtime Ready</span>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 1: My Agents Gallery -->
+                    <div class="agent-subpane active" id="agents-pane-gallery">
+                        <div class="agent-pane-toolbar">
+                            <div class="agent-search-box">
+                                <span class="material-symbols-outlined">search</span>
+                                <input type="text" id="agents-search-input" placeholder="Search agents by title, role, or tag..."
+                                    oninput="AgentPlatform.renderAgentsGallery()">
+                            </div>
+                            <div class="agent-toolbar-btns">
+                                <button type="button" class="ag-btn ag-btn-accent" onclick="AgentPlatform.distillActiveOrPickSession()"
+                                    title="Distill a saved or active multi-turn chat into a reusable Agent">
+                                    <span class="material-symbols-outlined">auto_awesome</span>
+                                    <span>Chat → Agent</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.triggerImportSkillMd()"
+                                    title="Import an open-standard SKILL.md (agentskills.io) file as a Minnie Agent">
+                                    <span class="material-symbols-outlined">menu_book</span>
+                                    <span>Import SKILL.md</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.triggerImportFile()"
+                                    title="Import .moecher-agent.json or .moecher-app.json from disk">
+                                    <span class="material-symbols-outlined">upload_file</span>
+                                    <span>Import JSON</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.openAgentDesigner(null)"
+                                    title="Define a new Agent node (Input -> Agent -> Output, Self-Iterating, or Orchestrator)">
+                                    <span class="material-symbols-outlined">add</span>
+                                    <span>New Agent</span>
+                                </button>
+                                <input type="file" id="agent-import-file-input" accept=".json,application/json" class="hidden"
+                                    onchange="AgentPlatform.handleImportFile(event)">
+                                <input type="file" id="agent-import-skillmd-input" accept=".md,text/markdown,text/plain" class="hidden"
+                                    onchange="AgentPlatform.handleImportSkillMdFile(event)">
+                            </div>
+                        </div>
+                        <div class="agents-cards-grid" id="agents-gallery-grid">
+                            <div class="agent-empty-state">Loading saved Agents...</div>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 2: Visual Multi-Agent & Orchestrator Graph Builder -->
+                    <div class="agent-subpane" id="agents-pane-graph">
+                        <div class="agent-pane-toolbar graph-toolbar">
+                            <div class="graph-app-picker-group">
+                                <select id="agent-app-select" class="select-input ag-compact-select"
+                                    onchange="AgentPlatform.selectApp(this.value)" title="Select Multi-Agent Application">
+                                </select>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.createNewApp()"
+                                    title="Create a new Multi-Agent Application graph">
+                                    <span class="material-symbols-outlined">add</span>
+                                    <span>New</span>
+                                </button>
+                                <input type="text" id="agent-app-title-input" class="text-input ag-compact-input"
+                                    placeholder="Application Title..." title="Agentic Application Title">
+                            </div>
+                            <div class="agent-toolbar-btns">
+                                <select id="graph-add-node-agent-select" class="select-input ag-compact-select"
+                                    title="Choose an Agent to place onto the graph canvas">
+                                </select>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.addNodeToGraph()"
+                                    title="Add selected Agent as a node on the canvas">
+                                    <span class="material-symbols-outlined">add_box</span>
+                                    <span>+ Node</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.saveCurrentApp()"
+                                    title="Save Multi-Agent Application Graph">
+                                    <span class="material-symbols-outlined">save</span>
+                                    <span>Save</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.scheduleCurrentApp()"
+                                    title="Schedule this Agentic Application">
+                                    <span class="material-symbols-outlined">schedule</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.openPublishCurrentApp()"
+                                    title="Scrub & Publish / Export Application JSON">
+                                    <span class="material-symbols-outlined">ios_share</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-danger" onclick="AgentPlatform.deleteCurrentApp()"
+                                    title="Delete Current Application">
+                                    <span class="material-symbols-outlined">delete</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.promptRunCurrentApp()"
+                                    title="Execute Multi-Agent Application Graph">
+                                    <span class="material-symbols-outlined">play_arrow</span>
+                                    <span>Run App</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="agent-graph-hint-bar">
+                            <span><span class="material-symbols-outlined" style="font-size:14px; vertical-align:middle;">drag_pan</span> Drag nodes to arrange • Drag from a node's <b>OUT ●</b> port to another node's <b>● IN</b> port (or its own <b>● IN</b> for self-iteration) to connect • Click a node to inspect/configure</span>
+                        </div>
+
+                        <div class="agent-graph-stage" id="agent-graph-stage">
+                            <svg class="agent-graph-svg" id="agent-graph-edges-svg">
+                                <defs>
+                                    <marker id="ag-arrow" viewBox="0 0 10 10" refX="8.5" refY="5"
+                                        markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                                        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#818cf8"></path>
+                                    </marker>
+                                    <marker id="ag-arrow-orch" viewBox="0 0 10 10" refX="8.5" refY="5"
+                                        markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                                        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b"></path>
+                                    </marker>
+                                </defs>
+                                <g id="agent-graph-edges-group"></g>
+                                <path id="agent-graph-wire-preview" class="ag-wire-preview hidden" d=""></path>
+                            </svg>
+                            <div class="agent-graph-nodes-layer" id="agent-graph-nodes-layer"></div>
+                        </div>
+
+                        <div class="ag-v-resizer" id="agent-graph-v-resizer"
+                            title="Drag up/down to resize Graph Canvas vs. Inspector &amp; Execution Trace (double-click to reset)">
+                            <span class="ag-resizer-grip"></span>
+                        </div>
+
+                        <div class="agent-graph-bottom-split" id="agent-graph-bottom-split">
+                            <!-- Left: Selected Node Output & Inspector + Collapsible Global State Blackboard -->
+                            <div class="ag-inspector-pane" id="ag-inspector-pane">
+                                <div class="ag-pane-header">
+                                    <span class="material-symbols-outlined">tune</span>
+                                    <span id="ag-node-inspector-title">Selected Node Output &amp; Inspector</span>
+                                    <div style="margin-left:auto; display:flex; gap:6px; align-items:center;">
+                                        <button type="button" class="ag-pane-size-btn" id="ag-bottom-maximize-btn"
+                                            onclick="AgentPlatform.toggleBottomSplitMaximize()"
+                                            title="Expand or restore Inspector &amp; Execution Trace height">
+                                            <span class="material-symbols-outlined" id="ag-bottom-maximize-icon">open_in_full</span>
+                                            <span id="ag-bottom-maximize-lbl">Expand</span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div id="ag-node-inspector-body" class="ag-inspector-body">
+                                    <div class="ag-muted-note">Select a node on the canvas above to inspect its final output, preview deliverables, run that node standalone, or configure connections.</div>
+                                </div>
+                                <details class="ag-global-state-details" id="ag-global-state-details">
+                                    <summary class="ag-global-state-summary">
+                                        <span style="display:inline-flex; align-items:center; gap:5px;">
+                                            <span class="material-symbols-outlined" style="font-size:14px; color:#38bdf8;">data_object</span>
+                                            <span>Shared Global Application State (JSON Blackboard)</span>
+                                        </span>
+                                        <button type="button" class="ag-link-btn" onclick="event.preventDefault(); event.stopPropagation(); AgentPlatform.formatAppGlobalState();">Format JSON</button>
+                                    </summary>
+                                    <div class="ag-global-state-box">
+                                        <textarea id="agent-app-global-state-input" class="ag-code-textarea" rows="5"
+                                            spellcheck="false" placeholder='{"status": "initialized"}'></textarea>
+                                    </div>
+                                </details>
+                            </div>
+
+                            <div class="ag-h-resizer" id="agent-graph-h-resizer"
+                                title="Drag left/right to resize Node Inspector vs. Live Execution Trace (double-click to reset 50/50)">
+                                <span class="ag-resizer-grip-v"></span>
+                            </div>
+
+                            <!-- Right: Live Multi-Agent Execution Trace -->
+                            <div class="ag-trace-pane" id="ag-trace-pane">
+                                <div class="ag-pane-header">
+                                    <span class="material-symbols-outlined">monitoring</span>
+                                    <span>Live Execution &amp; State Trace</span>
+                                    <div style="margin-left:auto; display:flex; gap:6px; align-items:center;">
+                                        <button type="button" class="ag-link-btn hidden" id="ag-trace-cancel-btn"
+                                            onclick="AgentPlatform.cancelActiveTrackedRun()">Stop Run</button>
+                                        <button type="button" class="ag-link-btn hidden" id="ag-trace-open-sess-btn"
+                                            onclick="AgentPlatform.openTrackedRunSession()">Watch Live in Chat 👁</button>
+                                    </div>
+                                </div>
+                                <div id="agent-graph-run-trace" class="ag-trace-body">
+                                    <div class="ag-muted-note">Click <b>Run App</b> to execute the multi-agent workflow and watch live node activations, Orchestrator dispatches, and Global State updates here.</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 3: Scheduler (Una Tantum, Recurring Interval & Cron) -->
+                    <div class="agent-subpane" id="agents-pane-scheduler">
+                        <div class="agent-pane-toolbar">
+                            <div class="ag-scheduler-title">
+                                <span class="material-symbols-outlined" style="color:#38bdf8;">event_repeat</span>
+                                <span>Autonomous Prompt, Agent &amp; App Scheduler</span>
+                            </div>
+                            <div class="agent-toolbar-btns">
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.refreshSchedulesAndRuns()">
+                                    <span class="material-symbols-outlined">refresh</span>
+                                    <span>Refresh</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.openScheduleForm(null)">
+                                    <span class="material-symbols-outlined">add_alarm</span>
+                                    <span>New Schedule</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Collapsible Schedule Creator / Editor Card -->
+                        <div class="ag-schedule-form-card hidden" id="schedule-editor-card">
+                            <div class="ag-form-card-hdr">
+                                <strong id="schedule-form-heading">Create Scheduled Task</strong>
+                                <button type="button" class="ag-icon-close" onclick="AgentPlatform.closeScheduleForm()">✕</button>
+                            </div>
+                            <input type="hidden" id="sch-edit-id" value="">
+                            <div class="ag-form-grid-2">
+                                <div class="ag-field">
+                                    <label>Schedule Name</label>
+                                    <input type="text" id="sch-title-input" class="text-input" placeholder="e.g. Daily Morning Tech Brief">
+                                </div>
+                                <div class="ag-field">
+                                    <label>Target Type</label>
+                                    <select id="sch-target-type" class="select-input" onchange="AgentPlatform.onScheduleTargetTypeChange()">
+                                        <option value="agent">Saved Agent (Single or Self-Iterating)</option>
+                                        <option value="app">Agentic Application (Multi-Agent Graph)</option>
+                                        <option value="prompt">Standalone Prompt / Agentic Loop</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="ag-form-grid-2">
+                                <div class="ag-field" id="sch-target-picker-wrap">
+                                    <label id="sch-target-picker-label">Target Agent</label>
+                                    <select id="sch-target-id" class="select-input"></select>
+                                </div>
+                                <div class="ag-field hidden" id="sch-prompt-mode-wrap">
+                                    <label>Operational Mode &amp; Max Rounds</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <select id="sch-op-mode" class="select-input" style="flex:1;">
+                                            <option value="agentic">Agentic Loop (Tools Active)</option>
+                                            <option value="chat">Chat Prompt</option>
+                                        </select>
+                                        <input type="number" id="sch-max-rounds" class="text-input" value="30" min="1" max="150" style="width:82px;" title="Max tool rounds">
+                                    </div>
+                                </div>
+                                <div class="ag-field">
+                                    <label>Trigger Frequency</label>
+                                    <select id="sch-kind-select" class="select-input" onchange="AgentPlatform.onScheduleKindChange()">
+                                        <option value="once">One-Shot (Una Tantum Date &amp; Time)</option>
+                                        <option value="interval">Recurring Interval (Every N min/hr/day)</option>
+                                        <option value="cron">Cron Expression (5-Field Local Time)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <!-- Trigger Specific Inputs -->
+                            <div class="ag-field" id="sch-once-wrap">
+                                <label>Execution Date &amp; Time (Una Tantum)</label>
+                                <input type="datetime-local" id="sch-run-at-input" class="text-input">
+                            </div>
+                            <div class="ag-field hidden" id="sch-interval-wrap">
+                                <label>Repeat Every</label>
+                                <div style="display:flex; gap:8px; align-items:center;">
+                                    <input type="number" id="sch-interval-val" class="text-input" value="1" min="1" max="10000" style="width:110px;">
+                                    <select id="sch-interval-unit" class="select-input" style="width:150px;">
+                                        <option value="60">Minutes</option>
+                                        <option value="3600" selected>Hours</option>
+                                        <option value="86400">Days</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="ag-field hidden" id="sch-cron-wrap">
+                                <label>5-Field Cron (`min hour dom mon dow`)</label>
+                                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                                    <input type="text" id="sch-cron-input" class="text-input" value="0 9 * * *"
+                                        placeholder="0 9 * * *" style="width:170px; font-family:monospace;">
+                                    <button type="button" class="ag-preset-chip" onclick="document.getElementById('sch-cron-input').value='*/15 * * * *'">Every 15m</button>
+                                    <button type="button" class="ag-preset-chip" onclick="document.getElementById('sch-cron-input').value='0 * * * *'">Hourly</button>
+                                    <button type="button" class="ag-preset-chip" onclick="document.getElementById('sch-cron-input').value='0 9 * * *'">Daily 09:00</button>
+                                    <button type="button" class="ag-preset-chip" onclick="document.getElementById('sch-cron-input').value='0 9 * * 1-5'">Weekdays 09:00</button>
+                                    <button type="button" class="ag-preset-chip" onclick="document.getElementById('sch-cron-input').value='0 9 * * 1'">Weekly Mon</button>
+                                </div>
+                            </div>
+
+                            <div class="ag-field">
+                                <label>Input Payload / Prompt</label>
+                                <textarea id="sch-prompt-input" class="ag-code-textarea" rows="3"
+                                    placeholder="Enter the prompt or runtime input passed to the scheduled Agent / Application..."></textarea>
+                            </div>
+
+                            <div class="ag-form-actions">
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.closeScheduleForm()">Cancel</button>
+                                <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.saveScheduleForm()">
+                                    <span class="material-symbols-outlined">check</span>
+                                    <span>Save Schedule</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="ag-scheduler-scroll">
+                            <div class="ag-section-label">Configured Schedules</div>
+                            <div id="schedules-list-container" class="ag-schedules-list">
+                                <div class="agent-empty-state">No scheduled jobs yet. Click <b>New Schedule</b> to run a prompt, Agent, or Multi-Agent Application <i>una tantum</i> or on recurring intervals.</div>
+                            </div>
+
+                            <div class="ag-section-label" style="margin-top:16px;">Recent Agent &amp; Scheduled Execution History</div>
+                            <div id="platform-runs-list" class="ag-runs-list">
+                                <div class="ag-muted-note">No background runs recorded yet.</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 4: Public Agent Repository & Community Hub -->
+                    <div class="agent-subpane" id="agents-pane-hub">
+                        <div class="agent-pane-toolbar">
+                            <div class="agent-search-box">
+                                <span class="material-symbols-outlined">search</span>
+                                <input type="text" id="hub-search-input" placeholder="Search community & starter Agents / Apps..."
+                                    oninput="AgentPlatform.renderHubCatalog()">
+                            </div>
+                            <div class="agent-toolbar-btns" style="flex:1; max-width:440px;">
+                                <input type="text" id="hub-registry-url-input" class="text-input ag-compact-input" style="flex:1;"
+                                    placeholder="Optional Remote Registry JSON URL (https://...)"
+                                    title="Public JSON index URL hosting {agents:[...], apps:[...]}">
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.fetchHubCatalog(true)"
+                                    title="Fetch & merge remote community repository">
+                                    <span class="material-symbols-outlined">cloud_download</span>
+                                    <span>Sync</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.promptImportFromUrl()"
+                                    title="Download & import an Agent or App directly from a public HTTPS URL">
+                                    <span class="material-symbols-outlined">link</span>
+                                    <span>Import URL</span>
+                                </button>
+                            </div>
+                        </div>
+                        <div id="hub-remote-notice" class="ag-hub-notice hidden"></div>
+                        <div class="agents-cards-grid" id="hub-catalog-grid">
+                            <div class="agent-empty-state">Loading Public Hub catalog...</div>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 5: Outbound OAuth Approval & Batch Commit Queue -->
+                    <div class="agent-subpane" id="agents-pane-oauth">
+                        <div class="agent-pane-toolbar" style="flex-wrap:wrap; gap:8px;">
+                            <div class="ag-scheduler-title">
+                                <span class="material-symbols-outlined" style="color:#34d399;">verified</span>
+                                <span>Outbound OAuth Approval &amp; Batch Commit Queue</span>
+                            </div>
+                            <div class="agent-toolbar-btns" style="flex-wrap:wrap;">
+                                <select id="oauth-queue-filter" class="select-input ag-compact-select"
+                                    onchange="AgentPlatform.renderOAuthQueue()">
+                                    <option value="pending">Pending Review</option>
+                                    <option value="all" selected>All Queued &amp; Committed</option>
+                                    <option value="committed">Committed / Published</option>
+                                </select>
+                                <select id="oauth-batch-delay-select" class="select-input ag-compact-select"
+                                    title="Safety pacing delay between consecutive API publishes during batch commit">
+                                    <option value="0">No pacing (0s)</option>
+                                    <option value="3000">3s pacing</option>
+                                    <option value="6000" selected>6s safe pacing</option>
+                                    <option value="12000">12s cautious pacing</option>
+                                </select>
+                                <button type="button" class="ag-btn ag-btn-primary" id="oauth-batch-commit-btn"
+                                    onclick="AgentPlatform.batchCommitSelectedOAuth()"
+                                    title="Authenticate if needed and publish all checked pending items with safe pacing">
+                                    <span class="material-symbols-outlined">send</span>
+                                    <span>Commit Selected</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.openManualOAuthDraft()"
+                                    title="Manually add a draft post/comment to the queue">
+                                    <span class="material-symbols-outlined">add</span>
+                                    <span>+ Draft</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.clearFinishedOAuthQueue()"
+                                    title="Remove already committed or dismissed items">
+                                    <span class="material-symbols-outlined">cleaning_services</span>
+                                    <span>Clear Done</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="ag-scheduler-scroll">
+                            <!-- OAuth2 Connected Accounts Strip -->
+                            <div class="ag-section-label">OAuth2 Publishing Connectors (Local DPAPI-Encrypted Vault)</div>
+                            <div id="oauth-providers-strip" class="ag-oauth-providers-strip"></div>
+
+                            <!-- Collapsible OAuth2 Provider Setup & PKCE Sign-In Card -->
+                            <div id="oauth-provider-config-card" class="ag-schedule-form-card hidden" style="margin-top:8px;">
+                                <div class="ag-form-card-hdr">
+                                    <strong id="oauth-cfg-heading">Configure OAuth2 Connector</strong>
+                                    <button type="button" class="ag-icon-close" onclick="AgentPlatform.closeOAuthProviderConfig()">✕</button>
+                                </div>
+                                <input type="hidden" id="oauth-cfg-provider-id" value="">
+                                <div id="oauth-cfg-help" style="font-size:11.5px; color:var(--text-secondary); margin-bottom:8px; line-height:1.45;"></div>
+                                <div class="ag-field" style="margin-bottom:8px;">
+                                    <label>Redirect URI (Register this exact callback URL in your OAuth App)</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <input type="text" id="oauth-cfg-redirect-uri" class="text-input ag-compact-input" readonly style="flex:1; font-family:var(--font-mono);">
+                                        <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.copyOAuthRedirectUri()">Copy URI</button>
+                                    </div>
+                                </div>
+                                <div class="ag-form-grid-2">
+                                    <div class="ag-field">
+                                        <label>OAuth2 Client ID</label>
+                                        <input type="text" id="oauth-cfg-client-id" class="text-input ag-compact-input" placeholder="Paste OAuth App Client ID...">
+                                    </div>
+                                    <div class="ag-field">
+                                        <label>Client Secret (optional for PKCE installed apps)</label>
+                                        <input type="password" id="oauth-cfg-client-secret" class="text-input ag-compact-input" placeholder="Leave blank if installed/public PKCE app...">
+                                    </div>
+                                </div>
+                                <div class="ag-form-grid-2">
+                                    <div class="ag-field">
+                                        <label>OAuth Scopes</label>
+                                        <input type="text" id="oauth-cfg-scopes" class="text-input ag-compact-input" style="font-family:var(--font-mono);">
+                                    </div>
+                                    <div class="ag-field" id="oauth-cfg-webhook-wrap">
+                                        <label id="oauth-cfg-extra-label">Optional Personal Access Token / Webhook URL</label>
+                                        <input type="password" id="oauth-cfg-extra-secret" class="text-input ag-compact-input" placeholder="Optional direct token or Discord/Slack webhook URL...">
+                                    </div>
+                                </div>
+                                <div id="oauth-cfg-custom-urls" class="ag-form-grid-3 hidden">
+                                    <div class="ag-field">
+                                        <label>Authorize URL</label>
+                                        <input type="text" id="oauth-cfg-auth-url" class="text-input ag-compact-input" placeholder="https://.../oauth/authorize">
+                                    </div>
+                                    <div class="ag-field">
+                                        <label>Token URL</label>
+                                        <input type="text" id="oauth-cfg-token-url" class="text-input ag-compact-input" placeholder="https://.../oauth/token">
+                                    </div>
+                                    <div class="ag-field">
+                                        <label>Publish REST Endpoint URL</label>
+                                        <input type="text" id="oauth-cfg-publish-url" class="text-input ag-compact-input" placeholder="https://.../api/posts">
+                                    </div>
+                                </div>
+                                <div class="ag-form-actions" style="justify-content:space-between; margin-top:10px;">
+                                    <button type="button" class="ag-btn ag-btn-danger" id="oauth-cfg-disconnect-btn"
+                                        onclick="AgentPlatform.disconnectOAuthProvider()">Disconnect Token</button>
+                                    <div style="display:flex; gap:8px;">
+                                        <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.saveOAuthProviderConfig(false)">Save Config</button>
+                                        <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.saveOAuthProviderConfig(true)">
+                                            <span class="material-symbols-outlined">login</span>
+                                            <span>Save &amp; Sign In via OAuth2</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Batch Progress Banner -->
+                            <div id="oauth-batch-progress-bar" class="ag-hub-notice hidden" style="margin:10px 0;"></div>
+
+                            <!-- Queued Outbound Actions List -->
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:14px;">
+                                <div class="ag-section-label" style="margin:0;">Queued Posts, Comments &amp; Issues</div>
+                                <label style="font-size:11.5px; color:var(--text-secondary); display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                                    <input type="checkbox" id="oauth-select-all-chk" onchange="AgentPlatform.toggleSelectAllOAuth(this.checked)">
+                                    <span>Select all pending</span>
+                                </label>
+                            </div>
+                            <div id="oauth-queue-list" class="ag-oauth-queue-list" style="margin-top:8px;">
+                                <div class="agent-empty-state">No outbound OAuth actions queued yet. Enable <b>OAuth External Publishing</b> on an Agent (e.g. Reddit or GitHub) and run it — drafted posts and comments will appear here for review, editing, OAuth sign-in, and 1-click commit!</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 6: Two-Tier Memory (Episodic Chat Search + Distilled Global Memory) -->
+                    <div class="agent-subpane" id="agents-pane-memory">
+                        <div class="agent-pane-toolbar" style="flex-wrap:wrap; gap:10px;">
+                            <div class="ag-scheduler-title">
+                                <span class="material-symbols-outlined" style="color:#a78bfa;">psychology</span>
+                                <span>Two-Tier Memory: Saved-Chat Recall &amp; Distilled Global Memory</span>
+                            </div>
+                            <div class="agent-toolbar-btns" style="flex-wrap:wrap; align-items:center;">
+                                <label style="font-size:11.5px; display:inline-flex; align-items:center; gap:5px; cursor:pointer; color:var(--text-secondary);">
+                                    <input type="checkbox" id="ag-mem-enabled-chk" checked onchange="AgentPlatform.saveMemoryConfig()">
+                                    <span>Inject Global Memory</span>
+                                </label>
+                                <label style="font-size:11.5px; display:inline-flex; align-items:center; gap:5px; cursor:pointer; color:var(--text-secondary);">
+                                    <input type="checkbox" id="ag-mem-autodistill-chk" onchange="AgentPlatform.saveMemoryConfig()">
+                                    <span>Auto-distill when GPU idle</span>
+                                </label>
+                                <button type="button" class="ag-btn ag-btn-accent" id="ag-mem-distill-btn"
+                                    onclick="AgentPlatform.distillMemoryFromChats()">
+                                    <span class="material-symbols-outlined">auto_awesome</span>
+                                    <span id="ag-mem-distill-lbl">Distill Saved Chats</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="ag-scheduler-scroll">
+                            <!-- Tier 1: Episodic BM25 Saved-Chat Search -->
+                            <div class="ag-section-label">Tier 1 — Episodic Saved-Chat Recall (BM25 Full-Text Index across all `sessions/`)</div>
+                            <div style="display:flex; gap:8px; margin-top:6px; margin-bottom:10px;">
+                                <input type="text" id="ag-mem-chat-search-inp" class="text-input ag-compact-input" style="flex:1;"
+                                    placeholder="Search across all saved chats (topics, code fixes, architecture notes, user instructions)..."
+                                    onkeydown="if(event.key==='Enter') AgentPlatform.searchSavedChatsUI()">
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.searchSavedChatsUI()">
+                                    <span class="material-symbols-outlined">search</span>
+                                    <span>Search Chats</span>
+                                </button>
+                            </div>
+                            <div id="ag-mem-chat-search-results" style="margin-bottom:14px;"></div>
+
+                            <!-- Tier 2: Distilled Semantic Global Memory -->
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+                                <div class="ag-section-label" style="margin:0;">Tier 2 — Distilled Global Memory Facts (Consolidated across Saved Chats)</div>
+                            </div>
+                            <div style="display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
+                                <select id="ag-mem-new-cat" class="select-input ag-compact-select" style="width:170px;">
+                                    <option value="user_profile">User Profile &amp; Hardware</option>
+                                    <option value="projects">Active Projects</option>
+                                    <option value="preferences">Preferences &amp; Style</option>
+                                    <option value="lessons">Lessons &amp; Corrections</option>
+                                </select>
+                                <input type="text" id="ag-mem-new-fact" class="text-input ag-compact-input" style="flex:1; min-width:220px;"
+                                    placeholder="Add a durable fact or rule for Minnie to always remember (e.g. 'Running on RTX 5060 Ti 16GB VRAM')..."
+                                    onkeydown="if(event.key==='Enter') AgentPlatform.addManualMemoryFact()">
+                                <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.addManualMemoryFact()">
+                                    <span class="material-symbols-outlined">add</span>
+                                    <span>Add Fact</span>
+                                </button>
+                            </div>
+                            <div id="ag-mem-facts-list" class="ag-oauth-queue-list">
+                                <div class="agent-empty-state">Click <b>Distill Saved Chats</b> above to consolidate durable facts from your saved sessions, or add a fact manually.</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Subtab 7: Mobile Notifications & Two-Way Messaging Gateway (WhatsApp Web + Telegram) -->
+                    <div class="agent-subpane" id="agents-pane-gateway">
+                        <div class="agent-pane-toolbar" style="flex-wrap:wrap; gap:8px;">
+                            <div class="ag-scheduler-title">
+                                <span class="material-symbols-outlined" style="color:#34d399;">smartphone</span>
+                                <span>Mobile Notifications &amp; Two-Way Messaging Gateway</span>
+                            </div>
+                            <div class="agent-toolbar-btns">
+                                <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.testMobileGateway('auto')">
+                                    <span class="material-symbols-outlined">notifications_active</span>
+                                    <span>Send Test Notification</span>
+                                </button>
+                                <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.saveGatewayConfig()">
+                                    <span class="material-symbols-outlined">save</span>
+                                    <span>Save Gateway Settings</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="ag-scheduler-scroll">
+                            <div class="ag-form-grid-2" style="align-items:start;">
+                                <!-- WhatsApp Web Persistent Browser Bridge -->
+                                <div class="ag-oauth-card">
+                                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                                        <strong style="font-size:13px; color:#34d399;">💬 WhatsApp Web (Zero-API QR Pairing)</strong>
+                                        <label style="font-size:11.5px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                                            <input type="checkbox" id="gw-wa-enabled">
+                                            <span>Enabled</span>
+                                        </label>
+                                    </div>
+                                    <div style="font-size:11.5px; color:var(--text-secondary); line-height:1.5;">
+                                        Uses Minnie's persistent DPAPI-encrypted <b>🌐 Browser</b> profile — zero Meta Business account or third-party unofficial protocol libraries required. Scan your QR code once in the Browser tab and send alerts/digests to your own Self-Chat or allowlisted contact.
+                                    </div>
+                                    <div class="ag-field" style="margin:0;">
+                                        <label>Allowlisted Self-Chat or Contact Name (exact WhatsApp chat title)</label>
+                                        <input type="text" id="gw-wa-contact" class="text-input ag-compact-input" value="Message yourself"
+                                            placeholder="Message yourself (or Your Name (You))">
+                                    </div>
+                                    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+                                        <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.openWhatsAppQrInBrowser()">
+                                            <span class="material-symbols-outlined">qr_code_scanner</span>
+                                            <span>Open WhatsApp Web in 🌐 Browser</span>
+                                        </button>
+                                        <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.testMobileGateway('whatsapp')">Test WhatsApp</button>
+                                    </div>
+                                </div>
+
+                                <!-- Native C++ Telegram Two-Way Remote Control -->
+                                <div class="ag-oauth-card">
+                                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                                        <strong style="font-size:13px; color:#38bdf8;">✈️ Telegram Bot (Two-Way Mobile Control)</strong>
+                                        <label style="font-size:11.5px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                                            <input type="checkbox" id="gw-tg-enabled">
+                                            <span>Enabled</span>
+                                        </label>
+                                    </div>
+                                    <div style="font-size:11.5px; color:var(--text-secondary); line-height:1.5;">
+                                        Pure C++ HTTPS gateway stored encrypted via Windows DPAPI. Supports instant mobile alerts <b>and</b> two-way remote commands from your phone: <code>/status</code>, <code>/agents</code>, <code>/queue</code>, <code>/approve 1</code>, <code>/run Agent: input</code>, or direct local-GPU chat!
+                                    </div>
+                                    <div class="ag-field" style="margin:0;">
+                                        <label>Bot Token (from <code>@BotFather</code> — stored DPAPI-encrypted)</label>
+                                        <input type="password" id="gw-tg-token" class="text-input ag-compact-input" placeholder="123456789:ABCdefGHI...">
+                                    </div>
+                                    <div class="ag-field" style="margin:0;">
+                                        <label>Strict Allowed Chat ID(s) (comma-separated — all other senders are blocked)</label>
+                                        <input type="text" id="gw-tg-chat-ids" class="text-input ag-compact-input" style="font-family:var(--font-mono);" placeholder="e.g. 987654321">
+                                    </div>
+                                    <div style="display:flex; gap:8px; margin-top:4px;">
+                                        <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.testMobileGateway('telegram')">Test Telegram</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="ag-oauth-card" style="margin-top:12px;">
+                                <strong style="font-size:12.5px;">🔔 Automatic Mobile Push Alert Triggers</strong>
+                                <div style="display:flex; gap:18px; flex-wrap:wrap; margin-top:4px; font-size:12px;">
+                                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                                        <input type="checkbox" id="gw-ev-run-done" checked>
+                                        <span>Scheduled task / Multi-Agent App finishes</span>
+                                    </label>
+                                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                                        <input type="checkbox" id="gw-ev-queue" checked>
+                                        <span>New post/message enters Approval Queue</span>
+                                    </label>
+                                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                                        <input type="checkbox" id="gw-ev-takeover" checked>
+                                        <span>Live Browser requests Human Sign-In / Takeover</span>
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Live Interactive Agent Browser Tab Pane (5.1 Zero-OAuth Login & Remote Canvas Takeover) -->
+                <div class="tab-pane" id="tab-browser">
+                    <div class="agb-toolbar">
+                        <button type="button" class="ag-icon-btn" onclick="AgentPlatform.browserNav('back')" title="Back">←</button>
+                        <button type="button" class="ag-icon-btn" onclick="AgentPlatform.browserNav('forward')" title="Forward">→</button>
+                        <button type="button" class="ag-icon-btn" onclick="AgentPlatform.browserNav('reload')" title="Reload">↻</button>
+                        <input type="text" id="agb-url-input" class="text-input ag-compact-input" style="flex:1; min-width:160px; font-family:var(--font-mono);"
+                            placeholder="https://teams.microsoft.com, https://web.whatsapp.com, https://www.reddit.com..."
+                            onkeydown="if(event.key==='Enter') AgentPlatform.browserNav('goto')">
+                        <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.browserNav('goto')">Go</button>
+                        <button type="button" class="ag-btn ag-btn-accent" id="agb-takeover-btn"
+                            onclick="AgentPlatform.toggleBrowserTakeover()"
+                            title="Click to take direct mouse &amp; keyboard control of the live browser to log in or interact">
+                            <span class="material-symbols-outlined" style="font-size:14px;">pan_tool</span>
+                            <span id="agb-takeover-lbl">Take Control</span>
+                        </button>
+                        <button type="button" class="ag-btn ag-btn-secondary" id="agb-popout-btn"
+                            onclick="AgentPlatform.popOutNativeBrowserWindow()"
+                            title="Open as a visible native desktop browser window sharing this persistent login profile">
+                            <span class="material-symbols-outlined" style="font-size:14px;">open_in_new</span>
+                            <span>Native Window</span>
+                        </button>
+                        <button type="button" class="ag-btn ag-btn-danger hidden" id="agb-stop-btn"
+                            onclick="AgentPlatform.stopLiveBrowser()" title="Stop background browser instance">Stop</button>
+                    </div>
+                    <div class="agb-quick-bar">
+                        <span style="font-size:11px; color:var(--text-muted); font-weight:600;">Log in once (saved in DPAPI profile):</span>
+                        <button type="button" class="ag-preset-chip" onclick="AgentPlatform.quickOpenBrowserSite('https://teams.microsoft.com')">Teams</button>
+                        <button type="button" class="ag-preset-chip" onclick="AgentPlatform.quickOpenBrowserSite('https://web.whatsapp.com')">WhatsApp Web</button>
+                        <button type="button" class="ag-preset-chip" onclick="AgentPlatform.quickOpenBrowserSite('https://www.reddit.com')">Reddit</button>
+                        <button type="button" class="ag-preset-chip" onclick="AgentPlatform.quickOpenBrowserSite('https://www.linkedin.com')">LinkedIn</button>
+                        <button type="button" class="ag-preset-chip" onclick="AgentPlatform.quickOpenBrowserSite('https://x.com')">X / Twitter</button>
+                        <button type="button" class="ag-preset-chip" onclick="AgentPlatform.quickOpenBrowserSite('https://github.com')">GitHub</button>
+                        <span id="agb-status-pill" style="margin-left:auto; font-size:11px; color:var(--text-muted);">Idle (click a site or Go to launch)</span>
+                    </div>
+                    <div id="agb-takeover-banner" class="agb-takeover-banner hidden">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <span class="material-symbols-outlined" style="font-size:18px; color:#fbbf24;">pan_tool</span>
+                            <span id="agb-takeover-reason">Interactive Takeover Active — click &amp; type directly on the live browser canvas below to sign in!</span>
+                        </div>
+                        <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.resumeAgentFromTakeover()">
+                            <span class="material-symbols-outlined" style="font-size:14px;">play_arrow</span>
+                            <span>Done — Resume Agent</span>
+                        </button>
+                    </div>
+                    <div class="agb-stage" id="agb-stage">
+                        <div id="agb-empty-overlay" class="agb-empty-overlay">
+                            <span class="material-symbols-outlined" style="font-size:40px; color:#38bdf8; opacity:0.85;">language</span>
+                            <div style="font-size:14px; font-weight:700; color:var(--text-primary);">Minnie Persistent Live Agent Browser</div>
+                            <div style="font-size:12px; color:var(--text-secondary); max-width:480px; text-align:center; line-height:1.55;">
+                                Sign into <b>Microsoft Teams</b>, <b>WhatsApp Web</b>, <b>Reddit</b>, or <b>LinkedIn</b> directly here — zero OAuth Developer App setup needed. Your cookies stay encrypted locally via Windows DPAPI across Agent &amp; Scheduled runs.
+                            </div>
+                            <button type="button" class="ag-btn ag-btn-primary" onclick="AgentPlatform.quickOpenBrowserSite('https://www.reddit.com')" style="margin-top:4px;">
+                                <span class="material-symbols-outlined">rocket_launch</span>
+                                <span>Launch Persistent Browser</span>
+                            </button>
+                        </div>
+                        <canvas id="agb-live-canvas" width="1280" height="800" tabindex="0" class="agb-live-canvas hidden"></canvas>
                     </div>
                 </div>
 
@@ -3104,6 +3849,360 @@
         </div>
         <div class="image-lightbox-stage" id="image-lightbox-stage">
             <img id="image-lightbox-img" src="" alt="Full size preview" />
+        </div>
+    </div>
+
+    <!-- Agent Node Designer & Chat-to-Agent Distillation Modal -->
+    <div class="agentic-modal-backdrop hidden" id="agent-designer-modal" role="dialog" aria-modal="true">
+        <div class="agentic-modal ag-designer-dialog">
+            <div class="ag-modal-header">
+                <div style="display:flex; align-items:center; gap:9px;">
+                    <span class="material-symbols-outlined" style="color:#a78bfa; font-size:22px;">hub</span>
+                    <div>
+                        <h3 id="ag-designer-modal-title" style="margin:0; font-size:15px;">Define Agent Node</h3>
+                        <span id="ag-designer-modal-sub" style="font-size:11px; color:var(--text-muted);">Configure Input → Agent → Output contract, self-iteration loop, thumbnail &amp; distilled prompt</span>
+                    </div>
+                </div>
+                <button type="button" class="ag-icon-close" onclick="AgentPlatform.closeAgentDesigner()">✕</button>
+            </div>
+
+            <div class="ag-modal-body">
+                <input type="hidden" id="agd-id">
+                <input type="hidden" id="agd-source-session">
+
+                <!-- Top Row: Thumbnail Preview/Capture + Title/Role/Tags -->
+                <div class="ag-designer-hero">
+                    <div class="ag-thumb-box">
+                        <div class="ag-thumb-preview" id="agd-thumb-preview">
+                            <span class="material-symbols-outlined" id="agd-thumb-fallback-icon">smart_toy</span>
+                            <img id="agd-thumb-img" src="" alt="Agent Thumbnail" class="hidden">
+                        </div>
+                        <div class="ag-thumb-btns">
+                            <button type="button" class="ag-mini-btn" onclick="AgentPlatform.capturePreviewThumbnail()"
+                                title="Capture snapshot from active Live Preview or 3D Studio canvas">
+                                <span class="material-symbols-outlined">photo_camera</span> Capture
+                            </button>
+                            <button type="button" class="ag-mini-btn" onclick="document.getElementById('agd-thumb-file').click()"
+                                title="Upload custom thumbnail image">
+                                <span class="material-symbols-outlined">image</span> Upload
+                            </button>
+                            <button type="button" class="ag-mini-btn" onclick="AgentPlatform.clearAgentThumbnail()"
+                                title="Use procedural color & icon cover">Reset</button>
+                            <input type="file" id="agd-thumb-file" accept="image/*" class="hidden"
+                                onchange="AgentPlatform.handleThumbnailUpload(event)">
+                        </div>
+                        <div style="display:flex; gap:6px; align-items:center; margin-top:4px;">
+                            <input type="color" id="agd-thumb-color" value="#6366f1" onchange="AgentPlatform.refreshThumbPreview()"
+                                title="Accent color" style="width:28px; height:24px; border:none; background:none; cursor:pointer;">
+                            <select id="agd-thumb-icon" class="select-input" style="flex:1; font-size:11px; padding:3px 6px;"
+                                onchange="AgentPlatform.refreshThumbPreview()">
+                                <option value="smart_toy">🤖 Agent</option>
+                                <option value="autorenew">↻ Self-Loop</option>
+                                <option value="hub">✦ Orchestrator</option>
+                                <option value="sports_esports">🎮 Game / 3D</option>
+                                <option value="terminal">💻 Code</option>
+                                <option value="verified">🛡 QA / Audit</option>
+                                <option value="schedule_send">⏰ Digest</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="ag-hero-fields">
+                        <div class="ag-form-grid-2">
+                            <div class="ag-field">
+                                <label>Agent Title *</label>
+                                <input type="text" id="agd-title" class="text-input" placeholder="e.g. 3D Stunt Car Racer Builder">
+                            </div>
+                            <div class="ag-field">
+                                <label>Node Role &amp; Topology</label>
+                                <select id="agd-role-type" class="select-input" onchange="AgentPlatform.onDesignerRoleChange()">
+                                    <option value="worker">Worker Node (Input → Agent → Output)</option>
+                                    <option value="self_iterating">Self-Iterating Node (Output → Own Input Loop)</option>
+                                    <option value="orchestrator">Orchestrator Node (Dispatch &amp; Global State)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="ag-form-grid-2">
+                            <div class="ag-field">
+                                <label>Operational Mode</label>
+                                <select id="agd-op-mode" class="select-input">
+                                    <option value="agentic">Agentic Mode (Autonomous Workspace Tools)</option>
+                                    <option value="chat">Chat Mode (Pure Reasoning / Synthesis)</option>
+                                </select>
+                            </div>
+                            <div class="ag-field">
+                                <label>Tags (comma-separated)</label>
+                                <input type="text" id="agd-tags" class="text-input" placeholder="threejs, game, webgl, distilled">
+                            </div>
+                        </div>
+                        <div class="ag-field">
+                            <label>Short Description</label>
+                            <input type="text" id="agd-description" class="text-input" placeholder="What this Agent takes as input and produces as output...">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Input & Output Node Port Contracts -->
+                <div class="ag-contract-grid">
+                    <div class="ag-contract-box">
+                        <div class="ag-subhdr"><span style="color:#38bdf8;">● IN</span> Input Port Contract</div>
+                        <div class="ag-form-grid-2">
+                            <div class="ag-field">
+                                <label>Input Name</label>
+                                <input type="text" id="agd-in-name" class="text-input" value="input">
+                            </div>
+                            <div class="ag-field">
+                                <label>Payload Type</label>
+                                <select id="agd-in-type" class="select-input">
+                                    <option value="text">Text / Prompt</option>
+                                    <option value="json">Structured JSON</option>
+                                    <option value="artifact">Workspace File / Artifact</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="ag-field">
+                            <label>Default Input / Adaptation Example</label>
+                            <input type="text" id="agd-in-default" class="text-input" placeholder="Optional default input value when launched...">
+                        </div>
+                    </div>
+
+                    <div class="ag-contract-box">
+                        <div class="ag-subhdr">Output Port &amp; Global State <span style="color:#a78bfa;">OUT ●</span></div>
+                        <div class="ag-form-grid-2">
+                            <div class="ag-field">
+                                <label>Output Name</label>
+                                <input type="text" id="agd-out-name" class="text-input" value="output">
+                            </div>
+                            <div class="ag-field">
+                                <label>Payload Type</label>
+                                <select id="agd-out-type" class="select-input">
+                                    <option value="text">Text / Markdown</option>
+                                    <option value="json">Structured JSON</option>
+                                    <option value="artifact">Workspace File / Artifact</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="ag-field">
+                            <label>Global State Write Key (optional)</label>
+                            <input type="text" id="agd-out-state-key" class="text-input" placeholder="e.g. build_report (writes output into Global State)">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Self-Iterating Feedback Loop Section -->
+                <div class="ag-selfloop-box">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                        <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:12.5px; font-weight:600;">
+                            <input type="checkbox" id="agd-selfloop-enabled" onchange="AgentPlatform.toggleDesignerSelfLoopUI()">
+                            <span>↻ Enable Self-Iteration Loop (`Output → Own Input`)</span>
+                        </label>
+                        <span style="font-size:11px; color:var(--text-muted);">Feeds cycle `k` output back into cycle `k+1` until convergence or max cycles</span>
+                    </div>
+                    <div id="agd-selfloop-fields" class="hidden" style="margin-top:10px;">
+                        <div class="ag-form-grid-3">
+                            <div class="ag-field">
+                                <label>Max Iterations</label>
+                                <input type="number" id="agd-selfloop-max" class="text-input" value="3" min="1" max="20">
+                            </div>
+                            <div class="ag-field">
+                                <label>Convergence Condition</label>
+                                <select id="agd-selfloop-stop-type" class="select-input">
+                                    <option value="token">Stop Token Emitted</option>
+                                    <option value="json_done">JSON `"done": true`</option>
+                                    <option value="max_only">Always Run All Iterations</option>
+                                </select>
+                            </div>
+                            <div class="ag-field">
+                                <label>Convergence Token</label>
+                                <input type="text" id="agd-selfloop-token" class="text-input" value="[[AGENT_DONE]]" style="font-family:monospace;">
+                            </div>
+                        </div>
+                        <div class="ag-field">
+                            <label>Custom Self-Feedback Prompt (optional — leave blank for built-in iterative critique &amp; verification wrapper)</label>
+                            <input type="text" id="agd-selfloop-tpl" class="text-input" placeholder="Optional template using {{prev_output}} and {{iteration}}...">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- OAuth2 External Publishing Capability (4.5) -->
+                <div class="ag-selfloop-card" style="margin-top:10px; border-color:rgba(52,211,153,0.32);">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                        <label style="display:inline-flex; align-items:center; gap:7px; font-weight:600; font-size:12.5px; cursor:pointer;">
+                            <input type="checkbox" id="agd-oauth-enabled" onchange="AgentPlatform.toggleDesignerOAuthUI()">
+                            <span>🔑 Enable OAuth External Publishing (`queue_oauth_action`)</span>
+                        </label>
+                        <span style="font-size:11px; color:var(--text-muted);">Non-blocking: queues posts/comments for human review, edit, OAuth sign-in &amp; commit</span>
+                    </div>
+                    <div id="agd-oauth-fields" class="hidden" style="margin-top:10px;">
+                        <div class="ag-form-grid-2">
+                            <div class="ag-field">
+                                <label>Authorized Target Platforms (No tokens stored in Agent manifest)</label>
+                                <div class="ag-tools-checklist" id="agd-oauth-providers-checklist">
+                                    <label class="ag-tool-pill"><input type="checkbox" value="reddit" checked><span>Reddit</span></label>
+                                    <label class="ag-tool-pill"><input type="checkbox" value="github"><span>GitHub</span></label>
+                                    <label class="ag-tool-pill"><input type="checkbox" value="x"><span>X (Twitter)</span></label>
+                                    <label class="ag-tool-pill"><input type="checkbox" value="linkedin"><span>LinkedIn</span></label>
+                                    <label class="ag-tool-pill"><input type="checkbox" value="discord"><span>Discord</span></label>
+                                    <label class="ag-tool-pill"><input type="checkbox" value="slack"><span>Slack</span></label>
+                                    <label class="ag-tool-pill"><input type="checkbox" value="custom_oauth2"><span>Custom OAuth2</span></label>
+                                </div>
+                            </div>
+                            <div class="ag-field">
+                                <label>Approval &amp; Execution Policy</label>
+                                <select id="agd-oauth-policy" class="select-input">
+                                    <option value="queue_for_review">Queue for Review, Inline Edit &amp; Batch Commit (Recommended)</option>
+                                    <option value="prompt_immediately">Queue &amp; Open Approval Prompt on Completion</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Master Prompt / Distilled Instructions -->
+                <div class="ag-field" style="margin-top:10px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; flex-wrap:wrap; gap:6px;">
+                        <label style="margin:0; font-weight:600;">Agent Master Prompt / Distilled Specification *</label>
+                        <div style="display:flex; gap:5px; align-items:center;">
+                            <span style="font-size:10.5px; color:var(--text-muted);">Insert slot:</span>
+                            <button type="button" class="ag-preset-chip" onclick="AgentPlatform.insertPromptToken('{{input}}')">{{input}}</button>
+                            <button type="button" class="ag-preset-chip" onclick="AgentPlatform.insertPromptToken('{{state}}')">{{state}}</button>
+                            <button type="button" class="ag-preset-chip" onclick="AgentPlatform.insertPromptToken('{{prev_output}}')">{{prev_output}}</button>
+                            <button type="button" class="ag-preset-chip" onclick="AgentPlatform.insertPromptToken('{{iteration}}')">{{iteration}}</button>
+                        </div>
+                    </div>
+                    <textarea id="agd-master-prompt" class="ag-code-textarea" rows="8"
+                        placeholder="Write or distill the complete instructions, architectural rules, and quality gates for this Agent..."></textarea>
+                </div>
+
+                <!-- Allowed Tools & Sampling -->
+                <div class="ag-form-grid-2" style="margin-top:8px;">
+                    <div class="ag-field">
+                        <label>Allowed Agent Tools</label>
+                        <div class="ag-tools-checklist" id="agd-tools-checklist"></div>
+                    </div>
+                    <div class="ag-field">
+                        <label>Execution &amp; Sampling Profile</label>
+                        <div class="ag-form-grid-2">
+                            <div class="ag-field">
+                                <label style="font-size:10.5px;">Temperature</label>
+                                <input type="number" id="agd-temp" class="text-input" value="0.25" step="0.05" min="0" max="2">
+                            </div>
+                            <div class="ag-field">
+                                <label style="font-size:10.5px;">Max Tool Rounds / Cycle</label>
+                                <input type="number" id="agd-max-rounds" class="text-input" value="35" min="1" max="150">
+                            </div>
+                        </div>
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:11.5px; margin-top:4px; cursor:pointer;">
+                            <input type="checkbox" id="agd-thinking" checked>
+                            <span>Enable Deep Reasoning (`&lt;think&gt;`)</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="agentic-modal-actions" style="justify-content:space-between;">
+                <button type="button" class="modal-btn deny-btn" onclick="AgentPlatform.closeAgentDesigner()">Cancel</button>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.saveAgentFromDesigner(true)"
+                        title="Save Agent and open Public Hub Scrubber & Export dialog">
+                        <span class="material-symbols-outlined">public</span>
+                        <span>Save &amp; Publish</span>
+                    </button>
+                    <button type="button" class="modal-btn allow-always-btn" onclick="AgentPlatform.saveAgentFromDesigner(false)">
+                        <span class="material-symbols-outlined">save</span>
+                        <span>Save Agent</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Run Agent / Multi-Agent Application Launch Modal -->
+    <div class="agentic-modal-backdrop hidden" id="agent-run-modal" role="dialog" aria-modal="true">
+        <div class="agentic-modal" style="max-width:580px; width:92%;">
+            <div class="ag-modal-header">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span class="material-symbols-outlined" style="color:#34d399;">play_circle</span>
+                    <h3 id="ag-run-modal-title" style="margin:0; font-size:15px;">Launch Agent</h3>
+                </div>
+                <button type="button" class="ag-icon-close" onclick="AgentPlatform.closeRunModal()">✕</button>
+            </div>
+            <div class="ag-modal-body">
+                <div id="ag-run-modal-desc" style="font-size:12px; color:var(--text-muted); margin-bottom:10px;"></div>
+                <div class="ag-field">
+                    <label id="ag-run-input-label">Agent Input (`input`)</label>
+                    <textarea id="ag-run-input-text" class="ag-code-textarea" rows="4"
+                        placeholder="Provide task input or customization instructions..."></textarea>
+                </div>
+                <div class="ag-field" id="ag-run-state-wrap">
+                    <label>Initial Global State JSON (optional)</label>
+                    <textarea id="ag-run-state-text" class="ag-code-textarea" rows="3" spellcheck="false"
+                        placeholder='{}'></textarea>
+                </div>
+            </div>
+            <div class="agentic-modal-actions" style="justify-content:space-between;">
+                <button type="button" class="modal-btn deny-btn" onclick="AgentPlatform.closeRunModal()">Cancel</button>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="ag-btn ag-btn-secondary" id="ag-run-headless-btn"
+                        onclick="AgentPlatform.confirmRunModal('headless')"
+                        title="Execute quietly in background without switching your current chat conversation">
+                        <span class="material-symbols-outlined">memory</span>
+                        <span>Run Quietly in Background</span>
+                    </button>
+                    <button type="button" class="modal-btn allow-always-btn" id="ag-run-live-chat-btn"
+                        onclick="AgentPlatform.confirmRunModal('live_chat')"
+                        title="Execute and stream every thought, tool call, and node handoff live in the Chat pane">
+                        <span class="material-symbols-outlined">bolt</span>
+                        <span>Run &amp; Watch Live in Chat</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Publish & PII/Secret Scrubber Verification Modal -->
+    <div class="agentic-modal-backdrop hidden" id="agent-publish-modal" role="dialog" aria-modal="true">
+        <div class="agentic-modal" style="max-width:660px; width:94%;">
+            <div class="ag-modal-header">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span class="material-symbols-outlined" style="color:#38bdf8;">verified_user</span>
+                    <div>
+                        <h3 style="margin:0; font-size:15px;">Scrub, Export &amp; Publish to Public Repository</h3>
+                        <span style="font-size:11px; color:var(--text-muted);">Automatic pre-publish API key, local filesystem path, email &amp; LAN IP sanitization</span>
+                    </div>
+                </div>
+                <button type="button" class="ag-icon-close" onclick="AgentPlatform.closePublishModal()">✕</button>
+            </div>
+            <div class="ag-modal-body">
+                <div class="ag-scrub-banner" id="ag-scrub-summary-banner">Scanning manifest for sensitive tokens &amp; local paths...</div>
+                <div class="ag-field">
+                    <label>Scrubbed Portable Manifest Preview</label>
+                    <textarea id="ag-publish-json-preview" class="ag-code-textarea" rows="8" readonly spellcheck="false"></textarea>
+                </div>
+                <div class="ag-form-grid-2">
+                    <div class="ag-field">
+                        <label>Optional Remote Registry POST Endpoint</label>
+                        <input type="text" id="ag-publish-url" class="text-input" placeholder="https://... (leave blank to publish to local Hub)">
+                    </div>
+                    <div class="ag-field">
+                        <label>Optional Registry Bearer / Publish Token</label>
+                        <input type="password" id="ag-publish-token" class="text-input" placeholder="Optional publish token" autocomplete="off">
+                    </div>
+                </div>
+            </div>
+            <div class="agentic-modal-actions" style="justify-content:space-between;">
+                <button type="button" class="modal-btn deny-btn" onclick="AgentPlatform.closePublishModal()">Close</button>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="ag-btn ag-btn-secondary" onclick="AgentPlatform.downloadScrubbedManifest()">
+                        <span class="material-symbols-outlined">download</span>
+                        <span>Download `.json` Package</span>
+                    </button>
+                    <button type="button" class="modal-btn allow-always-btn" onclick="AgentPlatform.confirmPublishToHub()">
+                        <span class="material-symbols-outlined">cloud_upload</span>
+                        <span>Publish to Hub</span>
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 

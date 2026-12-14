@@ -34,6 +34,16 @@ offload/
 scratch/
 workspace/
 sessions/
+agents/
+agent_apps/
+agent_runs/
+schedules/
+published_agents/
+oauth_queue/
+oauth_vault/
+memory/
+gateway/
+agent_browser_profile/
 dump*
 
 # Log files & debug dumps

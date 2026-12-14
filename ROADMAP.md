@@ -1,6 +1,6 @@
 # MinnieTheMoEcher — Engineering Roadmap & TODO
 
-This roadmap tracks active architecture, quantization-quality, and hardware-optimization milestones across **NVIDIA CUDA (Blackwell / Ada / Ampere)**, **AMD ROCm/HIP**, and **Apple Silicon Metal (M1–M6)**.
+This roadmap tracks active architecture, quantization-quality, hardware-optimization, and agentic-platform milestones across **NVIDIA CUDA (Blackwell / Ada / Ampere)**, **AMD ROCm/HIP**, and **Apple Silicon Metal (M1–M6)**.
 
 > [!IMPORTANT]
 > **Core Quality Principle ("Never Ship Fast-but-Stupid"):**
@@ -75,4 +75,95 @@ This roadmap tracks active architecture, quantization-quality, and hardware-opti
   - [ ] Benchmark & profile `Nemotron-3.5 / Bolt` (`Mamba-2` + `NVFP4`/`IQ2_XXS` ReLU² MoE) on Apple M6.
   - [ ] Benchmark & profile `DeepSeek-V4.1-Flash` (Dual-Cache MLA + Engram + Mixed `MXFP4`/`IQ2_XXS` MoE) on Apple M6.
 - [ ] **Merge `porting/metal` back into `develop` / `master`** after cross-platform CI verification on CUDA (`sm_86`, `sm_89`, `sm_120`), AMD ROCm, and macOS Metal.
+
+---
+
+## Priority 4 — Full Agentic AI Platform: Composable Agent Nodes, Orchestrators, Scheduler & Public Agent Hub *(Implemented `2026-12-14`)*
+
+> **Goal:** Evolve `MinnieTheMoEcher` from a single-session coding/chat assistant into a complete local runtime for building, scheduling, and sharing full **Agentic Applications**.
+
+### 4.1 Agent Node & Self-Iterating Loop Definition (`Input → Agent → Output`)
+- [x] **First-Class `Agent` Node Specification (`.moecher-agent.json`)**
+  - [x] Define every **Agent** as a modular execution node with explicit **`Input`** and **`Output`** contracts (text, structured JSON schema, workspace file/artifact references, and state bindings), paired with its system/task prompt, operational mode, allowed toolset, and model sampling profile.
+- [x] **Self-Iterating Agents (`Output → Own Input` Feedback Loops)**
+  - [x] Support recurrent self-connections where an Agent feeds its own output (alongside tool/preview/test feedback) back as the input to its next cycle, enabling autonomous iterative refinement, continuous monitoring, and self-correcting loops.
+  - [x] Enforce explicit loop-termination predicates (goal-satisfaction check, orchestrator approval, convergence threshold, max-iteration cap, and wall-clock/token budgets) so self-iterating loops never spin unboundedly.
+
+### 4.2 Multi-Agent Graphs, Orchestrator Agents & Agentic Applications
+- [x] **Inter-Agent Wiring & Composable Workflows (`.moecher-app.json`)**
+  - [x] Connect Agents to other Agents in directed pipelines and cyclic graphs (chaining, conditional branching, fan-out / fan-in) to compose end-to-end **Agentic Applications**, with a visual node-graph builder & inspector in the Web UI.
+- [x] **Orchestrator Agents & Shared Global State**
+  - [x] Support **Orchestrator Agents** that decompose high-level objectives, dynamically dispatch sub-tasks and context payloads from one worker Agent to another, evaluate intermediate outputs, and steer retries or escalation paths.
+  - [x] Provide a persistent, transactional **Global Application State** (structured JSON blackboard + shared workspace artifacts and execution ledger) readable and mutable by authorized Orchestrators and Agent nodes across steps and runs.
+- [x] **Local GPU Multi-Agent Execution Engine**
+  - [x] Deterministic runtime dispatcher that multiplexes multiple Agent nodes over the local inference engine (reusing pinned system/prefix KV snapshots on agent switches) with live per-node telemetry, state-diff inspection, and stop/session-inspect controls.
+
+### 4.3 Saved-Chat → `Agent` Distillation & Public Agent Repository
+- [x] **Multi-Turn Trajectory Compaction ("Convert Chat to Agent")**
+  - [x] One-click action on any saved chat session that distills the entire multi-turn interaction — compacting the initial prompt together with every user correction, visual/logic refinement, bug fix, and verified constraint while discarding dead-end detours — into a clean, reusable **Agent** definition and master prompt (editable before saving).
+- [x] **Agent Packaging, Title, Thumbnail & Gallery**
+  - [x] Configure each Agent (or multi-agent Application) with a custom **Title**, **Thumbnail** (uploaded image or one-click snapshot from the Live Preview / 3D Studio canvas), description/tags, `Input`/`Output` ports, and tool/sampling presets.
+  - [x] Card-based **Agent Gallery** in the Web UI to launch an Agent in one click, adapt/remix its distilled prompt, wire it as a node inside an **Agentic Application**, or attach it to the **Scheduler**.
+- [x] **Public Agent Repository (Publish, Discover & Adapt)**
+  - [x] Publish Agents and multi-agent Applications to — and browse, search, download, and adapt them from — a shared public community repository (GitHub / Hugging Face / registry index).
+  - [x] Enforce automatic pre-publish **secret, PII, and local-path scrubbing** and safe-by-default sandbox permissions when importing community Agents (requiring explicit user opt-in before granting host shell or external path access).
+
+### 4.4 Agent & Agentic Application Scheduler
+- [x] **One-Shot (*Una Tantum*) & Recurring Schedule Engine**
+  - [x] Schedule any prompt, standalone/self-iterating **Agent**, or full multi-agent **Agentic Application** to run at specific dates/times (*una tantum*) or on recurring intervals / cron expressions, persisted across server restarts.
+  - [x] Safe GPU execution arbitration: queue scheduled runs cleanly behind active interactive streams without KV-cache contention, with configurable missed-run catch-up, timeout, and iteration caps.
+- [x] **Web UI Scheduler Console & Run History**
+  - [x] Dedicated panel to create, edit, pause/resume, delete, and *"Run Now"*-test scheduled Agents/Applications, bind initial `Input` / `Global State` parameters, and inspect past execution traces and produced outputs.
+
+### 4.5 Node Result Inspection, UI Preview & Non-Blocking OAuth Publishing Queue
+- [x] **Per-Node Output Inspection & Rich UI Preview Integration**
+  - [x] Display each selected Agent / Graph Node's latest received `Input`, full `Final Output`, duration, and status directly inside the Node Detail Inspector and Agent cards.
+  - [x] One-click **`Open in Preview ↗`** action rendering HTML/WebGL outputs live or formatting Markdown/JSON deliverables into an interactive document view with per-draft copy controls inside Minnie's **Live Preview** tab.
+- [x] **Declarative `oauth_capabilities` Agent Property & `queue_oauth_action` Built-In Tool**
+  - [x] Configure Agents with declarative OAuth publishing capabilities (`reddit`, `github`, `x`, `linkedin`, `discord`, `slack`, `custom_oauth2`) without embedding credentials or tokens in shareable `.moecher-agent.json` manifests.
+  - [x] Built-in `queue_oauth_action` tool allowing Agents to enqueue outbound posts, comments, or issues non-blockingly so multi-agent workflows and scheduled batch runs never stall waiting for interactive logins.
+- [x] **Human-in-the-Loop Outbound Approval Queue, DPAPI Token Vault & PKCE OAuth2 Commit**
+  - [x] Dedicated **Approval Queue** inbox in Agent Studio to review, edit inline, reject, manually copy-and-open, or batch-commit queued actions with configurable rate-limit pacing.
+  - [x] Just-in-time OAuth2 Authorization Code + `S256` PKCE loopback flow (`/api/oauth/callback`) with local OS-encrypted token storage (Windows DPAPI `CryptProtectData`) and automatic `refresh_token` renewal.
+
+---
+
+## Priority 5 — Interactive Live Agent Browser, Distilled Two-Tier Memory, Unified Agent/`SKILL.md` Runtime & Mobile Gateway *(Implemented `2026-12-14`)*
+
+> **Goal:** Surpass cloud/Python agent harnesses (such as Hermes Agent) inside Minnie's single zero-dependency C++ binary — giving users human-friendly browser-session authentication (zero OAuth developer setup), live remote browser takeover, two-tier memory distilled from saved chats, unified Agent/`SKILL.md` invocation, and two-way mobile control via WhatsApp & Telegram.
+
+### 5.1 Interactive Live Agent Browser (`🌐 Browser` Tab + Remote Canvas Takeover + Zero-OAuth Login)
+- [x] **Native C++ Chrome DevTools Protocol (CDP) Browser Engine & Persistent Encrypted Profile**
+  - [x] Drive pre-installed Microsoft Edge / Chrome over loopback WebSocket CDP (`127.0.0.1`) with zero Node.js/Playwright dependencies, backed by an isolated persistent profile (`%LOCALAPPDATA%\MinnieTheMoEcher\agent_browser_profile`, cookies OS-encrypted via Windows DPAPI).
+  - [x] Upgrade `fetch_url` headless DOM fallback (`src/tool_exec.hpp`) to automatically trigger rendered browser extraction not only on empty responses, but also on HTTP `403`/`429` blocks and empty JS-shell SPAs.
+- [x] **Live Remote Browser Canvas & 1-Click Human Takeover (`✋ Take Control`)**
+  - [x] Dedicated **`🌐 Browser`** tab in Minnie's right-hand workbench streaming live browser frames (`Page.captureScreenshot`) into an interactive `<canvas>` accessible both locally and remotely over Web UI.
+  - [x] Forward mouse clicks, scroll wheel, and keyboard input (`Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`) during **Take Control** mode so users can sign into **Microsoft Teams**, **WhatsApp Web** (QR scan), **Reddit**, **LinkedIn**, **X**, or corporate SSO once and stay signed in across Agent & Scheduler runs.
+  - [x] Automatic login / 2FA / verification handoff: whenever a site presents a login screen, 2FA prompt, or verification gate, Minnie pauses and hands control to the user in **`🌐 Browser`** (never attempting to bypass gates).
+- [x] **Unified `browser_action` Tool & Approval-Gated Outbound Submit**
+  - [x] Built-in `browser_action` tool (`navigate`, `snapshot`, `click`, `type`, `scroll`, `wait`, `request_user_takeover`) returning compact numbered interactive DOM/Accessibility element refs (`[1]`, `[2]`...).
+  - [x] **Outbound Submit Safety Gate:** Clicking final `Send` / `Post` / `Publish` buttons on external social/chat apps routes drafts through the **Approval Queue** (`provider: "browser_session"`) unless targeting an explicitly pre-approved self-notification recipient.
+
+### 5.2 Two-Tier Memory Built on Saved Chats (Episodic Recall + Distilled Global Memory)
+- [x] **Tier 1 — Episodic Saved-Chat Search (`search_past_chats` Tool)**
+  - [x] Fast in-memory `mtime`-invalidated BM25 full-text index across `sessions/*.json`, allowing Minnie and Agents to search and quote past conversations, code fixes, and technical decisions on demand.
+- [x] **Tier 2 — Distilled Global Memory (`memory/global_memory.json` + Idle-GPU Distiller + UI Inspector)**
+  - [x] Incremental **Global Memory Distiller** that consolidates newly created/updated saved chats (on demand or automatically while the GPU is idle) into durable, deduplicated facts across *User Profile & Hardware*, *Active Projects*, *Preferences*, and *Lessons/Corrections* — each linked back to its source chat session.
+  - [x] Dedicated **Memory** panel in Agent Studio to inspect, search, toggle, pin, edit, add, or delete distilled facts, plus compact system-context injection across Chat and Agent runs.
+
+### 5.3 Unified Agent Auto-Discovery in Chat, Isolated Subagent Delegation & `SKILL.md` Compatibility
+- [x] **Progressive-Disclosure Saved-Agent Catalog & `invoke_agent` Tool**
+  - [x] Expose a compact 1-line `title + description` catalog of saved **My Agents** in Agentic Mode so Minnie can either consult a saved Agent's distilled `master_prompt` recipe on demand (`mode: "consult_recipe"`) or delegate heavy multi-step research/work into an isolated child context window (`mode: "execute_subagent"`) without bloating the main 32K KV cache.
+- [x] **Open `SKILL.md` (`agentskills.io`) 1-Click Import & Export**
+  - [x] Import any `SKILL.md` file (YAML frontmatter + Markdown instructions) directly as a Minnie Agent, and export any scrubbed Minnie Agent as a portable `SKILL.md` file compatible with Claude Code, Codex, Gemini CLI, and Cursor — unifying Agents and Skills under a single primitive.
+
+### 5.4 Mobile Notifications & Two-Way Messaging Gateway (WhatsApp Web + Telegram)
+- [x] **WhatsApp Web Persistent Browser Bridge & Native C++ Telegram Bot Gateway**
+  - [x] Zero-API-key **WhatsApp Web** pairing inside Minnie's persistent **`🌐 Browser`** profile (QR-code link once -> send alerts/digests to allowlisted Self-Chat or contact), paired with a native C++ **Telegram Bot** HTTPS gateway (DPAPI-encrypted token + strict `chat_id` allowlist).
+- [x] **Built-In `send_notification` Tool, Event Alerts & Two-Way Mobile Remote Control**
+  - [x] Push mobile notifications on scheduled job completion, Approval Queue drafts, or Browser Takeover requests, plus `send_notification` tool for scheduled mobile digests.
+  - [x] Allowlisted inbound mobile commands (`/status`, `/agents`, `/run <agent>: <input>`, `/queue`, `/approve <n>`, `/reject <n>`, and direct GPU chat) to monitor and control Minnie remotely from your phone.
+
+
+
 

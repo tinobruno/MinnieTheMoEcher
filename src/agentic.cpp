@@ -1,4 +1,6 @@
 #include "agentic.hpp"
+#include "agent_platform.hpp"
+#include "agent_browser_memory.hpp"
 #include "audit_v2.hpp"
 #include "logging.hpp"
 #include "tool_exec.hpp"
@@ -999,6 +1001,118 @@ json resolve_canonical_tools(const json& tools_input) {
                 }}
             }}
         }},
+        {"queue_oauth_action", {
+            {"type", "function"},
+            {"function", {
+                {"name", "queue_oauth_action"},
+                {"description", "Enqueue an outbound OAuth2 publishing action (e.g. Reddit comment/post, GitHub issue/comment, X/LinkedIn post, Slack/Discord message, or Custom OAuth2 API post) into Minnie's non-blocking Approval & Batch Commit Queue so the user can review, edit inline, authenticate via OAuth2, and publish without stalling the agent workflow."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"provider", {
+                            {"type", "string"},
+                            {"enum", {"reddit", "github", "x", "linkedin", "discord", "slack", "custom_oauth2", "browser_session"}},
+                            {"description", "Target platform identifier (e.g. 'reddit', 'github', or 'browser_session' to submit through Minnie's logged-in Browser tab)."}
+                        }},
+                        {"action_type", {
+                            {"type", "string"},
+                            {"enum", {"post_comment", "submit_post", "create_issue", "comment_issue", "post_message", "custom_post", "browser_submit"}},
+                            {"description", "Publishing operation type (e.g. 'post_comment' to reply to a thread, 'submit_post' to create a new post, 'create_issue' / 'comment_issue' on GitHub)."}
+                        }},
+                        {"target_url", {
+                            {"type", "string"},
+                            {"description", "Exact full URL of the target thread, post, issue, or repository (e.g. 'https://www.reddit.com/r/LocalLLaMA/comments/1wrxap8/...')."}
+                        }},
+                        {"title", {
+                            {"type", "string"},
+                            {"description", "Post/issue title (required for submit_post / create_issue) or short context label for comments."}
+                        }},
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "Complete ready-to-publish Markdown/text body."}
+                        }}
+                    }},
+                    {"required", json::array({"provider", "action_type", "content"})}
+                }}
+            }}
+        }},
+        {"browser_action", {
+            {"type", "function"},
+            {"function", {
+                {"name", "browser_action"},
+                {"description", "Drive Minnie's persistent logged-in Live Browser (Edge/Chrome CDP) to navigate JS-rendered web apps (Microsoft Teams, WhatsApp Web, Reddit, X, LinkedIn, Slack, Gmail), inspect numbered interactive elements, click, type, scroll, or pause for human sign-in takeover in the 🌐 Browser tab."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"action", {
+                            {"type", "string"},
+                            {"enum", {"navigate", "snapshot", "click", "type", "scroll", "wait", "request_user_takeover"}},
+                            {"description", "Browser operation: 'navigate' opens `url`; 'snapshot' reads page text & numbered `[ref]` elements; 'click' clicks `[ref]`; 'type' types `text` into `[ref]`; 'scroll' scrolls `direction`; 'request_user_takeover' pauses and prompts user to log in once inside Minnie's 🌐 Browser tab."}
+                        }},
+                        {"url", {{"type", "string"}, {"description", "Target https:// URL for action='navigate'."}}},
+                        {"ref", {{"type", "integer"}, {"description", "Interactive element reference number `[ref]` from the latest snapshot (required for 'click' and 'type')."}}},
+                        {"text", {{"type", "string"}, {"description", "Text to insert into `[ref]` when action='type'."}}},
+                        {"press_enter", {{"type", "boolean"}, {"description", "Press Enter after typing (default false)."}}},
+                        {"direction", {{"type", "string"}, {"enum", {"down", "up"}}, {"description", "Scroll direction for action='scroll'."}}},
+                        {"amount", {{"type", "integer"}, {"description", "Pixels to scroll (default 520) or milliseconds to wait (default 1500)."}}},
+                        {"reason", {{"type", "string"}, {"description", "Message shown to the user when action='request_user_takeover' (e.g. 'Please sign into Microsoft Teams once in the Browser tab')."}}}
+                    }},
+                    {"required", json::array({"action"})}
+                }}
+            }}
+        }},
+        {"search_past_chats", {
+            {"type", "function"},
+            {"function", {
+                {"name", "search_past_chats"},
+                {"description", "Search across all saved past chat sessions (BM25 full-text recall) to retrieve past conversations, code solutions, user preferences, or project decisions."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"query", {{"type", "string"}, {"description", "Keywords, error message, project name, or topic to search across past saved chats."}}},
+                        {"limit", {{"type", "integer"}, {"description", "Maximum matching sessions to return (1-10, default 5)."}}}
+                    }},
+                    {"required", json::array({"query"})}
+                }}
+            }}
+        }},
+        {"invoke_agent", {
+            {"type", "function"},
+            {"function", {
+                {"name", "invoke_agent"},
+                {"description", "Consult a saved Agent/Skill's distilled prompt instructions (`mode='consult_recipe'`) OR delegate a multi-step research/coding sub-task to run in an isolated subagent context window (`mode='execute_subagent'`) so heavy tool calls don't bloat the active conversation."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"mode", {
+                            {"type", "string"},
+                            {"enum", {"consult_recipe", "execute_subagent"}},
+                            {"description", "'consult_recipe' loads a saved Agent's full master prompt/skill instructions; 'execute_subagent' runs the saved Agent (or `adhoc_task_prompt`) in an isolated child context and returns its concise final summary."}
+                        }},
+                        {"agent_id", {{"type", "string"}, {"description", "ID or title of a saved Agent from My Agents (optional if `adhoc_task_prompt` is provided)."}}},
+                        {"adhoc_task_prompt", {{"type", "string"}, {"description", "Standalone task instructions when spawning an ad-hoc isolated subagent."}}},
+                        {"input", {{"type", "string"}, {"description", "Input payload or data passed to the subagent."}}}
+                    }},
+                    {"required", json::array({"mode"})}
+                }}
+            }}
+        }},
+        {"send_notification", {
+            {"type", "function"},
+            {"function", {
+                {"name", "send_notification"},
+                {"description", "Send a push notification or scheduled digest to the user's linked mobile channels (WhatsApp Web allowlisted chat and/or Telegram Bot)."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"channel", {{"type", "string"}, {"enum", {"auto", "whatsapp", "telegram"}}, {"description", "Delivery channel ('auto' sends to all enabled mobile channels)."}}},
+                        {"title", {{"type", "string"}, {"description", "Short notification heading."}}},
+                        {"message", {{"type", "string"}, {"description", "Notification body text."}}}
+                    }},
+                    {"required", json::array({"message"})}
+                }}
+            }}
+        }},
         {"record_finding", moecher::audit::get_Canonical_record_finding_schema()},
         {"record_ruled_out", moecher::audit::get_Canonical_record_ruled_out_schema()}
     };
@@ -1007,7 +1121,7 @@ json resolve_canonical_tools(const json& tools_input) {
         std::string s = tools_input.get<std::string>();
         if (s == "default" || s == "all") {
             json arr = json::array();
-            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"};
+            static const std::vector<std::string> default_order = {"web_search", "youtube_search", "google_search", "fetch_url", "browser_action", "search_past_chats", "invoke_agent", "send_notification", "create_3d_model", "minnie_express", "read_file", "list_directory", "search_files", "write_file", "edit_file", "inspect_live_preview", "execute_command"};
             for (const auto& name : default_order) {
                 if (name == "execute_command" && (!g_server_exec
 #ifndef ENABLE_UNSAFE_HOST_EXEC
@@ -1196,6 +1310,28 @@ std::string build_dynamic_tools_prompt(const json& resolved_tools, bool is_qwen,
     if (has_minnie_express) {
         prompt +=
             "- Inline Minnie Expressions: When an expressive visual reaction genuinely fits the moment, embed a single inline tag `[[minnie:<expr>]]` (`wink`, `nono`, `italian`, `laugh`, `cry`, `shock`, `love`, `think`, `fierce`, `sleep`) seamlessly inside your answer text (at the start or right beside the relevant phrase — prefer this inline tag over a separate `minnie_express` tool call). Examples: `[[minnie:nono]] Absolutely not!`, `[[minnie:italian]] Pineapple on carbonara?!`, `All done in one shot [[minnie:wink]]`.\n";
+    }
+
+    bool has_browser = false;
+    bool has_past_chats = false;
+    bool has_invoke_agent = false;
+    for (const auto& item : resolved_tools) {
+        std::string n = item.value("function", json::object()).value("name", "");
+        if (n == "browser_action") has_browser = true;
+        else if (n == "search_past_chats") has_past_chats = true;
+        else if (n == "invoke_agent") has_invoke_agent = true;
+    }
+    if (has_browser) {
+        prompt +=
+            "- Live Interactive Browser (`browser_action`): Use `browser_action` when interacting with JS-rendered SPAs or authenticated web apps (Microsoft Teams, WhatsApp Web, Reddit, LinkedIn, X, Slack). If a page shows a Login / SSO / QR screen, call `browser_action(action=\"request_user_takeover\", reason=\"...\")` so the user can sign in once in Minnie's 🌐 Browser tab (never attempt to bypass login or verification gates).\n";
+    }
+    if (has_past_chats) {
+        prompt +=
+            "- Episodic Memory (`search_past_chats`): When the user references a prior chat, past bug fix, or earlier decision, call `search_past_chats` to recall exact excerpts.\n";
+    }
+    if (has_invoke_agent) {
+        prompt +=
+            "- Subagent & Skill Delegation (`invoke_agent`): For heavy multi-page web/repo research, call `invoke_agent(mode=\"execute_subagent\", adhoc_task_prompt=\"...\")` to run lookups in an isolated child context window and keep your main context clean.\n";
     }
 
     return prompt;
@@ -1700,7 +1836,7 @@ void register_agentic_routes(httplib::Server& svr) {
             return;
         }
 
-        std::string tool_name = req_data.value("name", "");
+        std::string tool_name = req_data.value("name", req_data.value("tool", ""));
         json args = json::object();
         if (req_data.contains("arguments")) {
             if (req_data["arguments"].is_string()) {
@@ -1730,7 +1866,10 @@ void register_agentic_routes(httplib::Server& svr) {
         }
 
         if (tool_name.rfind("mcp__", 0) != 0 && tool_name.rfind("tinobruno-", 0) != 0 &&
-            tool_name != "record_finding" && tool_name != "record_ruled_out") {
+            tool_name != "record_finding" && tool_name != "record_ruled_out" &&
+            tool_name != "queue_oauth_action" && tool_name != "browser_action" &&
+            tool_name != "search_past_chats" && tool_name != "invoke_agent" &&
+            tool_name != "send_notification") {
             bool is_active = false;
             for (const auto& t : g_current_active_tools) {
                 if (t.contains("function") && t["function"].value("name", "") == tool_name) {
@@ -1928,6 +2067,20 @@ void register_agentic_routes(httplib::Server& svr) {
                 {"html", doc.raw_html},
                 {"snippet", (doc.clean_text.size() > 300 ? doc.clean_text.substr(0, 300) + "..." : doc.clean_text)}
             };
+        } else if (tool_name == "queue_oauth_action") {
+            resp_data["success"] = true;
+            output = moecher::platform::enqueue_outbound_oauth_action(args, "", "", "Interactive Chat Agent");
+            if (output.rfind("[Error", 0) == 0) resp_data["success"] = false;
+        } else if (tool_name == "browser_action") {
+            output = moecher::p5::execute_browser_action_tool(args, "", "", "Interactive Chat Agent");
+            if (output.rfind("Error:", 0) == 0) resp_data["success"] = false;
+        } else if (tool_name == "search_past_chats") {
+            output = moecher::p5::execute_search_past_chats_tool(args, req_data.value("session_id", ""));
+        } else if (tool_name == "invoke_agent") {
+            output = moecher::p5::execute_invoke_agent_tool_http(args);
+            if (output.rfind("Error:", 0) == 0) resp_data["success"] = false;
+        } else if (tool_name == "send_notification") {
+            output = moecher::p5::execute_send_notification_tool(args);
         } else if (moecher::mcp::MCPManager::instance().has_tool(tool_name)) {
             output = moecher::mcp::MCPManager::instance().call_tool(tool_name, args, timeout_ms);
         } else {

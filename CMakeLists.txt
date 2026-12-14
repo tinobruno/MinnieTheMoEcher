@@ -241,6 +241,8 @@ if(APPLE)
         src/server.cpp
         src/logging.cpp
         src/agentic.cpp
+        src/agent_platform.cpp
+        src/agent_browser_memory.cpp
         src/audit_v2.cpp
         src/web_ui.cpp
         src/tokenizer.cpp
@@ -254,6 +256,8 @@ elseif(USE_AMD)
         src/server.cpp
         src/logging.cpp
         src/agentic.cpp
+        src/agent_platform.cpp
+        src/agent_browser_memory.cpp
         src/audit_v2.cpp
         src/web_ui.cpp
         src/tokenizer.cpp
@@ -269,6 +273,8 @@ else()
         src/server.cpp
         src/logging.cpp
         src/agentic.cpp
+        src/agent_platform.cpp
+        src/agent_browser_memory.cpp
         src/audit_v2.cpp
         src/web_ui.cpp
         src/tokenizer.cpp

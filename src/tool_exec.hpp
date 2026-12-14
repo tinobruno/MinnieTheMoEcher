@@ -4344,16 +4344,27 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
         }
 
         if (status_code >= 400 && status_code != 429 && status_code != 999) {
-            doc.raw_html = raw_html.empty() ? ("<!DOCTYPE html><html><body><h3>HTTP Error " + std::to_string(status_code) + "</h3><p>Could not load " + cur_url + "</p></body></html>") : raw_html;
-            doc.title = extract_html_title(raw_html);
-            doc.clean_text = "[HTTP Error " + std::to_string(status_code) + " when fetching " + cur_url + "]";
-            if (status_code == 404) {
-                std::string gh_tree_hint = lookup_github_tree_on_404(cur_url);
-                if (!gh_tree_hint.empty()) {
-                    doc.clean_text += "\nNote: The guessed file path does not exist in this repository. Use one of the actual repository file paths below:\n" + gh_tree_hint;
+            bool recovered_via_dom = false;
+            if (g_headless_browsing && (status_code == 401 || status_code == 403 || status_code == 503) &&
+                !is_raw_code_url(cur_url) && cur_method == "GET") {
+                std::string dom_html = fetch_url_with_browser_dom(cur_url, std::min(std::max(timeout_ms, 8000), 12000));
+                if (dom_html.size() > 256) {
+                    raw_html = std::move(dom_html);
+                    recovered_via_dom = true;
                 }
             }
-            return doc;
+            if (!recovered_via_dom) {
+                doc.raw_html = raw_html.empty() ? ("<!DOCTYPE html><html><body><h3>HTTP Error " + std::to_string(status_code) + "</h3><p>Could not load " + cur_url + "</p></body></html>") : raw_html;
+                doc.title = extract_html_title(raw_html);
+                doc.clean_text = "[HTTP Error " + std::to_string(status_code) + " when fetching " + cur_url + "]";
+                if (status_code == 404) {
+                    std::string gh_tree_hint = lookup_github_tree_on_404(cur_url);
+                    if (!gh_tree_hint.empty()) {
+                        doc.clean_text += "\nNote: The guessed file path does not exist in this repository. Use one of the actual repository file paths below:\n" + gh_tree_hint;
+                    }
+                }
+                return doc;
+            }
         }
 
         break;
@@ -4425,9 +4436,21 @@ inline RetrievedDocument fetch_url_full(const std::string& raw_url, int timeout_
 #endif
     } // End of if (raw_html.empty()) native HTTP block
 
-    // Optional headless DOM fallback ONLY when explicitly enabled via --headless-browsing and post-redirect URL is verified safe
-    if (g_headless_browsing && raw_html.empty() && !is_raw_code_url(doc.url) && method == "GET") {
-        raw_html = fetch_url_with_browser_dom(doc.url, std::min(timeout_ms, 8000));
+    // Optional headless DOM fallback when explicitly enabled via --headless-browsing and post-redirect URL is verified safe
+    auto is_unrendered_spa_shell = [](const std::string& h) -> bool {
+        if (h.empty()) return true;
+        if (h.size() > 16000) return false;
+        return h.find("<div id=\"root\"></div>") != std::string::npos ||
+               h.find("<div id=\"app\"></div>") != std::string::npos ||
+               h.find("You need to enable JavaScript") != std::string::npos ||
+               h.find("JavaScript is disabled") != std::string::npos ||
+               h.find("enable JavaScript to run this app") != std::string::npos;
+    };
+    if (g_headless_browsing && is_unrendered_spa_shell(raw_html) && !is_raw_code_url(doc.url) && method == "GET") {
+        std::string dom_html = fetch_url_with_browser_dom(doc.url, std::min(std::max(timeout_ms, 8000), 12000));
+        if (!dom_html.empty()) {
+            raw_html = std::move(dom_html);
+        }
     }
 
     // Cache raw document to .moecher_web_cache.html for LLM execute_command access
