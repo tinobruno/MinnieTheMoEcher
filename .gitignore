@@ -4,6 +4,7 @@ build_baseline/
 build_amd/
 build_x86/
 build_cpu/
+build_linux_*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
@@ -76,6 +77,8 @@ __pycache__/
 dist*/
 *.zip
 *.dmg
+*.deb
+*.tar.gz
 .DS_Store
 tmp/
 .moecher_config.json
