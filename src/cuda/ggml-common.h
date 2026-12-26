@@ -1,3 +1,7 @@
+// Quantized block data layout definitions adapted from ggml (https://github.com/ggml-org/llama.cpp)
+// Copyright (c) 2023-2024 Georgi Gerganov, Iwan Kawrakow, and The ggml authors.
+// SPDX-License-Identifier: MIT (see THIRD_PARTY_NOTICES.md for full MIT license notice)
+
 #ifndef GGML_COMMON_DECL
 
 #if defined(GGML_COMMON_DECL_C)

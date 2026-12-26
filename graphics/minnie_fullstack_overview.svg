@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080c14"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="tier1Bg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0d1b33"/>
+      <stop offset="100%" stop-color="#111d36"/>
+    </linearGradient>
+    <linearGradient id="tier2Bg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#171333"/>
+      <stop offset="100%" stop-color="#121c33"/>
+    </linearGradient>
+    <linearGradient id="tier3Bg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0c2224"/>
+      <stop offset="100%" stop-color="#131f33"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect width="960" height="540" rx="18" fill="url(#bgGrad)" stroke="#233358" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#f8fafc" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="800">
+    One Self-Contained C++ Binary — Full AI Studio, Autonomous Agents &amp; Bare-Metal Engine
+  </text>
+  <text x="36" y="65" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12.5">
+    0 Python • 0 Node.js • 0 Docker • $0.00 Token Cost Forever • 100% Local &amp; Private on Consumer Hardware
+  </text>
+
+  <!-- ==================== TIER 1 ==================== -->
+  <rect x="32" y="86" width="896" height="126" rx="14" fill="url(#tier1Bg)" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="50" y="110" fill="#38bdf8" font-family="system-ui, sans-serif" font-size="11.5" font-weight="800" letter-spacing="0.9">
+    1. MINNIE NATIVE DESKTOP &amp; LIVE STUDIO WORKBENCH (WINDOWS • MACOS • LINUX)
+  </text>
+
+  <!-- Tier 1 Cards -->
+  <rect x="48" y="122" width="208" height="76" rx="10" fill="#0b1324" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="62" y="146" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">Live Code &amp; WebGL2</text>
+  <text x="62" y="166" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Instant HTML5/Canvas/GLSL</text>
+  <text x="62" y="183" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="11">1-click console error fix</text>
+
+  <rect x="268" y="122" width="208" height="76" rx="10" fill="#0b1324" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="282" y="146" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">Interactive 3D Studio</text>
+  <text x="282" y="166" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Three.js PBR &amp; UV inspector</text>
+  <text x="282" y="183" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="11">Direct .GLB / .OBJ export</text>
+
+  <rect x="488" y="122" width="208" height="76" rx="10" fill="#0b1324" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="502" y="146" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">Visual Agent Studio</text>
+  <text x="502" y="166" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Multi-Agent DAGs &amp; Cron</text>
+  <text x="502" y="183" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="11">1-Click Chat → Agent</text>
+
+  <rect x="708" y="122" width="204" height="76" rx="10" fill="#0b1324" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="722" y="146" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">Live Browser &amp; Phone</text>
+  <text x="722" y="166" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">1-click SSO/2FA takeover</text>
+  <text x="722" y="183" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="11">WhatsApp QR + Telegram</text>
+
+  <!-- ==================== TIER 2 ==================== -->
+  <rect x="32" y="226" width="896" height="126" rx="14" fill="url(#tier2Bg)" stroke="#c084fc" stroke-width="1.5"/>
+  <text x="50" y="250" fill="#c084fc" font-family="system-ui, sans-serif" font-size="11.5" font-weight="800" letter-spacing="0.9">
+    2. PARALLEL AGENTIC HARNESS, PERSISTENT MEMORY &amp; DISTRIBUTED LAN MESH
+  </text>
+
+  <!-- Tier 2 Cards -->
+  <rect x="48" y="262" width="208" height="76" rx="10" fill="#0b1324" stroke="#3b2667" stroke-width="1"/>
+  <text x="62" y="286" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">0 MiB Time-Slicing</text>
+  <text x="62" y="306" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Chat + Side Question +</text>
+  <text x="62" y="323" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="11">2 live Agents on 1 GPU</text>
+
+  <rect x="268" y="262" width="208" height="76" rx="10" fill="#0b1324" stroke="#3b2667" stroke-width="1"/>
+  <text x="282" y="286" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">2-Tier Local Memory</text>
+  <text x="282" y="306" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Cross-chat FTS recall +</text>
+  <text x="282" y="323" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="11">Idle fact distillation</text>
+
+  <rect x="488" y="262" width="208" height="76" rx="10" fill="#0b1324" stroke="#3b2667" stroke-width="1"/>
+  <text x="502" y="286" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">OpenAI + MCP + ZDB</text>
+  <text x="502" y="306" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Drop-in /v1 API, MCP Host</text>
+  <text x="502" y="323" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="11">91.8 ms /v1/decide reflex</text>
+
+  <rect x="708" y="262" width="204" height="76" rx="10" fill="#0b1324" stroke="#3b2667" stroke-width="1"/>
+  <text x="722" y="286" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">LAN Swarm &amp; Pipeline</text>
+  <text x="722" y="306" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11.5">Zero-config peer discovery</text>
+  <text x="722" y="323" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="11">Pool VRAM across PCs</text>
+
+  <!-- ==================== TIER 3 ==================== -->
+  <rect x="32" y="366" width="896" height="146" rx="14" fill="url(#tier3Bg)" stroke="#34d399" stroke-width="1.5"/>
+  <text x="50" y="390" fill="#34d399" font-family="system-ui, sans-serif" font-size="11.5" font-weight="800" letter-spacing="0.9">
+    3. MOECHER BARE-METAL C++17 INFERENCE ENGINE — RUNS ON CONSUMER HARDWARE YOU ALREADY OWN
+  </text>
+
+  <!-- Tier 3 Hardware Cards -->
+  <rect x="48" y="404" width="208" height="92" rx="10" fill="#0b1324" stroke="#10b981" stroke-width="1.2"/>
+  <text x="62" y="428" fill="#34d399" font-family="system-ui, sans-serif" font-size="14" font-weight="800">NVIDIA CUDA</text>
+  <text x="62" y="448" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11.5">8–16 GB+ RTX 30 / 40 / 50</text>
+  <text x="62" y="467" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11">35B to 552B Hybrid MoE</text>
+  <text x="62" y="485" fill="#34d399" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">80.1 tok/s on 16 GB GPU</text>
+
+  <rect x="268" y="404" width="208" height="92" rx="10" fill="#0b1324" stroke="#f87171" stroke-width="1.2"/>
+  <text x="282" y="428" fill="#f87171" font-family="system-ui, sans-serif" font-size="14" font-weight="800">AMD Radeon</text>
+  <text x="282" y="448" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11.5">ROCm / HIP (RDNA 3 &amp; 4)</text>
+  <text x="282" y="467" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11">Windows &amp; Linux Desktop</text>
+  <text x="282" y="485" fill="#fca5a5" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">16 GB+ Consumer Cards</text>
+
+  <rect x="488" y="404" width="208" height="92" rx="10" fill="#0b1324" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="502" y="428" fill="#38bdf8" font-family="system-ui, sans-serif" font-size="14" font-weight="800">Apple Silicon</text>
+  <text x="502" y="448" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11.5">Native Metal (M1 – M6)</text>
+  <text x="502" y="467" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11">Zero-Copy Unified Memory</text>
+  <text x="502" y="485" fill="#7dd3fc" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">44.8 tok/s on 24 GB Mac</text>
+
+  <rect x="708" y="404" width="204" height="92" rx="10" fill="#0b1324" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="722" y="428" fill="#fbbf24" font-family="system-ui, sans-serif" font-size="14" font-weight="800">Pure-CPU + iGPU</text>
+  <text x="722" y="448" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11.5">AVX2 / AVX-512 + OpenCL</text>
+  <text x="722" y="467" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11">Laptops &amp; Mini-PCs</text>
+  <text x="722" y="485" fill="#fde68a" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">No Discrete GPU Needed</text>
+</svg>

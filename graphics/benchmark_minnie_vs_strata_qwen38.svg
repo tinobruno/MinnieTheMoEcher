@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 610" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080c14"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="greenBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="amberBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="redBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#f87171"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Main Card Background -->
+  <rect width="960" height="610" rx="18" fill="url(#bgGrad)" stroke="#233358" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="800">
+    Qwen3.8-Flash-Next (54.4 GiB, 12,288 Experts) — MinnieTheMoEcher vs. Strata
+  </text>
+  <text x="36" y="68" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13">
+    Hardware: NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7 (896 GB/s) + 32 GB DDR5 RAM • Windows 11 • Greedy Decode (128 tok)
+  </text>
+
+  <!-- 4 KPI Cards -->
+  <!-- Card 1 -->
+  <rect x="36" y="88" width="210" height="86" rx="12" fill="#131d35" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="52" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">MINNIE (--cpu-experts)</text>
+  <text x="52" y="144" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="26" font-weight="800">20.74 tok/s</text>
+  <text x="52" y="163" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">6.0× Faster Out-of-the-Box</text>
+
+  <!-- Card 2 -->
+  <rect x="262" y="88" width="210" height="86" rx="12" fill="#131d35" stroke="#34d399" stroke-width="1.5"/>
+  <text x="278" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">MINNIE (PURE GPU MODE)</text>
+  <text x="278" y="144" fill="#34d399" font-family="ui-monospace, Consolas, monospace" font-size="26" font-weight="800">20.06 tok/s</text>
+  <text x="278" y="163" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">97% Speed • 0% CPU Core Load</text>
+
+  <!-- Card 3 -->
+  <rect x="488" y="88" width="210" height="86" rx="12" fill="#131d35" stroke="#c084fc" stroke-width="1.5"/>
+  <text x="504" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">STRATA (+ EXTERNAL HACK)</text>
+  <text x="504" y="144" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="26" font-weight="800">20.26 tok/s</text>
+  <text x="504" y="163" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">76s Load (vs. Minnie 18s)</text>
+
+  <!-- Card 4 -->
+  <rect x="714" y="88" width="210" height="86" rx="12" fill="#131d35" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="730" y="112" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">CPU OFFLOAD NET GAIN</text>
+  <text x="730" y="144" fill="#fbbf24" font-family="ui-monospace, Consolas, monospace" font-size="26" font-weight="800">+3.4%</text>
+  <text x="730" y="163" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11">-26% (14.72 t/s) if Overused!</text>
+
+  <!-- Bar Chart Section -->
+  <rect x="36" y="194" width="888" height="390" rx="14" fill="#0d1527" stroke="#1e2d4d" stroke-width="1"/>
+  <text x="58" y="226" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="15" font-weight="700">
+    Autoregressive Decode Throughput Comparison (Tokens / Sec — Higher is Better)
+  </text>
+
+  <!-- Row 1: Minnie Hybrid -->
+  <text x="58" y="258" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13" font-weight="700">
+    🥇 MinnieTheMoEcher (--cpu-experts, Surgical Tail Offload — Works Out-of-the-Box)
+  </text>
+  <text x="898" y="258" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    20.74 tok/s (18s load • 27.31 t/s prefill)
+  </text>
+  <rect x="58" y="266" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="266" width="840" height="16" rx="8" fill="url(#cyanBar)"/>
+
+  <!-- Row 2: Strata Rescued -->
+  <text x="58" y="312" fill="#e2e8f0" font-family="system-ui, sans-serif" font-size="13" font-weight="600">
+    🥈 Strata v0.1.58 (Rescued with External VirtualAlloc Pagefile Balloon Script + Env Var)
+  </text>
+  <text x="898" y="312" fill="#c084fc" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    20.26 tok/s (76s load • 27.37 t/s prefill)
+  </text>
+  <rect x="58" y="320" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="320" width="820" height="16" rx="8" fill="url(#purpleBar)"/>
+
+  <!-- Row 3: Minnie Pure GPU -->
+  <text x="58" y="366" fill="#f1f5f9" font-family="system-ui, sans-serif" font-size="13" font-weight="700">
+    🥉 MinnieTheMoEcher (--no-cpu-experts, Pure GPU Mode — Works Out-of-the-Box • 0% CPU Burn)
+  </text>
+  <text x="898" y="366" fill="#34d399" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    20.06 tok/s (18s load • 25.87 t/s prefill)
+  </text>
+  <rect x="58" y="374" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="374" width="812" height="16" rx="8" fill="url(#greenBar)"/>
+
+  <!-- Row 4: Minnie Aggressive CPU -->
+  <text x="58" y="420" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="13" font-weight="600">
+    4. MinnieTheMoEcher (Aggressive CPU Offload: Up to 2 Misses/Layer — Starves L1 LRU Cache)
+  </text>
+  <text x="898" y="420" fill="#fbbf24" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    14.72 tok/s (-26% slower • 12.98 t/s prefill)
+  </text>
+  <rect x="58" y="428" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="428" width="596" height="16" rx="8" fill="url(#amberBar)"/>
+
+  <!-- Row 5: Strata Env Var Only -->
+  <text x="58" y="474" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="13" font-weight="600">
+    5. Strata v0.1.58 (With Undocumented STRATA_RESIDENT_HEADROOM_GIB=0.2 Override Only)
+  </text>
+  <text x="898" y="474" fill="#fbbf24" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    8.59 tok/s (51s load • 282 MB/tok SSD reads)
+  </text>
+  <rect x="58" y="482" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="482" width="348" height="16" rx="8" fill="url(#amberBar)"/>
+
+  <!-- Row 6: Strata Stock Out-of-the-Box -->
+  <text x="58" y="528" fill="#fca5a5" font-family="system-ui, sans-serif" font-size="13" font-weight="700">
+    6. Strata v0.1.58 (Stock Out-of-the-Box --resident-experts — 367.7 MB/tok SSD Thrashing)
+  </text>
+  <text x="898" y="528" fill="#f87171" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">
+    3.42 tok/s (45s load • 6.0× slower than Minnie)
+  </text>
+  <rect x="58" y="536" width="840" height="16" rx="8" fill="#17223b"/>
+  <rect x="58" y="536" width="138" height="16" rx="8" fill="url(#redBar)"/>
+</svg>
+

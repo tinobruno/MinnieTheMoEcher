@@ -1,0 +1,1421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MinnieTheMoEcher v2.09: Official Qwen4-35B-A3B at 80.1 tok/s (+60% vs. PolyStrata) &amp; the Zero-Dependency C++ Agentic Studio — Tino Bruno</title>
+    <meta property="og:title" content="MinnieTheMoEcher v2.09 × Qwen4-35B-A3B: 80.1 tok/s (+60% vs. PolyStrata) &amp; Pure C++ Agentic Studio">
+    <meta property="og:description" content="100% first-party imatrix Qwen4-35B-A3B at 80.12 tok/s decode &amp; 1,085.5 tok/s prefill on an RTX 5060 Ti 16GB GPU, plus Studio WebGL2 debugger, pure-C++ agentic loop &amp; security hardening.">
+    <meta property="og:image" content="https://raw.githubusercontent.com/tinobruno/MinnieTheMoEcher/models/qwen4/graphics/qwen4_minnie_linkedin_cover.jpg">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400;1,6..72,500&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg: #080c14;
+            --surface: #0f172a;
+            --surface-card: #131d35;
+            --surface-hover: #1c2948;
+            --border: #233358;
+            --border-highlight: #3b5080;
+            --text-primary: #f1f5f9;
+            --text-secondary: #94a3b8;
+            --text-muted: #64748b;
+            --accent-purple: #a855f7;
+            --accent-purple-glow: rgba(168, 85, 247, 0.25);
+            --accent-cyan: #38bdf8;
+            --accent-cyan-glow: rgba(56, 189, 248, 0.25);
+            --accent-green: #22c55e;
+            --accent-green-glow: rgba(34, 197, 94, 0.25);
+            --accent-amber: #f59e0b;
+            --accent-red: #ef4444;
+            --radius-sm: 8px;
+            --radius-md: 14px;
+            --radius-lg: 20px;
+            --font-body: 'Newsreader', Georgia, serif;
+            --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+            --font-mono: 'JetBrains Mono', monospace;
+            --content-width: 960px;
+        }
+
+        [data-theme="light"] {
+            --bg: #f8fafc;
+            --surface: #ffffff;
+            --surface-card: #f1f5f9;
+            --surface-hover: #e2e8f0;
+            --border: #cbd5e1;
+            --border-highlight: #94a3b8;
+            --text-primary: #0f172a;
+            --text-secondary: #334155;
+            --text-muted: #64748b;
+            --accent-purple: #7e22ce;
+            --accent-purple-glow: rgba(126, 34, 206, 0.15);
+            --accent-cyan: #0284c7;
+            --accent-cyan-glow: rgba(2, 132, 199, 0.15);
+            --accent-green: #059669;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg);
+            color: var(--text-primary);
+            font-family: var(--font-body);
+            font-size: 1.2rem;
+            line-height: 1.76;
+            -webkit-font-smoothing: antialiased;
+            text-rendering: optimizeLegibility;
+            transition: background-color 0.3s ease, color 0.3s ease;
+            background-image:
+                radial-gradient(circle at 12% 15%, rgba(56, 189, 248, 0.07) 0%, transparent 40%),
+                radial-gradient(circle at 88% 80%, rgba(168, 85, 247, 0.07) 0%, transparent 45%);
+        }
+
+        /* Top Navigation Bar */
+        .top-nav {
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            background: rgba(8, 12, 20, 0.85);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border-bottom: 1px solid var(--border);
+            padding: 12px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+
+        [data-theme="light"] .top-nav {
+            background: rgba(255, 255, 255, 0.92);
+        }
+
+        .nav-brand {
+            font-family: var(--font-sans);
+            font-weight: 800;
+            font-size: 0.95rem;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: var(--text-primary);
+            text-decoration: none;
+        }
+
+        .nav-brand .badge {
+            background: linear-gradient(135deg, #38bdf8, #a855f7);
+            color: #060911;
+            font-size: 0.72rem;
+            font-weight: 800;
+            padding: 3px 9px;
+            border-radius: 6px;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+        }
+
+        .nav-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .nav-btn {
+            font-family: var(--font-sans);
+            font-size: 0.81rem;
+            font-weight: 600;
+            padding: 7px 12px;
+            border-radius: var(--radius-sm);
+            background: var(--surface);
+            border: 1px solid var(--border);
+            color: var(--text-primary);
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            text-decoration: none;
+            transition: all 0.2s ease;
+        }
+
+        .nav-btn:hover {
+            border-color: var(--accent-cyan);
+            background: var(--surface-hover);
+        }
+
+        .nav-btn.primary {
+            background: linear-gradient(135deg, #38bdf8, #2563eb);
+            color: #ffffff;
+            border: none;
+            box-shadow: 0 4px 14px var(--accent-cyan-glow);
+        }
+
+        .nav-btn.primary:hover {
+            filter: brightness(1.1);
+            transform: translateY(-1px);
+        }
+
+        .nav-btn.emerald {
+            background: linear-gradient(135deg, #10b981, #059669);
+            color: #ffffff;
+            border: none;
+            box-shadow: 0 4px 14px var(--accent-green-glow);
+        }
+
+        .nav-btn.purple {
+            background: linear-gradient(135deg, #a855f7, #7c3aed);
+            color: #ffffff;
+            border: none;
+            box-shadow: 0 4px 14px var(--accent-purple-glow);
+        }
+
+        /* Article Container */
+        .article-container {
+            max-width: var(--content-width);
+            margin: 0 auto;
+            padding: 52px 24px 100px 24px;
+        }
+
+        /* Banner Image */
+        .hero-banner {
+            width: 100%;
+            border-radius: var(--radius-md);
+            border: 1px solid var(--border);
+            margin-bottom: 28px;
+            display: block;
+            box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
+        }
+
+        /* Meta Tags */
+        .article-meta-tags {
+            font-family: var(--font-sans);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 22px;
+            flex-wrap: wrap;
+        }
+
+        .tag-pill {
+            font-size: 0.72rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.8px;
+            padding: 4px 12px;
+            border-radius: 20px;
+            background: rgba(168, 85, 247, 0.15);
+            color: #d8b4fe;
+            border: 1px solid rgba(168, 85, 247, 0.35);
+        }
+
+        .tag-pill.cyan {
+            background: rgba(56, 189, 248, 0.15);
+            color: #7dd3fc;
+            border-color: rgba(56, 189, 248, 0.35);
+        }
+
+        .tag-pill.emerald {
+            background: rgba(34, 197, 94, 0.15);
+            color: #86efac;
+            border-color: rgba(34, 197, 94, 0.35);
+        }
+
+        .tag-pill.amber {
+            background: rgba(245, 158, 11, 0.15);
+            color: #fcd34d;
+            border-color: rgba(245, 158, 11, 0.35);
+        }
+
+        [data-theme="light"] .tag-pill { color: #6b21a8; }
+        [data-theme="light"] .tag-pill.cyan { color: #0369a1; }
+        [data-theme="light"] .tag-pill.emerald { color: #047857; }
+        [data-theme="light"] .tag-pill.amber { color: #b45309; }
+
+        .article-title {
+            font-family: var(--font-sans);
+            font-size: 2.52rem;
+            font-weight: 800;
+            line-height: 1.18;
+            letter-spacing: -0.03em;
+            color: var(--text-primary);
+            margin-bottom: 20px;
+        }
+
+        .article-subtitle {
+            font-family: var(--font-sans);
+            font-size: 1.18rem;
+            font-weight: 400;
+            line-height: 1.58;
+            color: var(--text-secondary);
+            margin-bottom: 32px;
+        }
+
+        /* Author Box */
+        .author-box {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 16px;
+            padding: 18px 0;
+            border-top: 1px solid var(--border);
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 38px;
+            font-family: var(--font-sans);
+        }
+
+        .author-left {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+        }
+
+        .author-avatar {
+            width: 54px;
+            height: 54px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #38bdf8, #a855f7);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 800;
+            font-size: 1.2rem;
+            color: #090d16;
+            box-shadow: 0 4px 14px var(--accent-cyan-glow);
+            flex-shrink: 0;
+        }
+
+        .author-name {
+            font-weight: 700;
+            font-size: 1.05rem;
+            color: var(--text-primary);
+        }
+
+        .author-title {
+            font-size: 0.84rem;
+            color: var(--text-secondary);
+        }
+
+        .reading-time {
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            font-family: var(--font-mono);
+        }
+
+        /* Hero KPI Banner */
+        .hero-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 14px;
+            margin: 28px 0 42px 0;
+            font-family: var(--font-sans);
+        }
+
+        @media (max-width: 768px) {
+            .hero-kpi-grid {
+                grid-template-columns: repeat(2, 1fr);
+            }
+            .article-title {
+                font-size: 1.94rem;
+            }
+        }
+
+        .kpi-card {
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            padding: 18px;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .kpi-card::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 4px;
+            height: 100%;
+            background: var(--accent-cyan);
+        }
+
+        .kpi-card.emerald::before { background: var(--accent-green); }
+        .kpi-card.purple::before { background: var(--accent-purple); }
+        .kpi-card.amber::before { background: var(--accent-amber); }
+
+        .kpi-label {
+            font-size: 0.71rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-secondary);
+        }
+
+        .kpi-value {
+            font-family: var(--font-mono);
+            font-size: 1.58rem;
+            font-weight: 800;
+            color: var(--text-primary);
+            margin: 6px 0 4px 0;
+        }
+
+        .kpi-sub {
+            font-size: 0.74rem;
+            color: var(--accent-cyan);
+            font-family: var(--font-mono);
+        }
+
+        .kpi-card.emerald .kpi-sub { color: var(--accent-green); }
+        .kpi-card.purple .kpi-sub { color: #d8b4fe; }
+        [data-theme="light"] .kpi-card.purple .kpi-sub { color: #7e22ce; }
+        .kpi-card.amber .kpi-sub { color: var(--accent-amber); }
+
+        /* Package & Platform Feature Cards */
+        .pkg-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            margin: 28px 0 36px 0;
+            font-family: var(--font-sans);
+        }
+
+        .pillar-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 18px;
+            margin: 26px 0 36px 0;
+            font-family: var(--font-sans);
+        }
+
+        @media (max-width: 860px) {
+            .pkg-grid, .pillar-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .pkg-card, .pillar-card {
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            padding: 22px 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .pkg-card.fast, .pillar-card.cyan {
+            border-top: 4px solid var(--accent-cyan);
+        }
+
+        .pkg-card.q4k, .pillar-card.emerald {
+            border-top: 4px solid var(--accent-green);
+        }
+
+        .pillar-card.purple {
+            border-top: 4px solid var(--accent-purple);
+        }
+
+        .pillar-card.amber {
+            border-top: 4px solid var(--accent-amber);
+        }
+
+        .pkg-title {
+            font-size: 1.12rem;
+            font-weight: 800;
+            color: var(--text-primary);
+            line-height: 1.3;
+        }
+
+        .pkg-repo {
+            font-family: var(--font-mono);
+            font-size: 0.79rem;
+            color: var(--accent-cyan);
+            text-decoration: none;
+            word-break: break-all;
+        }
+
+        .pkg-card.q4k .pkg-repo {
+            color: var(--accent-green);
+        }
+
+        .pkg-list {
+            margin: 4px 0 4px 18px;
+            font-size: 0.9rem;
+            line-height: 1.58;
+            color: var(--text-primary);
+        }
+
+        .pkg-list li {
+            margin-bottom: 7px;
+        }
+
+        /* Headings & Paragraphs */
+        h2 {
+            font-family: var(--font-sans);
+            font-size: 1.7rem;
+            font-weight: 800;
+            letter-spacing: -0.02em;
+            color: var(--text-primary);
+            margin: 54px 0 18px 0;
+            line-height: 1.28;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        h2::before {
+            content: "";
+            display: inline-block;
+            width: 5px;
+            height: 1.15em;
+            background: linear-gradient(180deg, var(--accent-cyan), var(--accent-purple));
+            border-radius: 3px;
+            flex-shrink: 0;
+        }
+
+        h3 {
+            font-family: var(--font-sans);
+            font-size: 1.28rem;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin: 30px 0 12px 0;
+        }
+
+        p {
+            margin-bottom: 20px;
+            color: var(--text-primary);
+        }
+
+        ul, ol {
+            margin: 0 0 22px 24px;
+        }
+
+        li {
+            margin-bottom: 9px;
+        }
+
+        strong {
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+
+        code {
+            font-family: var(--font-mono);
+            font-size: 0.84em;
+            background: rgba(56, 189, 248, 0.12);
+            color: var(--accent-cyan);
+            padding: 2px 6px;
+            border-radius: 5px;
+        }
+
+        blockquote {
+            font-family: var(--font-sans);
+            font-size: 1.04rem;
+            background: var(--surface-card);
+            border-left: 4px solid var(--accent-purple);
+            padding: 20px 24px;
+            border-radius: 0 var(--radius-md) var(--radius-md) 0;
+            margin: 28px 0;
+            color: var(--text-primary);
+        }
+
+        /* Tables */
+        .table-wrapper {
+            overflow-x: auto;
+            margin: 24px 0 36px 0;
+            border-radius: var(--radius-md);
+            border: 1px solid var(--border);
+            background: var(--surface-card);
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-family: var(--font-sans);
+            font-size: 0.86rem;
+        }
+
+        th {
+            background: rgba(15, 23, 42, 0.88);
+            color: var(--text-secondary);
+            font-weight: 700;
+            text-transform: uppercase;
+            font-size: 0.72rem;
+            letter-spacing: 0.05em;
+            padding: 13px 14px;
+            text-align: left;
+            border-bottom: 1px solid var(--border);
+        }
+
+        [data-theme="light"] th {
+            background: #e2e8f0;
+            color: #1e293b;
+        }
+
+        td {
+            padding: 12px 14px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+            color: var(--text-primary);
+            vertical-align: top;
+        }
+
+        [data-theme="light"] td {
+            border-bottom: 1px solid #cbd5e1;
+        }
+
+        tr:last-child td {
+            border-bottom: none;
+        }
+
+        tr.highlight-row td {
+            background: rgba(56, 189, 248, 0.08);
+            font-weight: 600;
+        }
+
+        tr.highlight-green td {
+            background: rgba(34, 197, 94, 0.08);
+            font-weight: 600;
+        }
+
+        .mono-val {
+            font-family: var(--font-mono);
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        .text-cyan { color: var(--accent-cyan); }
+        .text-green { color: var(--accent-green); }
+        .text-purple { color: #c084fc; }
+        [data-theme="light"] .text-purple { color: #7e22ce; }
+        .text-amber { color: var(--accent-amber); }
+        .text-red { color: var(--accent-red); }
+
+        /* Architecture Diagram / Code Box */
+        .arch-diagram {
+            background: #060911;
+            border: 1px solid var(--border-highlight);
+            border-radius: var(--radius-md);
+            padding: 20px 24px;
+            margin: 24px 0;
+            font-family: var(--font-mono);
+            font-size: 0.81rem;
+            line-height: 1.62;
+            color: #e2e8f0;
+            overflow-x: auto;
+            white-space: pre;
+        }
+
+        /* Visual Bar Chart Card */
+        .chart-card {
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            padding: 24px;
+            margin: 28px 0;
+            font-family: var(--font-sans);
+        }
+
+        .chart-card-title {
+            font-size: 0.94rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--accent-cyan);
+            margin-bottom: 18px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .bar-row {
+            margin-bottom: 15px;
+        }
+
+        .bar-label {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.84rem;
+            margin-bottom: 6px;
+            gap: 12px;
+        }
+
+        .bar-track {
+            height: 20px;
+            background: rgba(255, 255, 255, 0.06);
+            border-radius: 10px;
+            overflow: hidden;
+        }
+
+        [data-theme="light"] .bar-track {
+            background: #cbd5e1;
+        }
+
+        .bar-fill {
+            height: 100%;
+            border-radius: 10px;
+        }
+
+        .bar-cyan { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+        .bar-emerald { background: linear-gradient(90deg, #059669, #34d399); }
+        .bar-purple { background: linear-gradient(90deg, #7c3aed, #c084fc); }
+        .bar-amber { background: linear-gradient(90deg, #d97706, #fbbf24); }
+        .bar-blue { background: linear-gradient(90deg, #2563eb, #60a5fa); }
+        .bar-red { background: linear-gradient(90deg, #dc2626, #f87171); }
+
+        /* LinkedIn Post Hub Section */
+        .linkedin-hub {
+            margin-top: 64px;
+            padding-top: 40px;
+            border-top: 2px solid var(--border);
+            font-family: var(--font-sans);
+        }
+
+        .hub-grid {
+            display: grid;
+            grid-template-columns: 1fr 420px;
+            gap: 24px;
+            margin-top: 22px;
+            align-items: start;
+        }
+
+        @media (max-width: 920px) {
+            .hub-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .post-editor-box {
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            padding: 22px;
+        }
+
+        .post-text-area {
+            font-family: var(--font-sans);
+            font-size: 0.89rem;
+            line-height: 1.62;
+            color: var(--text-primary);
+            white-space: pre-wrap;
+            background: rgba(8, 12, 20, 0.6);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 18px;
+            max-height: 600px;
+            overflow-y: auto;
+            outline: none;
+        }
+
+        .post-text-area:focus {
+            border-color: var(--accent-cyan);
+        }
+
+        [data-theme="light"] .post-text-area {
+            background: #ffffff;
+        }
+
+        .char-badge {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            padding: 4px 10px;
+            border-radius: 14px;
+            background: rgba(34, 197, 94, 0.14);
+            color: var(--accent-green);
+            border: 1px solid rgba(34, 197, 94, 0.35);
+        }
+
+        .linkedin-mockup {
+            background: #1b1f23;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+            overflow: hidden;
+            color: #e6edf3;
+        }
+
+        .linkedin-header {
+            padding: 14px 16px;
+            display: flex;
+            gap: 12px;
+            align-items: center;
+            border-bottom: 1px solid #282e33;
+        }
+
+        .linkedin-content {
+            padding: 16px;
+            font-size: 0.84rem;
+            line-height: 1.56;
+            max-height: 520px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+        }
+
+        .linkedin-footer {
+            padding: 10px 16px;
+            border-top: 1px solid #282e33;
+            display: flex;
+            justify-content: space-around;
+            color: #8c98a4;
+            font-size: 0.8rem;
+            font-weight: 600;
+        }
+
+        .toast {
+            position: fixed;
+            bottom: 28px;
+            right: 28px;
+            background: #10b981;
+            color: #ffffff;
+            font-family: var(--font-sans);
+            font-size: 0.9rem;
+            font-weight: 700;
+            padding: 12px 22px;
+            border-radius: 10px;
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+            transform: translateY(100px);
+            opacity: 0;
+            transition: all 0.3s ease;
+            z-index: 999;
+        }
+
+        .toast.show {
+            transform: translateY(0);
+            opacity: 1;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Top Navigation Bar -->
+    <nav class="top-nav">
+        <a href="https://github.com/tinobruno/MinnieTheMoEcher" class="nav-brand" target="_blank">
+            <span class="badge">Minnie v2.09</span>
+            <span>Official Qwen4-35B-A3B (80.1 tok/s vs. PolyStrata) &amp; C++ Agentic Studio</span>
+        </a>
+        <div class="nav-actions">
+            <a href="https://github.com/tinobruno/MinnieTheMoEcher/blob/models/qwen4/Articles/ARTICLE_MINNIE_VS_POLYSTRATA_QWEN4_35B.md" class="nav-btn" target="_blank">📄 GitHub Markdown</a>
+            <a href="https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-16g" class="nav-btn emerald" target="_blank">🤗 HF 16G All-VRAM (80.1 t/s)</a>
+            <a href="https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-q4k" class="nav-btn purple" target="_blank">🤗 HF Q4_K Hybrid/24G</a>
+            <button class="nav-btn primary" onclick="copyLinkedInFeedPost()">💼 Copy LinkedIn Post</button>
+            <button class="nav-btn" onclick="toggleTheme()">🌓 Theme</button>
+        </div>
+    </nav>
+
+    <!-- Main Article Container -->
+    <article class="article-container" id="fullArticleBody">
+
+        <img src="../graphics/qwen4_minnie_linkedin_cover.jpg" alt="MinnieTheMoEcher v2.09 × Qwen4-35B-A3B — 80.1 tok/s on 16GB GPU &amp; Pure C++ Agentic Studio" class="hero-banner">
+
+        <div class="article-meta-tags">
+            <span class="tag-pill cyan">Official Qwen4-35B-A3B</span>
+            <span class="tag-pill emerald">80.12 tok/s • +60.2% vs. PolyStrata</span>
+            <span class="tag-pill">Pure C++ Agentic Studio + WebGL2</span>
+            <span class="tag-pill amber">Hardened Runtime Security &amp; Audit V2</span>
+        </div>
+
+        <h1 class="article-title">
+            MinnieTheMoEcher v2.09: Official Qwen4-35B-A3B at 80.1 tok/s (+60% vs. PolyStrata) &amp; the Zero-Dependency C++ Agentic Studio
+        </h1>
+
+        <p class="article-subtitle">
+            How we built a 100% first-party GPU <code>imatrix</code> quantization pipeline and bare-metal Blackwell <code>sm_120a</code> engine directly from Alibaba's official 105.8 GiB BF16 <code>safetensors</code>—plus a deep dive into our redesigned Studio Web UI, internal WebGL2 GPU debugger, pure in-process C++ agentic loop, and defense-in-depth runtime security.
+        </p>
+
+        <div class="author-box">
+            <div class="author-left">
+                <div class="author-avatar">TB</div>
+                <div>
+                    <div class="author-name">Tino Bruno</div>
+                    <div class="author-title">AI Architect &amp; High-Performance Compute Engineer • Author of MinnieTheMoEcher</div>
+                </div>
+            </div>
+            <div class="reading-time">11 MIN READ • QWEN4 CUDA SASS, STUDIO UI, C++ AGENCY &amp; SECURITY</div>
+        </div>
+
+        <!-- Hero KPI Summary Cards -->
+        <div class="hero-kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-label">Minnie 16g_fast (All-VRAM)</div>
+                <div class="kpi-value">80.12 tok/s</div>
+                <div class="kpi-sub">+60.2% vs PolyStrata (50.0 t/s)</div>
+            </div>
+            <div class="kpi-card emerald">
+                <div class="kpi-label">Blackwell Prefill Speed</div>
+                <div class="kpi-value">1,085.5 t/s</div>
+                <div class="kpi-sub">+11.1% vs PolyStrata (976.7 t/s)</div>
+            </div>
+            <div class="kpi-card purple">
+                <div class="kpi-label">Minnie 16g_q4k (4.5-Bit)</div>
+                <div class="kpi-value">58.84 tok/s</div>
+                <div class="kpi-sub">+17.7% vs PolyStrata • 92.0% MTP</div>
+            </div>
+            <div class="kpi-card amber">
+                <div class="kpi-label">Pure C++ Agentic Loop</div>
+                <div class="kpi-value">0 CLI Deps</div>
+                <div class="kpi-sub">~250ms V8 + WebGL2 Self-Heal</div>
+            </div>
+        </div>
+
+        <p>
+            <strong>Executive Summary:</strong> With the arrival of Alibaba's official <strong><a href="https://huggingface.co/Qwen/Qwen4-35B-A3B" target="_blank" style="color: var(--accent-cyan);"><code>Qwen/Qwen4-35B-A3B</code></a></strong> (<code>105.84 GiB</code> BF16 <code>safetensors</code> — uniting Gated DeltaNet, Query-Sparse Attention, 4-stream Gated Residual Hyper-Connections, a <code>21.5 GiB</code> Layer-2 Per-Layer N-Gram Embedding table, 3D Interleaved M-RoPE Vision, and a native 1-layer <strong>NextN Multi-Token Prediction</strong> drafter), we engineered a dedicated <code>qwen4</code> bare-metal module and <strong>100% first-party GPU <code>imatrix</code> quantizer</strong> inside <strong>MinnieTheMoEcher v2.09 (<code>moecher.exe</code>)</strong>—with zero Unsloth or third-party GGUF dependencies.
+        </p>
+
+        <p>
+            On a mainstream consumer Windows 11 PC (<strong>NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7 + 32 GB DDR5 RAM</strong>), our two newly published Hugging Face packages claim #1 and #2 across every local runtime tested—beating <strong>PolyStrata <code>v0.1.33</code></strong> by <strong>+60.2% in decode</strong> and <strong>+11.1% in prefill</strong> in All-VRAM mode (<code>80.12 tok/s</code> / <code>1,085.49 tok/s</code>), and still beating PolyStrata by <strong>+17.7%</strong> even when running near-lossless 4.5-bit <code>Q4_K</code> weights in 3-Tier Hybrid mode (<code>58.84 tok/s</code>).
+        </p>
+
+        <p>
+            Just as importantly, token speed is only half the story. Alongside <code>qwen4</code>, <strong>MinnieTheMoEcher v2.09</strong> transforms the single self-contained <code>moecher.exe</code> binary into a complete <strong>Zero-Dependency C++ Agentic &amp; Creative Studio</strong>—introducing a restyled 3-column Dark/Light Web UI with live SSE KV telemetry, an internal <strong>WebGL1/WebGL2 GPU diagnostic console</strong> with <code>1:1</code> line-accurate click-to-editor jumping and <code>Ctrl+F</code>/<code>Ctrl+H</code> Search &amp; Replace, <strong>pure in-process C++17 workspace tools</strong> with automatic <code>~250 ms</code> Chrome V8 + WebGL2 closed-loop self-healing, seamless <code>100%</code>-KV prefix auto-continuation, and six layers of defense-in-depth security hardening.
+        </p>
+
+        <h2>1. Head-to-Head Inference Scorecard: Minnie vs. PolyStrata (<code>v0.1.33</code>) &amp; Local Runtimes</h2>
+
+        <p>
+            Every engine was evaluated on the exact same consumer workstation (<strong>NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7, Blackwell <code>sm_120a</code>, + 32 GB DDR5 RAM on Windows 11</strong>) across long-context prompt ingestion (<code>~1,589</code> tokens) and deterministic multi-step reasoning and code generation (<code>temp = 0.0</code> greedy):
+        </p>
+
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Rank</th>
+                        <th>Engine &amp; Model Package</th>
+                        <th>Decode Speed</th>
+                        <th>Prefill (~1.6K tok)</th>
+                        <th>NextN MTP</th>
+                        <th>Expert &amp; PLE Memory Architecture</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr class="highlight-row">
+                        <td class="mono-val text-cyan">🥇 1</td>
+                        <td><strong>MinnieTheMoEcher <code>16g_fast</code></strong><br><span style="font-size: 0.78rem; color: var(--text-secondary);">1st-Party <code>imatrix</code> <code>IQ3_XXS</code>/<code>IQ2_XS</code></span></td>
+                        <td class="mono-val text-cyan">80.12 tok/s</td>
+                        <td class="mono-val text-cyan">1,085.49 tok/s</td>
+                        <td><strong class="text-green">90.3% accept</strong></td>
+                        <td><strong>100% (10,496/10,496) L1 VRAM</strong> • 0 MiB VRAM PLE (OS Standby Cache)</td>
+                    </tr>
+                    <tr class="highlight-green">
+                        <td class="mono-val text-green">🥈 2</td>
+                        <td><strong>MinnieTheMoEcher <code>16g_q4k</code></strong><br><span style="font-size: 0.78rem; color: var(--text-secondary);">1st-Party 4.5-bit <code>Q4_K</code> (16GB Hybrid / 24GB VRAM)</span></td>
+                        <td class="mono-val text-green">58.84 tok/s</td>
+                        <td class="mono-val text-green">745.95 tok/s</td>
+                        <td><strong class="text-green">92.0% accept</strong></td>
+                        <td><strong>54.4% Hot L1 + LRU + Pinned RAM + AVX2</strong> (100% VRAM on &gt;=24GB)</td>
+                    </tr>
+                    <tr>
+                        <td class="mono-val text-purple">🥉 3</td>
+                        <td><strong>PolyStrata <code>v0.1.33</code> (<code>strata-poly</code>)</strong></td>
+                        <td class="mono-val text-purple">50.00 tok/s</td>
+                        <td class="mono-val">976.70 tok/s</td>
+                        <td>Yes (<code>.strata</code>)</td>
+                        <td>Tiered <code>.strata</code> VRAM/RAM pack</td>
+                    </tr>
+                    <tr>
+                        <td class="mono-val">4</td>
+                        <td><strong><code>llama.cpp</code> (<code>b8672+</code>, <code>-ot</code> MoE Offload)</strong></td>
+                        <td class="mono-val text-amber">~28.0 tok/s</td>
+                        <td class="mono-val">~380.0 tok/s</td>
+                        <td><span class="text-amber">No (M=1 only)</span></td>
+                        <td>Partial MoE offload; monolithic GGUF PLE competes for RAM/VRAM</td>
+                    </tr>
+                    <tr>
+                        <td class="mono-val">5</td>
+                        <td><strong>Prior Gen: Minnie (<code>Qwen 3.8 Flash-Next</code>)</strong></td>
+                        <td class="mono-val">20.74 tok/s</td>
+                        <td class="mono-val">27.31 tok/s</td>
+                        <td><span class="text-muted">None in model</span></td>
+                        <td>23.42 GiB Hybrid Experts + 26.82 GiB GGUF Shard 2 PLE (3rd-party IQ1_M)</td>
+                    </tr>
+                    <tr>
+                        <td class="mono-val text-red">6</td>
+                        <td><strong><code>vLLM</code> / <code>SGLang</code> (Windows WSL2 Offload)</strong></td>
+                        <td class="mono-val text-red">~9.0 tok/s</td>
+                        <td class="mono-val text-red">Swap / PCIe Bound</td>
+                        <td>Disabled / Partial</td>
+                        <td>105.8 GiB BF16 / FP8 exceeds 16 GB VRAM + WSL2 50% RAM ceiling</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <!-- Visual Comparison Bars -->
+        <div class="chart-card">
+            <div class="chart-card-title">
+                <span>Decode &amp; Prefill Throughput Comparison</span>
+                <span style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-secondary);">RTX 5060 Ti 16 GB GDDR7 + 32 GB DDR5 • Windows 11</span>
+            </div>
+
+            <div class="bar-row">
+                <div class="bar-label">
+                    <span><strong>🥇 MinnieTheMoEcher — Qwen4-35B-A3B 16g_fast (100% All-VRAM imatrix IQ3_XXS/IQ2_XS + NextN MTP)</strong></span>
+                    <span class="mono-val text-cyan">80.12 tok/s • 1,085.5 t/s prefill</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-cyan" style="width: 100%;"></div></div>
+            </div>
+
+            <div class="bar-row">
+                <div class="bar-label">
+                    <span><strong>🥈 MinnieTheMoEcher — Qwen4-35B-A3B 16g_q4k (4.5-bit Q4_K 3-Tier Hybrid + NextN MTP)</strong></span>
+                    <span class="mono-val text-green">58.84 tok/s • 746.0 t/s prefill</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-emerald" style="width: 73.4%;"></div></div>
+            </div>
+
+            <div class="bar-row">
+                <div class="bar-label">
+                    <span><strong>🥉 PolyStrata v0.1.33 — Qwen4-35B-A3B (.strata Tiered Pack + MTP)</strong></span>
+                    <span class="mono-val text-purple">50.00 tok/s • 976.7 t/s prefill</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-purple" style="width: 62.4%;"></div></div>
+            </div>
+
+            <div class="bar-row">
+                <div class="bar-label">
+                    <span><strong>4. llama.cpp (b8672+) — Qwen4-35B-A3B GGUF (-ot MoE Offload, No NextN MTP)</strong></span>
+                    <span class="mono-val text-amber">~28.0 tok/s • ~380 t/s prefill</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-amber" style="width: 34.9%;"></div></div>
+            </div>
+
+            <div class="bar-row">
+                <div class="bar-label">
+                    <span><strong>5. Prior Gen: MinnieTheMoEcher — Qwen 3.8 Flash-Next (54.4 GiB 3rd-Party GSQ-IQ1_M, No MTP)</strong></span>
+                    <span class="mono-val" style="color: #60a5fa;">20.74 tok/s • 27.3 t/s prefill</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-blue" style="width: 25.9%;"></div></div>
+            </div>
+
+            <div class="bar-row" style="margin-bottom: 0;">
+                <div class="bar-label">
+                    <span><strong>6. vLLM / SGLang (Windows 11 WSL2 — 16 GB VRAM + 32 GB RAM Server Offload)</strong></span>
+                    <span class="mono-val text-red">~9.0 tok/s • OOM / Swap Thrash</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-red" style="width: 11.2%;"></div></div>
+            </div>
+        </div>
+
+        <p>
+            <strong>Why Both Minnie Packages Beat PolyStrata on the Same 16 GB GPU:</strong> PolyStrata <code>v0.1.33</code> already outperforms generic GGUF executors by combining tiered <code>.strata</code> weights with NextN speculative decoding (<code>50.00 tok/s</code>). Minnie pulls ahead in both configurations because <code>ple_ngram.bin</code> (<code>10.73 GiB</code>) consumes <strong><code>0 MiB</code> of GPU VRAM</strong>, freeing the entire 16 GB GDDR7 budget for active compute: in <code>16g_fast</code>, <strong>100% of all <code>10,496</code> experts stay resident in VRAM</strong> with zero host syncs (<code>80.12 tok/s</code>, <strong>+60.2%</strong>); and in <code>16g_q4k</code>, Minnie's 3-Tier Hot L1 VRAM + Dynamic LRU + Pinned RAM + Lock-Free AVX2 engine still hits <strong><code>58.84 tok/s</code> (+17.7%)</strong> at uniform 4.5-bit <code>Q4_K</code> precision.
+        </p>
+
+        <h2>2. What Changed From <code>Qwen 3.8 Flash-Next</code> to Official <code>Qwen4-35B-A3B</code>?</h2>
+
+        <p>
+            Compared to our earlier <strong><code>Qwen 3.8 Flash-Next</code></strong> (<code>qwen4exp</code>) benchmark on this exact PC (<code>20.74 tok/s</code> decode / <code>27.31 tok/s</code> prefill), official <strong><code>Qwen4-35B-A3B</code></strong> (<code>qwen4</code>) delivers a <strong><code>3.86×</code> decode speedup</strong> and a <strong><code>39.7×</code> prefill speedup</strong> while operating at much higher bit precision (<code>IQ3_XXS</code>/<code>IQ2_XS</code> and <code>Q4_K</code> vs. <code>1.5-bit</code> <code>IQ1_M</code>):
+        </p>
+
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Subsystem</th>
+                        <th>Qwen 3.8 Flash-Next (<code>qwen4exp</code>)</th>
+                        <th>Official Alibaba Qwen4-35B-A3B (<code>qwen4</code>)</th>
+                        <th>Why It Matters on 16 GB GPUs</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>1. Source Weights &amp; Format</strong></td>
+                        <td>3rd-party community <code>GSQ-RCO-IQ1_M</code> GGUF (<code>54.40 GiB</code> across 2 shards)</td>
+                        <td><strong>Official <code>Qwen/Qwen4-35B-A3B</code> (<code>105.84 GiB</code> BF16 <code>safetensors</code>)</strong> quantized <strong>100% first-party</strong> into Minnie Native v2</td>
+                        <td>Zero external GGUF dependencies; surgical per-layer <code>imatrix</code> calibration with full <code>Q8_0</code>/<code>BF16</code> trunk retention</td>
+                    </tr>
+                    <tr>
+                        <td><strong>2. Hybrid Trunk Geometry</strong></td>
+                        <td><code>48</code> layers (<code>36</code> GDN + <code>12</code> Attn), <code>hidden = 2560</code>, <code>256</code> experts (<code>top_k = 10</code>)</td>
+                        <td><strong><code>40</code> trunk layers (<code>30</code> GDN + <code>10</code> QSA, <code>3:1</code> ratio)</strong>, <code>hidden = 2048</code>, 4-stream HC (<code>lowrank = 256</code>), <code>256</code> experts (<code>top_k = 8</code> + sigmoid shared expert)</td>
+                        <td><code>20%</code> fewer routed expert calls per layer across 40 tighter layers, allowing all <code>10,496</code> experts to fit in 16 GB VRAM!</td>
+                    </tr>
+                    <tr class="highlight-row">
+                        <td><strong>3. Native Speculative Drafter</strong></td>
+                        <td><span class="text-amber">None (<code>M = 1</code> autoregressive only)</span></td>
+                        <td><strong class="text-cyan">Native <code>blk.40</code> NextN Multi-Token Prediction (MTP)</strong> (QSA + 256-expert MoE + Fusion)</td>
+                        <td><strong><code>90.3% – 92.0%</code> draft acceptance</strong> — verifies <code>M = 2</code> tokens per trunk pass, nearly doubling effective tok/s!</td>
+                    </tr>
+                    <tr>
+                        <td><strong>4. Per-Layer N-Gram Embedding (PLE)</strong></td>
+                        <td><code>320M</code>-row single-order GGUF shard (<code>26.82 GiB</code>)</td>
+                        <td><strong>Layer-2 16-Head 2-Gram &amp; 3-Gram PLE</strong> (<code>160M</code> rows, boundary-safe hashing + dilated causal <code>conv1d</code>, <strong><code>10.73 GiB</code> <code>IQ4_NL</code></strong>)</td>
+                        <td><strong><code>2.5×</code> smaller</strong>, mapped at <strong><code>0 MiB</code> GPU VRAM</strong> and pre-warmed into Windows' OS Standby Cache (<code>0 B</code> private RAM!)</td>
+                    </tr>
+                    <tr>
+                        <td><strong>5. Attention &amp; Long Context</strong></td>
+                        <td>Early sparse attention (<code>256K</code> ctx)</td>
+                        <td><strong>Query-Sparse Attention (QSA)</strong> (<code>16</code> Q / <code>2</code> KV, <code>head_dim = 256</code>) + <strong>4× Compressed Top-K Indexer</strong> (<code>budget = 2,048</code> up to <code>1M</code> ctx) + <strong>3D Interleaved M-RoPE (<code>[11, 11, 10]</code>)</strong></td>
+                        <td>Sub-quadratic long-context prefill + unified 3D text &amp; spatial image coordinates (<code>mrope_delta</code>)</td>
+                    </tr>
+                    <tr>
+                        <td><strong>6. Multimodal Vision</strong></td>
+                        <td>External <code>mmproj</code> GGUF (<code>865.5 MB</code>)</td>
+                        <td><strong>Native 27-Block BF16 Vision Tower (<code>vision.bin</code>, <code>851.8 MiB</code>)</strong> (<code>patch = 16</code>, <code>2×2</code> spatial merger)</td>
+                        <td>Lazy-loaded into VRAM <em>only</em> during image prefill and immediately freed (<strong><code>0 MiB</code> VRAM overhead during text decode</strong>)</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <h3>Why First-Party Quantization &amp; Minnie Native Format v2 Beat Monolithic GGUFs</h3>
+        <p>
+            Rather than relying on Unsloth or community GGUF conversions, we built <code>scripts/quantize_qwen4.py</code> to ingest Alibaba's 105.84 GiB BF16 <code>safetensors</code> directly and partition the model into hardware-aligned binary tiers:
+        </p>
+        <ul>
+            <li><strong><code>resident.bin</code> (<code>3.20 GiB</code>):</strong> Keeps sensitive GDN state-recurrence weights (<code>A_log</code>, <code>dt_bias</code>, <code>conv1d</code>), 4-stream Hyper-Connection dynamic gates (<code>F32</code>/<code>BF16</code>), QSA/Shared-Expert projections (<code>Q8_0</code>), and the <code>248,320</code>-vocab <code>lm_head</code> (<code>Q8_0</code>) permanently in GDDR7 VRAM with near-BF16 fidelity.</li>
+            <li><strong><code>ple_ngram.bin</code> (<code>10.73 GiB</code>):</strong> Isolates all <code>160M</code> rows of 2-gram and 3-gram embeddings (<code>IQ4_NL</code>) outside CUDA memory so <strong>zero bytes of GPU VRAM or WDDM pinned memory are ever consumed by sparse N-gram tables</strong>.</li>
+            <li><strong><code>vision.bin</code> (<code>851.8 MiB</code>):</strong> Isolates the 27-block BF16 Vision Transformer for on-demand lazy streaming during multimodal turns.</li>
+        </ul>
+
+        <h2>3. Two Newly Published Hugging Face Packages: Which Should You Choose?</h2>
+
+        <p>
+            Both first-party packages share identical <code>resident.bin</code>, <code>ple_ngram.bin</code>, and <code>vision.bin</code> files—differing only in the precision and VRAM footprint of <code>experts.bin</code> (<code>10,496</code> routed experts across 40 trunk layers + 1 NextN MTP layer):
+        </p>
+
+        <div class="pkg-grid">
+            <div class="pkg-card fast">
+                <div class="tag-pill cyan" style="align-self: flex-start;">Recommended for 16 GB GPUs • Max Speed</div>
+                <div class="pkg-title">1. Qwen4-35B-A3B <code>16g_fast</code> (All-VRAM)</div>
+                <a href="https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-16g" target="_blank" class="pkg-repo">huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-16g</a>
+                <ul class="pkg-list">
+                    <li><strong>Expert Pack (<code>10.04 GiB</code>):</strong> 2-pass activation <code>imatrix</code>-calibrated <code>IQ3_XXS</code> (<code>3.06 bpw</code>) on layers <code>0..23</code> + NextN MTP <code>blk.40</code>, and <code>IQ2_XS</code> (<code>2.31 bpw</code>) on deep layers <code>24..39</code>.</li>
+                    <li><strong>100% Zero-Sync L1 VRAM:</strong> Fits all <code>10,496 / 10,496</code> experts + <code>3.20 GiB</code> trunk inside 16 GB GDDR7 VRAM—<strong>zero PCIe expert transfers and 0% CPU load</strong>!</li>
+                    <li><strong>Benchmark:</strong> <strong class="text-cyan">80.12 tok/s decode</strong> (90.3% MTP) &amp; <strong class="text-cyan">1,085.49 tok/s prefill</strong>.</li>
+                </ul>
+            </div>
+
+            <div class="pkg-card q4k">
+                <div class="tag-pill emerald" style="align-self: flex-start;">4.5-Bit Fidelity • 16GB Hybrid &amp; 24GB+ All-VRAM</div>
+                <div class="pkg-title">2. Qwen4-35B-A3B <code>16g_q4k</code> (4.5-Bit <code>Q4_K</code>)</div>
+                <a href="https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-q4k" target="_blank" class="pkg-repo">huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-q4k</a>
+                <ul class="pkg-list">
+                    <li><strong>Expert Pack (<code>17.30 GiB</code>):</strong> Uniform 4.5-bit <code>Q4_K</code> across all <code>10,496</code> experts (<code>0.994+</code> logit cosine similarity vs. Alibaba BF16).</li>
+                    <li><strong>On 16 GB GPUs:</strong> Uses Minnie's 3-Tier Static Hot L1 VRAM (<code>5,711</code> experts) + Dynamic LRU + Pinned RAM + Lock-Free AVX2 engine at <strong class="text-green">58.84 tok/s decode</strong> (92.0% MTP) &amp; <strong class="text-green">745.95 tok/s prefill</strong>—beating PolyStrata even at 4.5-bit!</li>
+                    <li><strong>On &gt;= 24 GB GPUs (RTX 3090 / 4090 / 5090):</strong> Automatically switches to <strong>100% Zero-Sync All-VRAM</strong> (<code>20.5 GiB</code> total VRAM)!</li>
+                </ul>
+            </div>
+        </div>
+
+        <h2>4. Bare-Metal CUDA &amp; SASS Deep Dive: How We Beat PolyStrata by +60.2%</h2>
+
+        <p>
+            Surpassing PolyStrata's <code>50.0 tok/s</code> decode and <code>976.7 tok/s</code> prefill on identical Windows 11 hardware required four surgical systems optimizations across CUDA SASS compilation, GPU-autonomous tile scheduling, NextN graph pruning, and the Windows NT memory manager:
+        </p>
+
+        <h3>1. Zero-Sync GPU-Autonomous MoE Tile Scheduling (<code>all_experts_vram_</code>)</h3>
+        <p>
+            In hybrid MoE runtimes, copying Top-K router selections back to the host via <code>cudaEventSynchronize</code> across <code>41</code> layers introduces <code>&gt; 600 µs</code> of WDDM launch bubbles per step. When all experts reside in VRAM, Minnie's <code>qf4_moe_build_tiles_all_vram_kernel</code> groups shared experts across speculative verification tokens (<code>M = 1..8</code>) directly in GPU shared memory using a lock-free bucket-linked list—dispatching cooperative <code>dp4a</code> tiles with <strong>zero host synchronization across all 41 layers</strong>.
+        </p>
+
+        <h3>2. Eliminating Hidden CUDA SASS Stack Spills (<code>STACK: 0</code> Verified via <code>cuobjdump</code>)</h3>
+        <p>
+            Inspecting compiled Blackwell <code>sm_120a</code> SASS with <code>cuobjdump -res-usage</code> uncovered a silent bottleneck: because the per-expert token count <code>n_tok</code> inside multi-token MoE tiles was a runtime loop bound, <code>nvcc</code> spilled <code>float acc[c]</code> and the 72-byte <code>Qf4MoETileTask</code> struct into <strong>160–192 bytes of local GDDR7 DRAM stack memory per thread</strong>. Caching the task descriptor once in <code>__shared__ Qf4MoETileTask s_tk</code> and templating on compile-time <code>&lt;int QUANT_TYPE, int MAX_TM&gt;</code> with <code>#pragma unroll</code> reduced local stack usage to <strong><code>0 bytes</code> across every single kernel in <code>qwen4_family_kernels.cu.obj</code></strong>:
+        </p>
+
+        <div class="arch-diagram">// Verified via `cuobjdump -res-usage qwen4_family_kernels.cu.obj` on Blackwell sm_120a:
+// Function qf4_moe_tiles_gate_up_kernel&lt;18, 2&gt;: REG: 62  STACK: 0  SHARED: 80   (IQ3_XXS, M=2 NextN Verify)
+// Function qf4_moe_tiles_gate_up_kernel&lt;16, 2&gt;: REG: 64  STACK: 0  SHARED: 80   (IQ2_XS,  M=2 NextN Verify)
+// Function qf4_moe_tiles_down_atomic_kernel&lt;18, 2&gt;: REG: 56  STACK: 0  SHARED: 80</div>
+
+        <h3>3. Tensor Core <code>M=512</code> Prefill &amp; Windows <code>PrefetchVirtualMemory</code> Standby Cache</h3>
+        <p>
+            During prompt prefill (<code>M = 512</code> chunks), Minnie dequantizes <code>Q8_0</code> trunk weights into reusable scratch VRAM and dispatches native <strong>Blackwell BF16 Tensor Core <code>cublasGemmEx</code></strong> alongside vectorized <code>128-bit uint4</code> QSA Sparse Indexer kernels—pushing prefill to <strong><code>1,085.49 tok/s</code></strong>. Meanwhile, calling Windows' <code>PrefetchVirtualMemory()</code> API at load time streams <code>ple_ngram.bin</code> (<code>10.73 GiB</code>) into the <strong>OS Standby Page Cache</strong> (<code>0 B</code> of private process commit charge!), eliminating 25,000+ synchronous 4 KB NVMe page faults on first prompt ingestion.
+        </p>
+
+        <h3>4. NextN MTP Dead-MoE Pruning (<code>skip_ffn</code>) &amp; Speculative Penalty Precision</h3>
+        <p>
+            Because <code>blk.40</code>'s output feeds directly into <code>lm_head</code>, its 256-expert MoE FFN is mathematically dead for tokens <code>[0 .. N-2]</code> during prefill and for token <code>0</code> whenever both tokens of an <code>M = 2</code> verification step are accepted! Skipping <code>mtp.layers.0.mlp</code> via <code>skip_ffn = true</code> updates <code>blk.40</code>'s QSA KV cache in <code>&lt; 90 µs</code> and trims NextN drafting latency down to just <strong><code>2.12 ms</code></strong>. We also fixed batch speculative penalty double-counting and calibrated <code>qwen4</code>'s non-thinking <code>presence_penalty</code> default to <code>0.0</code>, keeping multi-thousand-token shader and C++ generations laser-coherent.
+        </p>
+
+        <blockquote>
+            "Owning the entire stack—from ingesting Alibaba's official BF16 safetensors with our own GPU imatrix quantizer, down to verifying 0-byte SASS register spills and pre-warming Windows' Standby Page Cache—is the difference between 28 tok/s and 80.12 tok/s on the exact same 16 GB consumer GPU."
+        </blockquote>
+
+        <h2>5. Beyond Raw Speed: The Redesigned Studio Web UI, Live WebGL2 Debugger &amp; 3D Studio</h2>
+
+        <p>
+            Most local CLI inference engines stop at streaming text into a terminal—leaving you to stitch together external frontends, code editors, Chrome DevTools (<code>F12</code>), and 3D asset viewers. In <strong>MinnieTheMoEcher v2.09</strong>, the entire creative and engineering Studio UI is compiled straight into <code>moecher.exe</code>:
+        </p>
+
+        <div class="pillar-grid">
+            <div class="pillar-card cyan">
+                <div class="tag-pill cyan" style="align-self: flex-start;">Studio Shell &amp; Telemetry</div>
+                <div class="pkg-title">3-Column Dark/Light UI &amp; Live KV Monitor</div>
+                <ul class="pkg-list">
+                    <li><strong>1-Second Live SSE KV Telemetry:</strong> Real-time tracking of GDN recurrent state slots, sparse QSA KV utilization, and tok/s during prefill and decode.</li>
+                    <li><strong>Hybrid Cloud Routing:</strong> Collapsible switcher between 100% local models and Google Ultra OAuth (sandboxed <code>agy.exe</code>), Gemini AI Studio, Claude, and OpenAI.</li>
+                    <li><strong>Expressive Minnie Avatars:</strong> Dynamic inline states (<code>[[minnie:&lt;expr&gt;]]</code>) across dark and light studio themes.</li>
+                </ul>
+            </div>
+
+            <div class="pillar-card emerald">
+                <div class="tag-pill emerald" style="align-self: flex-start;">Live WebGL2 &amp; Code IDE</div>
+                <div class="pkg-title">GPU Console, 1:1 Line Jump &amp; Ctrl+F/H</div>
+                <ul class="pkg-list">
+                    <li><strong>Full WebGL1/WebGL2 Diagnostics:</strong> Captures <code>gl.getError()</code> across textures/FBOs/uniforms/draws, <code>getShaderInfoLog</code> + GLSL lines, <code>getProgramInfoLog</code>, incomplete FBO status, and CORS errors directly inside the internal Console tab.</li>
+                    <li><strong>Zero-Offset <code>1:1</code> Line Mapping:</strong> Single-line <code>about:srcdoc</code> bridge ensures Console line badges (<code>L119</code>) jump straight to the exact line in the Code Editor, alongside <strong>1-click <code>🔧 Fix Error</code></strong>.</li>
+                    <li><strong><code>📂 Open File</code> &amp; Search/Replace:</strong> Load local files into any chat and use <code>Ctrl+F</code> / <code>Ctrl+H</code> with Case, Regex, and live syntax-aligned match highlights.</li>
+                </ul>
+            </div>
+
+            <div class="pillar-card purple">
+                <div class="tag-pill" style="align-self: flex-start;">Interactive 3D Workbench</div>
+                <div class="pkg-title">3D Studio, PBR Inspector &amp; GLB/OBJ Export</div>
+                <ul class="pkg-list">
+                    <li><strong>Docked PBR &amp; Transform Inspector:</strong> Real-time roughness, metalness, emissive, transform, and scene hierarchy editing.</li>
+                    <li><strong>Geometry &amp; Texture Tools:</strong> Interactive vertex-edit and wireframe modes, built-in photo texture cropper, and UV tiling/offset controls.</li>
+                    <li><strong>Procedural + Export Pipeline:</strong> Verified non-stub Three.js generation (<code>create_3d_model</code>) with 1-click <strong>GLB</strong> and <strong>OBJ</strong> scene export.</li>
+                </ul>
+            </div>
+        </div>
+
+        <h2>6. Pure C++ Agentic Runtime: Zero CLI Bloat, Closed-Loop Browser Self-Healing &amp; Audit V2</h2>
+
+        <p>
+            Traditional coding agents shell out to external Python scripts, Node.js helpers, or POSIX utilities (<code>grep</code>, <code>sed</code>, <code>find</code>, <code>ls</code>) dozens of times per task. On Windows workstations, shell escaping quirks and missing CLI packages routinely derail autonomous runs—and violate Minnie's core principle: <strong>zero user-installed runtime dependencies</strong>.
+        </p>
+
+        <p>
+            Because <code>moecher.exe</code> <em>is</em> both the LLM engine and the agentic host, <strong>v2.09 executes core software engineering directly in-process in native C++17</strong> and closes the loop with the live browser GPU engine:
+        </p>
+
+        <div class="arch-diagram">┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│  CLOSED-LOOP PURE C++ AGENTIC &amp; LIVE BROWSER GPU VERIFICATION PIPELINE (moecher.exe)     │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│  1. Native C++17 Workspace Recon (`src/tool_exec.hpp` — 0 Shell / 0 Python Spawned!)     │
+│     • `list_directory` &amp; `search_files` (std::filesystem + regex/glob in ~0.2 ms)        │
+│     • `read_file`, `write_file`, `edit_file` (surgical exact-match patching)             │
+│                                      │                                                   │
+│                                      ▼                                                   │
+│  2. Automatic ~250 ms Chrome V8 + WebGL2 Live Preview Mount on HTML Write/Edit           │
+│     • Executes real V8 JS, compiles GLSL shaders, checks FBO completeness &amp; `gl.getError`│
+│     • Appends `[Live Browser Preview Check: PASSED]` OR exact `Line N` stack trace       │
+│       directly into the tool response so Qwen4 self-heals at ~70–80 tok/s (with MTP!)    │
+│                                      │                                                   │
+│                                      ▼                                                   │
+│  3. Long-Horizon Continuity (`100%` KV Window Guard + Anti-Thrashing Memory)             │
+│     • Protects 38 KB (8 rounds) of active working-set code from context pruning          │
+│     • Distills Session Fact Ledger &amp; resumes mid-token via `"prefix": true` completion   │
+└──────────────────────────────────────────────────────────────────────────────────────────┘</div>
+
+        <ul>
+            <li><strong>NextN MTP Active on Tool Turns (<code>~70–80 tok/s</code>):</strong> Re-enabling Qwen4's native <code>blk.40</code> speculative drafter during structured <code>&lt;tool_call&gt;</code> generation—while eliminating duplicate system tool-schema blocks—accelerates multi-file coding and surgical <code>edit_file</code> patches by over <code>+55%</code>.</li>
+            <li><strong>Autonomous Multi-Pass Security Audit Engine V2 (<code>src/audit_v2.cpp</code>):</strong> Automatically clones target Git URLs and branches, runs C++/CUDA/Web polyglot reconnaissance with strict sibling-repository isolation, and enforces a deterministic <strong>pre-report citation &amp; verbatim-snippet verification gate</strong> so hallucinated file paths or line numbers never reach the final audit report.</li>
+        </ul>
+
+        <h2>7. Defense-in-Depth Runtime &amp; Application Security</h2>
+
+        <p>
+            Giving an 80 tok/s local model agency over files, network fetches, and optional host builds requires enterprise-grade isolation. In commits <code>28be80e</code> and <code>3a42a59</code>, we hardened every boundary of <code>moecher.exe</code>:
+        </p>
+
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Security Layer</th>
+                        <th>Enforcement Mechanism Inside <code>moecher.exe</code></th>
+                        <th>Threat Mitigated</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr class="highlight-row">
+                        <td><strong>1. Startup Capability Gates + Logits Masking</strong></td>
+                        <td><code>--tools</code>, <code>--allow-file-write</code>, and <code>--allow-host-exec</code> are <strong>off by default</strong> at CLI startup and immutable from the UI/API; <code>disallow_tool_calls_</code> masks <code>&lt;tool_call&gt;</code> tokens directly at the CUDA sampler when disabled.</td>
+                        <td>Prevents UI privilege escalation and eliminates hallucinated raw tool markup in safe chat mode.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>2. Canonical Workspace Confinement</strong></td>
+                        <td>All file operations resolve via <code>std::filesystem::weakly_canonical</code> against <code>--workspace</code>; out-of-workspace paths pause execution behind an interactive UI authorization modal.</td>
+                        <td>Blocks <code>../</code> traversal, symlink escapes, and silent reads/writes outside the project root.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>3. CSRF &amp; Anti-Drive-By Browser Gate</strong></td>
+                        <td>Per-instance <code>X-Moecher-CSRF</code> token + strict <code>Origin</code> and <code>Sec-Fetch-Site</code> (<code>cross-site</code> &rarr; <code>403</code>) validation on state-changing routes.</td>
+                        <td>Stops malicious third-party websites open in your browser from invoking <code>localhost:8001</code>.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>4. Constant-Time LAN Authentication</strong></td>
+                        <td>Constant-time byte comparison for <code>Authorization: Bearer</code> / <code>X-API-Key</code> when serving over LAN (<code>--host 0.0.0.0</code>).</td>
+                        <td>Eliminates timing side-channel attacks on API credentials.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>5. SSRF &amp; Media Intent Isolation</strong></td>
+                        <td><code>fetch_url</code> and <code>/api/proxy</code> block loopback, RFC1918 private, and cloud link-local IPs (<code>127/8</code>, <code>10/8</code>, <code>169.254/16</code>, <code>::1</code>, <code>fe80::/10</code>); strict <code>\b...\b</code> word-boundary regex guards media embeds.</td>
+                        <td>Prevents Server-Side Request Forgery against internal services and false-positive media hijacks.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>6. MCP Environment Secret Redaction</strong></td>
+                        <td>Automatically masks <code>*KEY*</code>, <code>*TOKEN*</code>, <code>*SECRET*</code>, and <code>*PASSWORD*</code> env vars in <code>/api/mcp</code> status payloads and logs.</td>
+                        <td>Prevents accidental credential leakage in UI diagnostics or shared transcripts.</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <h2>8. Try Qwen4-35B-A3B &amp; the Pure-C++ Agentic Studio Today</h2>
+
+        <div class="arch-diagram"># 1. Download your preferred First-Party Qwen4-35B-A3B package:
+#    Option A — 16g_fast: 80.12 tok/s Decode &amp; 1,085.5 tok/s Prefill (100% All-VRAM on 16 GB GPUs)
+python scripts/download_model.py --model qwen4_16g
+
+#    Option B — 16g_q4k: 58.84 tok/s on 16 GB Hybrid / 100% All-VRAM on &gt;= 24 GB GPUs (4.5-bit Q4_K)
+python scripts/download_model.py --model qwen4_q4
+
+# 2A. Launch in Safe Conversational &amp; Creative Mode (Default-Deny Sandbox):
+.\moecher.exe -m models/qwen4_35b_a3b_16g/moecher_manifest.json --port 8001
+
+# 2B. Launch in Full Pure-C++ Agentic Coding &amp; Live WebGL2 Self-Healing Mode (Zero Shell Needed!):
+.\moecher.exe -m models/qwen4_35b_a3b_16g/moecher_manifest.json --port 8001 `
+  --agentic-mode --tools --allow-file-write --workspace E:\my_project</div>
+
+        <!-- Author Social Sharing Drawer (Open by default for immediate 1-click LinkedIn publishing) -->
+        <details open class="linkedin-hub" style="cursor: pointer;">
+            <summary style="font-weight: 700; font-size: 1.02rem; color: var(--accent-cyan);">📤 Ready-to-Publish LinkedIn Feed Post &amp; Live Card Preview (1-Click Unicode-Bold Copy)</summary>
+
+            <div class="hub-grid">
+                <div class="post-editor-box">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px;">
+                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                            <span style="font-weight: 700; font-size: 0.95rem;">📄 LinkedIn Feed Post (Editable)</span>
+                            <span class="char-badge" id="linkedinCharCount">0 / 3,000 chars</span>
+                        </div>
+                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                            <a href="../graphics/qwen4_minnie_linkedin_cover.jpg" download="qwen4_minnie_linkedin_cover.jpg" class="nav-btn">🖼️ Save Cover</a>
+                            <button class="nav-btn" onclick="copyPlainPost()">Copy Plain</button>
+                            <button class="nav-btn primary" onclick="copyLinkedInFeedPost()">⚡ Copy 1-Click for LinkedIn</button>
+                        </div>
+                    </div>
+                    <div class="post-text-area" id="linkedinPostRaw" contenteditable="true" spellcheck="false">Can a *16 GB consumer GPU* on Windows 11 run Alibaba's official *Qwen4-35B-A3B* at *80+ tok/s*—beat *PolyStrata* by *+60.2%*—AND power a self-healing WebGL2/3D Agentic Studio inside one zero-dependency C++ binary?
+
+Today we're releasing *MinnieTheMoEcher v2.09*: a bare-metal *qwen4* CUDA engine, *two 1st-party Hugging Face packages* (quantized directly from Alibaba's 105.8 GiB BF16 safetensors—0 Unsloth or 3rd-party GGUFs), plus major upgrades across UI, C++ agency &amp; security!
+
+📊 *WINDOWS 11 SCORECARD (RTX 5060 Ti 16GB + 32GB DDR5)*
+🥇 *Minnie 16g_fast (100% All-VRAM imatrix IQ3_XXS/IQ2_XS):*
+• *80.12 tok/s* decode | *1,085.5 tok/s* prefill | 90.3% MTP (+60.2% decode &amp; +11.1% prefill vs PolyStrata!)
+🥈 *Minnie 16g_q4k (4.5-bit Q4_K Hybrid / 24GB+ VRAM):*
+• *58.84 tok/s* decode | *746.0 tok/s* prefill | 92.0% MTP (+17.7% vs PolyStrata even at 4.5-bit!)
+🥉 *PolyStrata v0.1.33 (.strata + MTP):* 50.00 tok/s | 976.7 tok/s prefill
+4️⃣ *llama.cpp (-ot MoE, no MTP):* ~28.0 tok/s | ~380 tok/s prefill
+5️⃣ *Prior Qwen 3.8 Flash-Next:* 20.74 tok/s | 27.3 tok/s (3.86× decode &amp; 39.7× prefill leap!)
+6️⃣ *vLLM / SGLang (WSL2):* ~9.0 tok/s
+
+⚡ *Why so fast?* Zero-sync GPU MoE tile building across 41 layers, *0-byte CUDA SASS stack spills* (STACK: 0 via cuobjdump), NextN skip_ffn pruning, and 10.73 GiB 2/3-gram PLE at *0 MiB VRAM* in Windows' OS Standby Cache!
+
+🛠️ *WHAT'S NEW IN MINNIE v2.09*
+🎨 *Studio UI &amp; WebGL2/3D Workbenches:* 3-col Dark/Light UI, 1s SSE KV telemetry, Hybrid Cloud routing, internal *WebGL1/WebGL2 GPU console* (gl.getError, GLSL shader/link logs, FBO status) with 1:1 line mapping, click-to-line jump, 1-click Fix Error, Open File, Ctrl+F/Ctrl+H Search/Replace &amp; *3D Studio* (PBR inspector, photo cropper, UV tools, GLB/OBJ export).
+
+🤖 *Pure C++ Agentic Loop:* In-process C++17 list_directory, search_files, read/write/edit_file (0 Python/Node/grep/sed!), ~250ms Chrome V8 + WebGL2 live verification for autonomous self-healing at ~75 tok/s, seamless 100%-KV prefix auto-continuation, 38 KB anti-thrashing guard &amp; Audit V2.
+
+🔒 *Hardened Security:* Default-deny CLI gates + CUDA logits &lt;tool_call&gt; masking, canonical --workspace + UI approval modals, CSRF + Origin/Sec-Fetch-Site checks &amp; SSRF blocking.
+
+🤗 16G All-VRAM: https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-16g
+🤗 Q4_K Hybrid/24G: https://huggingface.co/TinoBruno/moecher-qwen4-35b-a3b-q4k
+⚡ GitHub: https://github.com/tinobruno/MinnieTheMoEcher
+
+#LLM #CUDA #Qwen4 #LocalAI #AgenticAI #WebGL2 #CPlusPlus #CyberSecurity #NVIDIA #Blackwell #HuggingFace</div>
+                </div>
+
+                <!-- Live LinkedIn Feed Card Mockup -->
+                <div class="linkedin-mockup">
+                    <div class="linkedin-header">
+                        <div class="author-avatar" style="width: 44px; height: 44px; font-size: 1rem;">TB</div>
+                        <div>
+                            <div style="font-weight: 700; font-size: 0.92rem; color: #fff;">Tino Bruno</div>
+                            <div style="font-size: 0.74rem; color: #8c98a4;">AI Architect &amp; High-Performance Compute Engineer • 1st</div>
+                            <div style="font-size: 0.68rem; color: #64748b;">Just now • 🌐</div>
+                        </div>
+                    </div>
+                    <div class="linkedin-content" id="linkedinFeedPreview"></div>
+                    <img src="../graphics/qwen4_minnie_linkedin_cover.jpg" alt="MinnieTheMoEcher × Qwen4 Cover" style="width: 100%; display: block; border-top: 1px solid #282e33;">
+                    <div class="linkedin-footer">
+                        <span>👍 Like</span>
+                        <span>💬 Comment</span>
+                        <span>🔄 Repost</span>
+                        <span>📤 Send</span>
+                    </div>
+                </div>
+            </div>
+        </details>
+
+    </article>
+
+    <div class="toast" id="toast">✓ Copied to clipboard!</div>
+
+    <script>
+        function toUnicodeBold(str) {
+            const boldMap = {
+                'A':'𝗔','B':'𝗕','C':'𝗖','D':'𝗗','E':'𝗘','F':'𝗙','G':'𝗚','H':'𝗛','I':'𝗜','J':'𝗝','K':'𝗞','L':'𝗟','M':'𝗠',
+                'N':'𝗡','O':'𝗢','P':'𝗣','Q':'𝗤','R':'𝗥','S':'𝗦','T':'𝗧','U':'𝗨','V':'𝗩','W':'𝗪','X':'𝗫','Y':'𝗬','Z':'𝗭',
+                'a':'𝗮','b':'𝗯','c':'𝗰','d':'𝗱','e':'𝗲','f':'𝗳','g':'𝗴','h':'𝗵','i':'𝗶','j':'𝗷','k':'𝗸','l':'𝗹','m':'𝗺',
+                'n':'𝗻','o':'𝗼','p':'𝗽','q':'𝗾','r':'𝗿','s':'𝘀','t':'𝘁','u':'𝘂','v':'𝘃','w':'𝘄','x':'𝘅','y':'𝘆','z':'𝘇',
+                '0':'𝟬','1':'𝟭','2':'𝟮','3':'𝟯','4':'𝟰','5':'𝟱','6':'𝟲','7':'𝟳','8':'𝟴','9':'𝟵'
+            };
+            return str.split('').map(c => boldMap[c] || c).join('');
+        }
+
+        function formatForLinkedIn(raw) {
+            return raw.replace(/\*([^*]+)\*/g, (m, p1) => toUnicodeBold(p1));
+        }
+
+        function syncLinkedInPreview() {
+            const rawEl = document.getElementById('linkedinPostRaw');
+            const formatted = formatForLinkedIn(rawEl.innerText);
+            document.getElementById('linkedinFeedPreview').innerText = formatted;
+            const utf16Count = formatted.length;
+            const badge = document.getElementById('linkedinCharCount');
+            if (badge) {
+                badge.innerText = utf16Count.toLocaleString() + ' / 3,000 LinkedIn chars';
+                badge.style.color = utf16Count <= 3000 ? 'var(--accent-green)' : 'var(--accent-red)';
+                badge.style.borderColor = utf16Count <= 3000 ? 'rgba(34, 197, 94, 0.35)' : 'rgba(239, 68, 68, 0.45)';
+            }
+        }
+
+        document.getElementById('linkedinPostRaw').addEventListener('input', syncLinkedInPreview);
+        syncLinkedInPreview();
+
+        function showToast(msg) {
+            const t = document.getElementById('toast');
+            t.innerText = msg;
+            t.classList.add('show');
+            setTimeout(() => t.classList.remove('show'), 2800);
+        }
+
+        function copyText(text, msg) {
+            navigator.clipboard.writeText(text).then(() => {
+                showToast(msg);
+            }).catch(() => {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+                showToast(msg);
+            });
+        }
+
+        function copyLinkedInFeedPost() {
+            const formatted = formatForLinkedIn(document.getElementById('linkedinPostRaw').innerText);
+            copyText(formatted, '✓ LinkedIn Post (with Unicode Bold) copied!');
+        }
+
+        function copyPlainPost() {
+            const plain = document.getElementById('linkedinPostRaw').innerText.replace(/\*/g, '');
+            copyText(plain, '✓ Plain text post copied!');
+        }
+
+        function toggleTheme() {
+            const current = document.documentElement.getAttribute('data-theme');
+            document.documentElement.setAttribute('data-theme', current === 'light' ? 'dark' : 'light');
+        }
+    </script>
+</body>
+</html>

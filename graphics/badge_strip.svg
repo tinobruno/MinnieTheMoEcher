@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 30" width="100%" height="100%">
+  <defs>
+    <linearGradient id="sheen" x2="0" y2="100%">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.12"/>
+    </linearGradient>
+    <clipPath id="b1"><rect x="57" y="4" width="132" height="22" rx="4"/></clipPath>
+    <clipPath id="b2"><rect x="197" y="4" width="184" height="22" rx="4"/></clipPath>
+    <clipPath id="b3"><rect x="389" y="4" width="224" height="22" rx="4"/></clipPath>
+    <clipPath id="b4"><rect x="621" y="4" width="138" height="22" rx="4"/></clipPath>
+    <clipPath id="b5"><rect x="767" y="4" width="136" height="22" rx="4"/></clipPath>
+  </defs>
+
+  <g font-family="Verdana, Geneva, DejaVu Sans, system-ui, sans-serif" font-size="11" text-anchor="middle">
+    <!-- Badge 1: license | AI-GPL v1.0 -->
+    <g clip-path="url(#b1)">
+      <rect x="57" y="4" width="52" height="22" fill="#334155"/>
+      <rect x="109" y="4" width="80" height="22" fill="#7c3aed"/>
+      <rect x="57" y="4" width="132" height="22" fill="url(#sheen)"/>
+    </g>
+    <text x="83" y="18.8" fill="#f8fafc">license</text>
+    <text x="149" y="18.8" fill="#ffffff" font-weight="700">AI-GPL v1.0</text>
+
+    <!-- Badge 2: platform | Win · macOS · Linux -->
+    <g clip-path="url(#b2)">
+      <rect x="197" y="4" width="60" height="22" fill="#334155"/>
+      <rect x="257" y="4" width="124" height="22" fill="#1e293b"/>
+      <rect x="197" y="4" width="184" height="22" fill="url(#sheen)"/>
+    </g>
+    <rect x="197" y="4" width="184" height="22" rx="4" fill="none" stroke="#475569" stroke-width="0.75"/>
+    <text x="227" y="18.8" fill="#f8fafc">platform</text>
+    <text x="319" y="18.8" fill="#e2e8f0" font-weight="700">Win · macOS · Linux</text>
+
+    <!-- Badge 3: hardware | CUDA · ROCm · Metal · CPU -->
+    <g clip-path="url(#b3)">
+      <rect x="389" y="4" width="64" height="22" fill="#334155"/>
+      <rect x="453" y="4" width="160" height="22" fill="#ea580c"/>
+      <rect x="389" y="4" width="224" height="22" fill="url(#sheen)"/>
+    </g>
+    <text x="421" y="18.8" fill="#f8fafc">hardware</text>
+    <text x="533" y="18.8" fill="#ffffff" font-weight="700">CUDA · ROCm · Metal · CPU</text>
+
+    <!-- Badge 4: tokens | $0.00 forever -->
+    <g clip-path="url(#b4)">
+      <rect x="621" y="4" width="50" height="22" fill="#334155"/>
+      <rect x="671" y="4" width="88" height="22" fill="#16a34a"/>
+      <rect x="621" y="4" width="138" height="22" fill="url(#sheen)"/>
+    </g>
+    <text x="646" y="18.8" fill="#f8fafc">tokens</text>
+    <text x="715" y="18.8" fill="#ffffff" font-weight="700">$0.00 forever</text>
+
+    <!-- Badge 5: deps | 0 (Pure C++17) -->
+    <g clip-path="url(#b5)">
+      <rect x="767" y="4" width="40" height="22" fill="#334155"/>
+      <rect x="807" y="4" width="96" height="22" fill="#0284c7"/>
+      <rect x="767" y="4" width="136" height="22" fill="url(#sheen)"/>
+    </g>
+    <text x="787" y="18.8" fill="#f8fafc">deps</text>
+    <text x="855" y="18.8" fill="#ffffff" font-weight="700">0 (Pure C++17)</text>
+  </g>
+</svg>
